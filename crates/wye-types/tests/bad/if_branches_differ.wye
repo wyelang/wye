@@ -1,0 +1,10 @@
+// 期望 5:50 两个分支要给出同一种值
+check t() -> Finding
+    total
+{
+    let n = if fs::exists("/etc/x") { 1 } else { "one" };
+    if n > 0 {
+        return Finding::pass();
+    }
+    Finding::pass()
+}

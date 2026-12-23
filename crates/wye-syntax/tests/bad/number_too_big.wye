@@ -1,0 +1,4 @@
+// 期望 3:18 太大
+check f() -> Finding
+    budget steps 99999999999999999999
+{ Finding::pass() }

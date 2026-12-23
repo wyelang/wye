@@ -1,0 +1,55 @@
+// 读懂 sshd 日志里的一行，看它是不是登录成功或者失败。
+//
+//   None                              和登录无关
+//   Some(Ok((方式, 用户名, 来源)))    登录成功
+//   Some(Err(来源))                   登录失败；认不出来源时是空的
+//
+// 用户名是对面随便填的，里面可以有空格、可以有 from、可以长得像另一行日志。所以：
+// 句式只认行首（行首是 sshd 自己写的）；失败的来源取最后一个 from 后面的词（它写在用户名后面）；
+// PAM 那种的 rhost= 写在 user= 前面，取第一个。
+probe auth_line(line: Str max 4K) -> Option<Result<(Str, Str, Str), Str>>
+    budget steps 120_000
+    total
+{
+    match line.strip_prefix("Accepted ") {
+        None => {}
+        Some(rest) => {
+            // 登录成功的一定是系统里真有的账号，名字里没有空格。
+            let words = rest.split(" ");
+            let (Some(method), Some("for"), Some(user), Some("from"), Some(source)) =
+                (words.nth(0), words.nth(1), words.nth(2), words.nth(3), words.nth(4)) else {
+                return None;
+            };
+            return Some(Ok((method, user, source)));
+        }
+    }
+    if line.starts_with("Failed password for ") || line.starts_with("Invalid user ") {
+        let mut source = "";
+        let mut next = false;
+        for word in line.split(" ") {
+            if next {
+                source = word;
+            }
+            next = word == "from";
+        }
+        return Some(Err(source));
+    }
+    if !line.contains("authentication failure") {
+        return None;
+    }
+    if line.starts_with("pam_unix(") || line.starts_with("PAM ") {
+        for word in line.split(" ") {
+            let Some(source) = word.strip_prefix("rhost=") else {
+                continue;
+            };
+            return Some(Err(source));
+        }
+        return Some(Err(""));
+    }
+    // “Too many authentication failures”：算一次失败，来源在前面那几行里已经说过了。
+    if line.starts_with("Disconnecting ") {
+        Some(Err(""))
+    } else {
+        None
+    }
+}

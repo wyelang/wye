@@ -1,0 +1,12 @@
+// 期望 5:17 少了参数 `max`
+check t() -> Finding
+    total
+{
+    let Ok(t) = fs::read("/etc/passwd") else {
+        return Finding::pass();
+    };
+    if t.is_empty() {
+        return Finding::pass();
+    }
+    Finding::pass()
+}

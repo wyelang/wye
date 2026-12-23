@@ -1,0 +1,7 @@
+// 期望 3:12 最多允许 20000000 步
+check t() -> Finding
+    budget steps 30_000_000
+    total
+{
+    Finding::pass()
+}

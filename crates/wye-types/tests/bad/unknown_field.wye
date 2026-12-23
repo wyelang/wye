@@ -1,0 +1,11 @@
+// 期望 6:14 Listener 的字段
+check t() -> Finding
+    total
+{
+    for l in host::listeners() {
+        if l.addr == "0.0.0.0" {
+            return Finding::pass();
+        }
+    }
+    Finding::pass()
+}

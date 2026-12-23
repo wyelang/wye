@@ -1,0 +1,165 @@
+//! Wye 前端的第四层：终止与预算。
+//!
+//! 前三层保证了程序只能碰契约里写的东西。这一层核对的是契约里剩下的三项：
+//!
+//! - `budget steps N`：算出这项检查最坏要多少步（一步是什么，见 `wye_core::cost`），它不能超过 N。
+//! - `budget bytes N`：各次读取的 `max:` 加起来不能超过 N。
+//! - `total`：不崩溃、一定终止。每个循环都要算得出最多转多少圈；除数不能是 0；算术不能溢出。
+//!
+//! 三项都必须写（不读文件的检查不用写 `bytes`）：契约是给人签字用的，签的时候要看得到这项检查最多花多少。
+//! 预算可以比算出来的最坏情况宽，宽多少由政策去卡。
+//!
+//! 这里算的是上界，不是实际花多少：每个分支都当作会走到，每个循环都当作转满。
+//! 解释器执行时照同一张价目表数步数，超了就停；所以这个上界即使算错了，预算也不会被突破——
+//! 算错的后果是一项检查在节点上被掐断、报“查不了”，不是失控。
+//!
+//! ```
+//! let text = "check f() -> Finding stats \"/etc/ld.so.preload\" budget steps 100 total {
+//!     if fs::exists(\"/etc/ld.so.preload\") { Finding::hit(\"存在\") } else { Finding::pass() }
+//! }";
+//! let (_, card, bounds) = wye_bounds::check_source(text, None).unwrap();
+//! // if、调用、路径各一步，看一次文件属性 64 步，再加上最贵的那个分支 2 步。
+//! assert_eq!((bounds.steps(), bounds.bytes()), (69, 0));
+//! assert_eq!(wye_bounds::line(&card, &bounds), "看属性 /etc/ld.so.preload；2 种结论；最坏 69 步（预算 100）；不读文件；一定终止");
+//! // 预算给少了，过不了。
+//! let tight = text.replace("steps 100", "steps 68");
+//! assert_eq!(wye_bounds::check_source(&tight, None).unwrap_err().msg, "最坏要 69 步，契约只给了 68 步");
+//! ```
+
+mod bounds;
+mod form;
+mod value;
+
+pub use bounds::{measure, measure_on_this_stack, Measured};
+
+use wye_core::ir::{At, Program};
+use wye_perms::card::{size, thousands};
+use wye_perms::{Card, Policy};
+use wye_syntax::{Diag, Span};
+
+/// 核对过的上限。只能从 [`check`] 里拿到：拿得到，说明最坏情况不超过契约里的预算。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bounds {
+    steps: u64,
+    bytes: u64,
+    budget_steps: u64,
+    budget_bytes: Option<u64>,
+}
+
+impl Bounds {
+    /// 最坏要这么多步。
+    pub fn steps(&self) -> u64 {
+        self.steps
+    }
+
+    /// 最多读进这么多字节的文件内容。
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// 契约里给的步数预算。
+    pub fn budget_steps(&self) -> u64 {
+        self.budget_steps
+    }
+
+    /// 契约里给的内存预算；不读文件的检查可以不写。
+    pub fn budget_bytes(&self) -> Option<u64> {
+        self.budget_bytes
+    }
+
+    /// 卡片上的那一段。
+    pub fn text(&self) -> String {
+        let mut out = "上限（已核对：最坏情况也不会超过）\n".to_string();
+        out += &format!("  步数：最坏 {} 步，预算 {} 步\n", thousands(self.steps), thousands(self.budget_steps));
+        out += &match (self.bytes, self.budget_bytes) {
+            (0, None) => "  内存：不读文件\n".to_string(),
+            (0, Some(budget)) => format!("  内存：不读文件，预算 {}\n", size(budget)),
+            (bytes, budget) => format!("  内存：最多读进 {} 文件内容，预算 {}\n", size(bytes), size(budget.unwrap_or(bytes))),
+        };
+        out += "  一定终止：循环都有上界；不会除以零，算术不会溢出\n";
+        out
+    }
+
+    /// 一行话里的那一段。
+    pub fn summary(&self) -> String {
+        let bytes = match (self.bytes, self.budget_bytes) {
+            (0, None) => "不读文件".to_string(),
+            (0, Some(budget)) => format!("不读文件（预算 {}）", size(budget)),
+            (bytes, budget) => format!("读进 {}（预算 {}）", size(bytes), size(budget.unwrap_or(bytes))),
+        };
+        format!("最坏 {} 步（预算 {}）；{bytes}；一定终止", thousands(self.steps), thousands(self.budget_steps))
+    }
+}
+
+/// 核对终止和预算。在自己开的栈上跑。
+pub fn check(program: &Program) -> Result<Bounds, Diag> {
+    wye_syntax::stack::on_own_stack(|| check_on_this_stack(program))
+}
+
+pub fn check_on_this_stack(program: &Program) -> Result<Bounds, Diag> {
+    let Measured { steps, bytes } = measure_on_this_stack(program)?;
+    let (c, name) = (&program.contract, span(program.at));
+    let budget_steps = match c.steps {
+        None => return Err(Diag::new(name, "契约里没有写步数预算").hint(format!("这项检查最坏要 {} 步。在契约里加上：budget steps {}", thousands(steps), literal(steps)))),
+        Some(limit) if limit.value < steps => {
+            return Err(Diag::new(span(limit.at), format!("最坏要 {} 步，契约只给了 {} 步", thousands(steps), thousands(limit.value))).hint(format!("把它改成 steps {}；或者让程序少做一点：把读取的 max: 调小，少套一层循环", literal(steps))));
+        }
+        Some(limit) => limit.value,
+    };
+    match c.bytes {
+        None if bytes > 0 => return Err(Diag::new(name, "契约里没有写内存预算").hint(format!("这项检查最多读进 {} 文件内容。在 budget 里加上：bytes {}", size(bytes), literal(bytes)))),
+        Some(limit) if limit.value < bytes => {
+            return Err(Diag::new(span(limit.at), format!("最多要读进 {} 文件内容，契约只给了 {}", size(bytes), size(limit.value))).hint(format!("把它改成 bytes {}；或者把读取的 max: 调小。各次读取的 max: 是加起来算的，在循环里读的按圈数算", literal(bytes))));
+        }
+        _ => {}
+    }
+    if !c.total {
+        return Err(Diag::new(name, "契约里没有写 total").hint("total 的意思是：不崩溃、一定终止。这一条已经核对过了，在契约的最后加上 total"));
+    }
+    Ok(Bounds { steps, bytes, budget_steps, budget_bytes: c.bytes.map(|l| l.value) })
+}
+
+/// 解析、类型检查、权限检查、预算检查；给了政策的话再对一遍政策。都在同一条自己开的线程上做完。
+pub fn check_source(text: &str, policy: Option<&Policy>) -> Result<(Program, Card, Bounds), Diag> {
+    wye_syntax::stack::on_own_stack(|| {
+        let program = wye_types::check_source(text)?;
+        let card = wye_perms::check_on_this_stack(&program)?;
+        let bounds = check_on_this_stack(&program)?;
+        if let Some(policy) = policy {
+            policy.check(&program.contract)?;
+        }
+        Ok((program, card, bounds))
+    })
+}
+
+/// 整张卡片：权限那一层核对过的部分，接上这一层核对过的上限。
+pub fn card(card: &Card, bounds: &Bounds) -> String {
+    format!("{}\n{}", card.head(), bounds.text())
+}
+
+/// 一行话的版本。
+pub fn line(card: &Card, bounds: &Bounds) -> String {
+    format!("{}；{}", card.summary(), bounds.summary())
+}
+
+fn span(at: At) -> Span {
+    Span { start: at.start, end: at.end }
+}
+
+/// 数字在源程序里的写法：整 K、整 M 的写成 256K、2M，别的加下划线分组。
+fn literal(n: u64) -> String {
+    match [(1u64 << 20, "M"), (1 << 10, "K")].iter().find(|(unit, _)| n >= *unit && n % unit == 0) {
+        Some((unit, name)) => format!("{}{name}", n / unit),
+        None => thousands(n).replace(',', "_"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_are_written_the_way_the_language_reads_them() {
+        assert_eq!([0, 69, 1000, 1024, 20_000, 262_144, 4_194_304, 4_194_305].map(literal), ["0", "69", "1_000", "1K", "20_000", "256K", "4M", "4_194_305"]);
+    }
+}

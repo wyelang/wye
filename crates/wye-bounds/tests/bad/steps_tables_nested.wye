@@ -1,0 +1,15 @@
+// 期望 4:12 契约只给了 1,000,000 步
+check t() -> Finding
+    sees ports, procs
+    budget steps 1_000_000
+    total
+{
+    for l in host::listeners() {
+        for p in host::procs() {
+            if l.process == p.name {
+                return Finding::hit("有");
+            }
+        }
+    }
+    Finding::pass()
+}

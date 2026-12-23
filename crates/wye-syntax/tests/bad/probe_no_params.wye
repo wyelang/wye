@@ -1,0 +1,2 @@
+// 期望 2:8 至少要有一个参数
+probe p() -> Bool budget steps 9 total { true }

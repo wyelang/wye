@@ -1,0 +1,7 @@
+// 期望 5:13 超出了 Int 的范围
+check t() -> Finding
+    total
+{
+    let n = 9223372036854775808;
+    Finding::pass()
+}

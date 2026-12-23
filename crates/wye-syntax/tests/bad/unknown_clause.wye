@@ -1,0 +1,4 @@
+// 期望 3:5 不认识的契约 `read`
+check f() -> Finding
+    read "/etc/passwd"
+{ Finding::pass() }

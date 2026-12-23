@@ -1,0 +1,127 @@
+//! 第二层：程序碰的东西和契约里写的一样多，说的话都是写死的。
+
+use std::fmt;
+
+use wye_core::ir::{Expr, ExprKind, Program};
+use wye_core::rules::{self, MAX_OUTCOMES, MAX_PATHS};
+use wye_core::stdlib::{Func, Need};
+use wye_core::walk;
+
+type R<T> = Result<T, String>;
+
+/// 契约里的一项权限。
+#[derive(PartialEq)]
+enum Right<'a> {
+    Read(&'a str),
+    Stat(&'a str),
+    Ports,
+    Procs,
+}
+
+impl fmt::Display for Right<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Right::Read(path) => write!(f, "读 {path}"),
+            Right::Stat(path) => write!(f, "看 {path} 的属性"),
+            Right::Ports => f.write_str("看监听端口表"),
+            Right::Procs => f.write_str("看进程表"),
+        }
+    }
+}
+
+pub fn check(p: &Program) -> R<()> {
+    let c = &p.contract;
+    rules::name(&p.name).map_err(|e| e.msg)?;
+    if p.is_probe() {
+        return pure(p);
+    }
+    if c.reads.len() + c.stats.len() > MAX_PATHS {
+        return Err(format!("契约里的路径超过了 {MAX_PATHS} 个"));
+    }
+
+    // 契约声明了哪些。同一个路径只能写一次，写在 reads 里就不用再写在 stats 里。
+    let mut declared = Vec::new();
+    for (i, g) in c.reads.iter().chain(&c.stats).enumerate() {
+        // 整个目录只能写在 reads 里。
+        if i < c.reads.len() { rules::readable(&g.path) } else { rules::path(&g.path) }.map_err(|e| e.msg)?;
+        if c.reads.iter().chain(&c.stats).take(i).any(|h| h.path == g.path) {
+            return Err(format!("契约里 {} 写了两次", g.path));
+        }
+        declared.push(if i < c.reads.len() { Right::Read(&g.path) } else { Right::Stat(&g.path) });
+    }
+    declared.extend(c.ports.map(|_| Right::Ports));
+    declared.extend(c.procs.map(|_| Right::Procs));
+
+    // 程序用到了哪些。
+    let mut used = vec![false; declared.len()];
+    let mut outcomes: Vec<(Func, &str)> = Vec::new();
+    let mut verdict = Ok(());
+    walk::exprs(p, &mut |e| {
+        if let (Ok(()), ExprKind::Call(f, args)) = (&verdict, &e.kind) {
+            verdict = call(*f, args, &declared, &mut used, &mut outcomes);
+        }
+    });
+    verdict?;
+    // 声明了的都要用到：契约是人签字的依据，不能比程序宽。
+    match used.iter().position(|u| !u) {
+        Some(i) => Err(format!("契约里声明了{}，程序却没有用到", declared[i])),
+        None => Ok(()),
+    }
+}
+
+/// 探针什么都不碰，也不下结论。
+fn pure(p: &Program) -> R<()> {
+    let c = &p.contract;
+    if !c.reads.is_empty() || !c.stats.is_empty() || c.ports.is_some() || c.procs.is_some() || c.bytes.is_some() {
+        return Err("探针的契约里只能有步数预算和 total".into());
+    }
+    let mut bad = None;
+    walk::exprs(p, &mut |e| match &e.kind {
+        ExprKind::Call(f, _) if f.needs().is_some() || f.concludes() => bad = Some(format!("探针调用了 {}", f.name())),
+        _ => {}
+    });
+    bad.map_or(Ok(()), Err)
+}
+
+fn call<'a>(f: Func, args: &'a [Expr], declared: &[Right], used: &mut [bool], outcomes: &mut Vec<(Func, &'a str)>) -> R<()> {
+    // 要求写成字面量的参数（路径、结论的说明）确实是字面量。这种函数都不是方法，字面量都是第一个参数。
+    let mut text = "";
+    if f.params().first().is_some_and(|p| p.literal) {
+        match args.first().map(|a| &a.kind) {
+            Some(ExprKind::Str(s)) => text = s,
+            _ => return Err(format!("{} 的参数只能直接写成字符串", f.name())),
+        }
+    }
+    if let Some(need) = f.needs() {
+        match need {
+            Need::Read | Need::Stat => rules::path(text).map_err(|e| e.msg)?,
+            Need::Dir => rules::dir(text).map_err(|e| e.msg)?,
+            Need::Ports | Need::Procs => {}
+        }
+        let right = match need {
+            // 目录和文件靠结尾的 / 区分，不会混。
+            Need::Read | Need::Dir => Right::Read(text),
+            Need::Stat => Right::Stat(text),
+            Need::Ports => Right::Ports,
+            Need::Procs => Right::Procs,
+        };
+        if let Some(i) = declared.iter().position(|d| *d == right) {
+            used[i] = true;
+        } else if !(need == Need::Stat && declared.contains(&Right::Read(text))) {
+            // 声明了读内容，就能看属性；但这不算“用到了读内容”。
+            return Err(format!("契约里没有声明{right}"));
+        }
+    }
+    if matches!(f, Func::FindingPass | Func::FindingHit | Func::FindingSkipped) {
+        if f != Func::FindingPass {
+            rules::message(text).map_err(|e| e.msg)?;
+        }
+        if !outcomes.contains(&(f, text)) {
+            outcomes.push((f, text));
+        }
+        if outcomes.len() > MAX_OUTCOMES {
+            return Err(format!("结论超过了 {MAX_OUTCOMES} 种"));
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,6 @@
+// 期望 3:10 程序却没有看进程表
+check t() -> Finding
+    sees procs
+{
+    Finding::pass()
+}

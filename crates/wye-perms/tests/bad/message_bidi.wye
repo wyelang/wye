@@ -1,0 +1,5 @@
+// 期望 4:18 U+202E
+check t() -> Finding
+{
+    Finding::hit("没有问题\u{202e}题问有")
+}

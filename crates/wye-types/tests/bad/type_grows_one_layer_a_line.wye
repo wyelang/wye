@@ -1,0 +1,73 @@
+// 期望 69:15 最多套 64 层
+check t() -> Finding
+    total
+{
+    let a0 = 1;
+    let a1 = Some(a0);
+    let a2 = Some(a1);
+    let a3 = Some(a2);
+    let a4 = Some(a3);
+    let a5 = Some(a4);
+    let a6 = Some(a5);
+    let a7 = Some(a6);
+    let a8 = Some(a7);
+    let a9 = Some(a8);
+    let a10 = Some(a9);
+    let a11 = Some(a10);
+    let a12 = Some(a11);
+    let a13 = Some(a12);
+    let a14 = Some(a13);
+    let a15 = Some(a14);
+    let a16 = Some(a15);
+    let a17 = Some(a16);
+    let a18 = Some(a17);
+    let a19 = Some(a18);
+    let a20 = Some(a19);
+    let a21 = Some(a20);
+    let a22 = Some(a21);
+    let a23 = Some(a22);
+    let a24 = Some(a23);
+    let a25 = Some(a24);
+    let a26 = Some(a25);
+    let a27 = Some(a26);
+    let a28 = Some(a27);
+    let a29 = Some(a28);
+    let a30 = Some(a29);
+    let a31 = Some(a30);
+    let a32 = Some(a31);
+    let a33 = Some(a32);
+    let a34 = Some(a33);
+    let a35 = Some(a34);
+    let a36 = Some(a35);
+    let a37 = Some(a36);
+    let a38 = Some(a37);
+    let a39 = Some(a38);
+    let a40 = Some(a39);
+    let a41 = Some(a40);
+    let a42 = Some(a41);
+    let a43 = Some(a42);
+    let a44 = Some(a43);
+    let a45 = Some(a44);
+    let a46 = Some(a45);
+    let a47 = Some(a46);
+    let a48 = Some(a47);
+    let a49 = Some(a48);
+    let a50 = Some(a49);
+    let a51 = Some(a50);
+    let a52 = Some(a51);
+    let a53 = Some(a52);
+    let a54 = Some(a53);
+    let a55 = Some(a54);
+    let a56 = Some(a55);
+    let a57 = Some(a56);
+    let a58 = Some(a57);
+    let a59 = Some(a58);
+    let a60 = Some(a59);
+    let a61 = Some(a60);
+    let a62 = Some(a61);
+    let a63 = Some(a62);
+    let a64 = Some(a63);
+    match a64 {
+        _ => Finding::pass(),
+    }
+}

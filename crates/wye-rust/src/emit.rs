@@ -1,0 +1,219 @@
+//! 逐句翻译。每个表达式都自带括号，不去想优先级。
+
+use chitin::Admitted;
+use wye_core::ir::{BinOp, Block, Expr, ExprKind, Iter, LocalId, Pat, Program, Stmt, UnOp};
+use wye_core::stdlib::{Func, Variant};
+use wye_core::ty::Ty;
+
+type R<T> = Result<T, String>;
+
+/// Rust 的保留字里，Wye 可能拿来当名字的那些：写成 `r#…`。
+const KEYWORDS: [&str; 45] = [
+    "as", "async", "await", "break", "const", "continue", "dyn", "else", "enum", "extern", "false", "fn", "for", "gen", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "static", "struct",
+    "trait", "true", "type", "unsafe", "use", "where", "while", "abstract", "become", "box", "do", "final", "macro", "override", "priv", "try", "typeof",
+];
+
+fn function(name: &str) -> R<String> {
+    match name {
+        "self" | "super" | "crate" | "_" | "unsized" | "virtual" | "yield" => Err(format!("探针不能叫 {name}：Rust 里这个词有别的意思")),
+        _ if !name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') || !plain(name) => Err(format!("探针的名字 {name:?} 不能当 Rust 的函数名")),
+        _ if KEYWORDS.contains(&name) => Ok(format!("r#{name}")),
+        _ => Ok(name.to_string()),
+    }
+}
+
+fn plain(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// 写进注释里的文字：只留一行。
+fn comment(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
+pub fn probe(file: &str, admitted: &Admitted) -> R<String> {
+    let p = admitted.program();
+    let e = Emit { p };
+    let (name, ret) = (function(&p.name)?, ty(&p.ret)?);
+    let params: Vec<String> = (0..).take(p.params.len()).map(|i| format!("{}: &'a str", e.var(i))).collect();
+    let mut out = format!("/// 来自 {}。最坏 {} 步（契约给了 {}）。\n", comment(file), admitted.steps(), p.contract.steps.map_or(0, |l| l.value));
+    out += &format!("pub fn {name}<'a>({}) -> Result<{ret}, Refused> {{\n", params.join(", "));
+    for (i, max) in (0..).zip(&p.params) {
+        out += &format!("    if {}.len() > {max} {{\n        return Err(Refused::TooLong);\n    }}\n", e.var(i));
+    }
+    out += &format!("    Ok({})\n}}\n", e.block(&p.body, 1)?);
+    Ok(out)
+}
+
+fn ty(t: &Ty) -> R<String> {
+    Ok(match t {
+        Ty::Int => "i64".into(),
+        Ty::Bool => "bool".into(),
+        Ty::Str => "&'a str".into(),
+        Ty::Unit => "()".into(),
+        Ty::Option(t) => format!("Option<{}>", ty(t)?),
+        Ty::Result(t, e) => format!("Result<{}, {}>", ty(t)?, ty(e)?),
+        Ty::Tuple(items) => format!("({})", items.iter().map(ty).collect::<R<Vec<_>>>()?.join(", ")),
+        // 探针里的一串值只可能是从文字里切出来的。
+        Ty::Seq(item) if **item == Ty::Str => "rt::Pieces<'a>".into(),
+        Ty::Never | Ty::Finding | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Seq(_) => return Err(format!("生成的 Rust 里没有 {t} 这种值")),
+    })
+}
+
+fn int(n: i64) -> String {
+    match n {
+        i64::MIN => "i64::MIN".into(),
+        n => format!("{n}i64"),
+    }
+}
+
+struct Emit<'a> {
+    p: &'a Program,
+}
+
+impl Emit<'_> {
+    /// 变量名后面都带着编号：不会重名，也不会撞上 Rust 的保留字。
+    fn var(&self, id: LocalId) -> String {
+        match self.p.locals.get(id as usize) {
+            Some(l) if plain(&l.name) && !l.name.starts_with(|c: char| c.is_ascii_digit()) => format!("{}_{id}", l.name),
+            _ => format!("v_{id}"),
+        }
+    }
+
+    fn pat(&self, p: &Pat) -> R<String> {
+        let all = |subs: &[Pat], sep: &str| Ok::<_, String>(subs.iter().map(|s| self.pat(s)).collect::<R<Vec<_>>>()?.join(sep));
+        Ok(match p {
+            Pat::Wild => "_".into(),
+            Pat::Bind(id) => match self.p.locals.get(*id as usize) {
+                Some(l) if l.mutable => format!("mut {}", self.var(*id)),
+                _ => self.var(*id),
+            },
+            Pat::Int(n) => int(*n),
+            Pat::Str(s) => format!("{s:?}"),
+            Pat::Bool(b) => b.to_string(),
+            Pat::Variant(v, subs) if subs.is_empty() => variant(*v)?.into(),
+            Pat::Variant(v, subs) => format!("{}({})", variant(*v)?, all(subs, ", ")?),
+            Pat::Tuple(subs) => format!("({})", all(subs, ", ")?),
+            Pat::Or(subs) => format!("({})", all(subs, " | ")?),
+        })
+    }
+
+    fn block(&self, b: &Block, depth: usize) -> R<String> {
+        let pad = "    ".repeat(depth + 1);
+        let mut out = String::from("{\n");
+        for s in &b.stmts {
+            out += &format!("{pad}{};\n", self.stmt(s, depth + 1)?);
+        }
+        if let Some(e) = &b.tail {
+            out += &format!("{pad}{}\n", self.expr(e, depth + 1)?);
+        }
+        Ok(out + &"    ".repeat(depth) + "}")
+    }
+
+    fn stmt(&self, s: &Stmt, depth: usize) -> R<String> {
+        Ok(match s {
+            Stmt::Let { pat, init, else_ } => {
+                // 写明类型：`None` 这种值自己看不出类型。
+                let note = if init.ty == Ty::Never { String::new() } else { format!(": {}", ty(&init.ty)?) };
+                let head = format!("let {}{note} = {}", self.pat(pat)?, self.expr(init, depth)?);
+                match else_ {
+                    Some(b) => format!("{head} else {}", self.block(b, depth)?),
+                    None => head,
+                }
+            }
+            Stmt::Assign { local, value } => format!("{} = {}", self.var(*local), self.expr(value, depth)?),
+            Stmt::Expr(e) => self.expr(e, depth)?,
+            Stmt::For { pat, iter, body, .. } => {
+                let iter = match iter {
+                    Iter::Range(lo, hi) => format!("{}..{}", self.expr(lo, depth)?, self.expr(hi, depth)?),
+                    Iter::Each(e) => self.expr(e, depth)?,
+                };
+                format!("for {} in {iter} {}", self.pat(pat)?, self.block(body, depth)?)
+            }
+        })
+    }
+
+    fn expr(&self, e: &Expr, depth: usize) -> R<String> {
+        let sub = |e: &Expr| self.expr(e, depth);
+        let all = |items: &[Expr]| Ok::<_, String>(items.iter().map(sub).collect::<R<Vec<_>>>()?.join(", "));
+        Ok(match &e.kind {
+            ExprKind::Int(n) if *n < 0 => format!("({})", int(*n)),
+            ExprKind::Int(n) => int(*n),
+            ExprKind::Str(s) => format!("{s:?}"),
+            ExprKind::Bool(b) => b.to_string(),
+            ExprKind::Local(id) => self.var(*id),
+            ExprKind::Call(f, args) => call(*f, &args.iter().map(sub).collect::<R<Vec<_>>>()?)?,
+            ExprKind::Make(v, args) => {
+                let types = match &e.ty {
+                    Ty::Option(t) => ty(t)?,
+                    Ty::Result(t, e) => format!("{}, {}", ty(t)?, ty(e)?),
+                    other => return Err(format!("生成的 Rust 里没有 {other} 这种值")),
+                };
+                let args = if args.is_empty() { String::new() } else { format!("({})", all(args)?) };
+                format!("{}::<{types}>{args}", variant(*v)?)
+            }
+            ExprKind::Field(inner, _) => return Err(format!("生成的 Rust 里没有 {} 这种值", inner.ty)),
+            ExprKind::Unary(UnOp::Not, x) => format!("(!{})", sub(x)?),
+            ExprKind::Unary(UnOp::Neg, x) => format!("rt::neg({})?", sub(x)?),
+            ExprKind::Binary(op, a, b) => {
+                let (a, b) = (sub(a)?, sub(b)?);
+                match op {
+                    BinOp::Add => format!("rt::add({a}, {b})?"),
+                    BinOp::Sub => format!("rt::sub({a}, {b})?"),
+                    BinOp::Mul => format!("rt::mul({a}, {b})?"),
+                    BinOp::Div => format!("rt::div({a}, {b})?"),
+                    BinOp::Rem => format!("rt::rem({a}, {b})?"),
+                    BinOp::Or | BinOp::And | BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::BitOr | BinOp::BitAnd => format!("({a} {} {b})", op.symbol()),
+                }
+            }
+            ExprKind::Tuple(items) => format!("({})", all(items)?),
+            ExprKind::Block(b) => format!("({})", self.block(b, depth)?),
+            ExprKind::If(cond, then, other) => {
+                let mut out = format!("(if {} {}", sub(cond)?, self.block(then, depth)?);
+                if let Some(other) = other {
+                    out += &format!(" else {{ {} }}", sub(other)?);
+                }
+                out + ")"
+            }
+            ExprKind::Match(subject, arms) => {
+                let pad = "    ".repeat(depth + 1);
+                // 花括号让它变成一个复制出来的值：条件里改原来那个变量，不影响正在对的这一个。
+                let mut out = format!("(match {{ {} }} {{\n", sub(subject)?);
+                for arm in arms {
+                    let guard = arm.guard.as_ref().map(|g| self.expr(g, depth + 1).map(|g| format!(" if {g}"))).transpose()?.unwrap_or_default();
+                    out += &format!("{pad}{}{guard} => {},\n", self.pat(&arm.pat)?, self.expr(&arm.body, depth + 1)?);
+                }
+                out + &"    ".repeat(depth) + "})"
+            }
+            ExprKind::Return(x) => format!("(return Ok({}))", sub(x)?),
+            ExprKind::Break => "(break)".into(),
+            ExprKind::Continue => "(continue)".into(),
+        })
+    }
+}
+
+fn variant(v: Variant) -> R<&'static str> {
+    match v {
+        Variant::Some | Variant::None | Variant::Ok | Variant::Err => Ok(v.name()),
+        Variant::FsNotFound | Variant::FsDenied | Variant::FsTooBig | Variant::FsNotFile | Variant::FsOther => Err(format!("生成的 Rust 里没有 {}", v.name())),
+    }
+}
+
+/// 只列得出处理文字的那些。别的到不了这里：几丁核对过探针不调用它们。
+fn call(f: Func, args: &[String]) -> R<String> {
+    Ok(match (f, args) {
+        (Func::StrLines, [t]) => format!("rt::lines({t})"),
+        (Func::StrSplit, [t, sep]) => format!("rt::split({t}, {sep})"),
+        (Func::SeqNth, [all, n]) => format!("rt::nth({all}, {n})"),
+        (Func::StrTrim, [t]) => format!("{t}.trim()"),
+        (Func::StrIsEmpty, [t]) => format!("{t}.is_empty()"),
+        (Func::StrParseInt, [t]) => format!("{t}.parse::<i64>().ok()"),
+        (Func::StrStartsWith, [t, p]) => format!("{t}.starts_with({p})"),
+        (Func::StrEndsWith, [t, p]) => format!("{t}.ends_with({p})"),
+        (Func::StrContains, [t, p]) => format!("{t}.contains({p})"),
+        (Func::StrEqIgnoreCase, [t, p]) => format!("{t}.eq_ignore_ascii_case({p})"),
+        (Func::StrStripPrefix, [t, p]) => format!("{t}.strip_prefix({p})"),
+        (Func::StrSplitOnce, [t, p]) => format!("{t}.split_once({p})"),
+        _ => return Err(format!("生成的 Rust 里没有 {}", f.name())),
+    })
+}

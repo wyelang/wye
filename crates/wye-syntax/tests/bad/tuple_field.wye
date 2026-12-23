@@ -1,0 +1,6 @@
+// 期望 4:18 .0
+check f() -> Finding total {
+    let pair = (1, 2);
+    let a = pair.0;
+    Finding::pass()
+}

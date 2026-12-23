@@ -1,0 +1,2 @@
+// 期望 2:7 没有写 total
+probe p(a: Str max 9) -> Bool budget steps 9 { a.is_empty() }

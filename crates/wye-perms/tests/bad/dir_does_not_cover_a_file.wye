@@ -1,0 +1,7 @@
+// 期望 5:20 没有声明读 "/etc/ssh/sshd_config"
+check t() -> Finding
+    reads "/etc/ssh/"
+{
+    match fs::read("/etc/ssh/sshd_config", max: 1K) { _ => {} }
+    match fs::read_dir("/etc/ssh/", max: 1K) { _ => Finding::pass() }
+}

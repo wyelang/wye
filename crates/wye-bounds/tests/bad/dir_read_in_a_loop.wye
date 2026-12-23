@@ -1,0 +1,11 @@
+// 期望 4:30 10 KB
+check t() -> Finding
+    reads "/etc/cron.d/"
+    budget steps 20_000_000, bytes 9K
+    total
+{
+    for _ in 0..10 {
+        match fs::read_dir("/etc/cron.d/", max: 1K) { _ => {} }
+    }
+    Finding::pass()
+}

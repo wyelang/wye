@@ -1,0 +1,18 @@
+// 旧格式能做：{"kind":"file_mode","path":"/etc/shadow","mask":"044"}
+// 只看权限位，不读内容，所以契约写的是 stats 而不是 reads。
+check shadow_world_readable() -> Finding
+    stats  "/etc/shadow"
+    budget steps 100
+    total
+{
+    let mode = match fs::mode("/etc/shadow") {
+        Ok(mode) => mode,
+        Err(FsError::NotFound) => return Finding::pass(),
+        Err(_) => return Finding::skipped("看不了 /etc/shadow 的权限"),
+    };
+    if mode & 0o044 != 0 {
+        Finding::hit("/etc/shadow 能被属主以外的用户读")
+    } else {
+        Finding::pass()
+    }
+}

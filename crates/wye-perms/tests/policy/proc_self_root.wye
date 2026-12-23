@@ -1,0 +1,14 @@
+// 期望 3:11 允许读的范围
+check t() -> Finding
+    reads "/proc/self/root/etc/shadow"
+    budget steps 200, bytes 1K
+    total
+{
+    let Ok(text) = fs::read("/proc/self/root/etc/shadow", max: 1K) else {
+        return Finding::skipped("读不了");
+    };
+    if text.is_empty() {
+        return Finding::hit("空的");
+    }
+    Finding::pass()
+}

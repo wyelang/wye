@@ -1,0 +1,840 @@
+//! 第三层：一定终止，不会崩溃，最坏情况不超过契约里的预算。
+//!
+//! 照着程序的结构走一遍，每个值只记“最多是什么样”（[`Val`]），每一段代码只记“最多花多少”（[`Bill`]）：
+//! 分支取贵的，循环当作转满。价目表在 `wye_core::cost`。前端没有给任何提示，这里从头算。
+//!
+//! 类型那一层已经核对过，所以值的样子和类型一定对得上；万一对不上，拒掉，不猜。
+
+use wye_core::cost::{GRAIN, MAX_FILES, MAX_FILE_NAME, MAX_LISTENERS, MAX_MODE, MAX_NAME, MAX_PID, MAX_PORT, MAX_PROCS, SYSTEM};
+use wye_core::ir::{BinOp, Block, Expr, ExprKind, Iter, LocalId, Pat, Program, Stmt, UnOp};
+use wye_core::stdlib::{Field, Func, Variant};
+use wye_core::ty::Ty;
+use wye_core::walk;
+
+type R<T> = Result<T, String>;
+
+/// 账的单位是“粒”：一步 64 粒，扫一个字节正好一粒。
+const STEP: u128 = GRAIN as u128;
+/// 扫文字不足 64 字节按一步收：往上取整，每次最多多收这么多粒。
+const ROUND_UP: u128 = GRAIN as u128 - 1;
+
+/// 核对。放行的话给出（最坏的步数，最多读进的字节数）。
+pub fn check(p: &Program) -> R<(u64, u64)> {
+    let (steps, bytes) = worst(p)?;
+    let c = &p.contract;
+    match c.steps {
+        Some(l) if u128::from(l.value) >= steps => {}
+        Some(l) => return Err(format!("最坏要 {steps} 步，契约只给了 {} 步", l.value)),
+        None => return Err("契约里没有步数预算".into()),
+    }
+    match c.bytes {
+        Some(l) if u128::from(l.value) >= bytes => {}
+        Some(l) => return Err(format!("最多要读进 {bytes} 字节，契约只给了 {} 字节", l.value)),
+        None if bytes == 0 => {}
+        None => return Err("契约里没有内存预算".into()),
+    }
+    if !c.total {
+        return Err("契约里没有 total".into());
+    }
+    // 上面核对过了：两个数都不超过契约里的 64 位数字。
+    Ok((steps as u64, bytes as u64))
+}
+
+fn worst(p: &Program) -> R<(u128, u128)> {
+    // 任何一段文字都不会比这更长：文字只能来自文件、写在程序里的字面量、文件名、两张表里的名字，而且只能切短。
+    let mut longest = p.params.iter().copied().fold(MAX_NAME, u64::max);
+    walk::exprs(p, &mut |e| match &e.kind {
+        ExprKind::Str(s) => longest = longest.max(s.len() as u64),
+        ExprKind::Call(f @ (Func::FsRead | Func::FsReadDir), args) => {
+            longest = longest.max(if *f == Func::FsReadDir { MAX_FILE_NAME } else { 0 });
+            if let Some(ExprKind::Int(n)) = args.get(1).map(|a| &a.kind) {
+                longest = longest.max(u64::try_from(*n).unwrap_or(0));
+            }
+        }
+        _ => {}
+    });
+    // 可变整数的范围：先什么都不假设，预跑三遍，一遍比一遍窄。每一遍的结论单独都成立。
+    let mut spans = vec![Span::ANY; p.locals.len()];
+    for _ in 0..3 {
+        let mut run = Run::new(p, longest, spans, false);
+        run.params()?;
+        run.block(&p.body)?;
+        spans = run.spans();
+    }
+    let mut run = Run::new(p, longest, spans, true);
+    run.params()?;
+    let (_, mut bill) = run.block(&p.body)?;
+    let left: Vec<LocalId> = bill.by_len.iter().map(|(v, _)| *v).collect();
+    run.settle(&left, &mut bill);
+    if bill.flat == u128::MAX || run.bytes == u128::MAX {
+        return Err("最坏情况大到算不出来".into());
+    }
+    Ok((bill.flat.div_ceil(STEP), run.bytes))
+}
+
+// ── 值 ────────────────────────────────────────────────────
+
+/// 一个整数的范围，两头都含。
+#[derive(Clone, Copy, PartialEq)]
+struct Span(i64, i64);
+
+impl Span {
+    const ANY: Span = Span(i64::MIN, i64::MAX);
+
+    fn hull(self, o: Span) -> Span {
+        Span(self.0.min(o.0), self.1.max(o.1))
+    }
+}
+
+/// 一段文字：最长多少字节；是从哪个变量里的文字切出来的（长度不超过那个变量里的文字现在的长度）。
+#[derive(Clone, Copy, PartialEq)]
+struct Text {
+    from: Option<LocalId>,
+    max: u64,
+}
+
+#[derive(Clone)]
+enum Val {
+    /// 不会有值：离开了，或者是 `None` 里面那个不存在的成员。
+    Void,
+    /// 没什么可记的。
+    Any,
+    Int(Span),
+    Str(Text),
+    Opt(Box<Val>),
+    Res(Box<Val>, Box<Val>),
+    Tup(Vec<Val>),
+    /// 每一项的样子；最多几项；从哪段文字里切出来的（端口表、进程表不是切出来的）。
+    /// 目录下的一串文件没有“那段文字”，但各个文件的内容加起来有上限，也记在这里。
+    Seq(Box<Val>, u64, Option<Text>),
+}
+
+const SHAPE: &str = "值的样子和类型对不上";
+
+/// 两条路各给出一个值，合起来是什么样。
+fn join(a: Val, b: Val) -> R<Val> {
+    let text = |s: Text, t: Text| Text { from: if s.from == t.from { s.from } else { None }, max: s.max.max(t.max) };
+    Ok(match (a, b) {
+        (Val::Void, v) | (v, Val::Void) => v,
+        (Val::Any, Val::Any) => Val::Any,
+        (Val::Int(x), Val::Int(y)) => Val::Int(x.hull(y)),
+        (Val::Str(s), Val::Str(t)) => Val::Str(text(s, t)),
+        (Val::Opt(x), Val::Opt(y)) => Val::Opt(Box::new(join(*x, *y)?)),
+        (Val::Res(x, e), Val::Res(y, f)) => Val::Res(Box::new(join(*x, *y)?), Box::new(join(*e, *f)?)),
+        (Val::Tup(xs), Val::Tup(ys)) if xs.len() == ys.len() => Val::Tup(xs.into_iter().zip(ys).map(|(x, y)| join(x, y)).collect::<R<_>>()?),
+        (Val::Seq(x, n, s), Val::Seq(y, m, t)) => Val::Seq(Box::new(join(*x, *y)?), n.max(m), s.zip(t).map(|(s, t)| text(s, t))),
+        _ => return Err(SHAPE.into()),
+    })
+}
+
+/// 这些变量出了作用域：值里不再提它们，只留下“最长多少”。
+fn forget(v: &mut Val, gone: &[LocalId]) {
+    let cut = |t: &mut Text| t.from = t.from.filter(|f| !gone.contains(f));
+    match v {
+        Val::Void | Val::Any | Val::Int(_) => {}
+        Val::Str(t) => cut(t),
+        Val::Opt(x) => forget(x, gone),
+        Val::Res(x, e) => {
+            forget(x, gone);
+            forget(e, gone);
+        }
+        Val::Tup(items) => items.iter_mut().for_each(|i| forget(i, gone)),
+        Val::Seq(x, _, t) => {
+            forget(x, gone);
+            t.iter_mut().for_each(cut);
+        }
+    }
+}
+
+// ── 账 ────────────────────────────────────────────────────
+
+/// 最多花多少粒：`flat + Σ 系数 × 某个变量里那段文字的长度`。
+///
+/// 长度不马上换成数字：一个文件切成的行再多、每行再长，加起来也不超过整个文件。循环那里靠这一条把账摊开。
+/// 加和乘都停在最大值，不会绕回小数字。
+#[derive(Clone, Default)]
+struct Bill {
+    flat: u128,
+    by_len: Vec<(LocalId, u128)>,
+}
+
+impl Bill {
+    fn of(flat: u128) -> Bill {
+        Bill { flat, by_len: Vec::new() }
+    }
+
+    fn pay(&mut self, n: u128) {
+        self.flat = self.flat.saturating_add(n);
+    }
+
+    fn pay_len(&mut self, v: LocalId, c: u128) {
+        match self.by_len.iter_mut().find(|(w, _)| *w == v) {
+            Some((_, old)) => *old = old.saturating_add(c),
+            None if c > 0 => self.by_len.push((v, c)),
+            None => {}
+        }
+    }
+
+    fn add(&mut self, o: Bill) {
+        self.pay(o.flat);
+        o.by_len.into_iter().for_each(|(v, c)| self.pay_len(v, c));
+    }
+
+    /// 两笔里只会花一笔：每一项都取大的。
+    fn or(mut self, o: Bill) -> Bill {
+        self.flat = self.flat.max(o.flat);
+        for (v, c) in o.by_len {
+            match self.by_len.iter_mut().find(|(w, _)| *w == v) {
+                Some((_, old)) => *old = c.max(*old),
+                None => self.by_len.push((v, c)),
+            }
+        }
+        self
+    }
+
+    fn take(&mut self, v: LocalId) -> u128 {
+        self.by_len.iter().position(|(w, _)| *w == v).map_or(0, |i| self.by_len.swap_remove(i).1)
+    }
+}
+
+// ── 走一遍 ────────────────────────────────────────────────
+
+struct Run<'a> {
+    program: &'a Program,
+    longest: u64,
+    /// 可变整数在整个程序里的范围。
+    spans: Vec<Span>,
+    /// 正式的一遍：算不出来、可能出错的地方要拒。预跑时不拒，当作“什么都可能”。
+    strict: bool,
+    /// 不可变的变量现在是什么样。
+    vals: Vec<Option<Val>>,
+    /// 变量里那段文字最长多少（只对当过 `Text::from` 的变量有意义）。
+    len: Vec<u64>,
+    /// 当过 `Text::from`、还没出作用域的变量。
+    sources: Vec<LocalId>,
+    /// 可变整数：直接赋过的值；所有累加合起来最多往下、往上推多远。
+    set: Vec<Option<Span>>,
+    pushed: Vec<(u128, u128)>,
+    /// 因为条件而临时收窄的变量，原来的样子。
+    undo: Vec<(LocalId, Option<Val>)>,
+    /// 现在这一句最多执行几次。
+    times: u128,
+    bytes: u128,
+}
+
+impl<'a> Run<'a> {
+    fn new(program: &'a Program, longest: u64, spans: Vec<Span>, strict: bool) -> Run<'a> {
+        let n = program.locals.len();
+        Run { program, longest, spans, strict, vals: vec![None; n], len: vec![0; n], sources: Vec::new(), set: vec![None; n], pushed: vec![(0, 0); n], undo: Vec::new(), times: 1, bytes: 0 }
+    }
+
+    /// 探针的参数一开始就有值，最长多少写在参数上。
+    fn params(&mut self) -> R<()> {
+        (0..).zip(&self.program.params).try_for_each(|(i, max)| self.bind(i, Val::Str(Text { from: None, max: *max })))
+    }
+
+    /// 预跑完，可变整数各在什么范围里。
+    fn spans(&self) -> Vec<Span> {
+        let shift = |base: i64, by: u128, sign: i128| i128::from(base) + sign * i128::try_from(by).unwrap_or(1 << 100).min(1 << 100);
+        (self.set.iter().zip(&self.pushed))
+            .map(|(set, (down, up))| match set {
+                None => Span::ANY,
+                Some(s) => Span(i64::try_from(shift(s.0, *down, -1)).unwrap_or(i64::MIN), i64::try_from(shift(s.1, *up, 1)).unwrap_or(i64::MAX)),
+            })
+            .collect()
+    }
+
+    fn refuse<T>(&self, msg: &str, otherwise: T) -> R<T> {
+        if self.strict {
+            Err(msg.into())
+        } else {
+            Ok(otherwise)
+        }
+    }
+
+    /// 只知道类型时，一个值最多是什么样。
+    fn any(&self, ty: &Ty) -> Val {
+        let text = Text { from: None, max: self.longest };
+        match ty {
+            Ty::Never => Val::Void,
+            Ty::Int => Val::Int(Span::ANY),
+            Ty::Str => Val::Str(text),
+            Ty::Option(t) => Val::Opt(Box::new(self.any(t))),
+            Ty::Result(t, e) => Val::Res(Box::new(self.any(t)), Box::new(self.any(e))),
+            Ty::Tuple(items) => Val::Tup(items.iter().map(|t| self.any(t)).collect()),
+            Ty::Seq(item) => {
+                let (max, text) = match **item {
+                    Ty::Listener => (MAX_LISTENERS, None),
+                    Ty::Proc => (MAX_PROCS, None),
+                    Ty::Tuple(_) => (MAX_FILES, Some(text)),
+                    // 别的都是从文字里切出来的。
+                    _ => (self.longest.saturating_add(1), Some(text)),
+                };
+                Val::Seq(Box::new(self.any(item)), max, text)
+            }
+            Ty::Bool | Ty::Unit | Ty::Finding | Ty::FsError | Ty::Listener | Ty::Proc => Val::Any,
+        }
+    }
+
+    fn local(&self, id: LocalId) -> R<&'a wye_core::ir::Local> {
+        self.program.locals.get(id as usize).ok_or_else(|| format!("没有变量 ${id}"))
+    }
+
+    /// 变量拿到一个值。
+    fn bind(&mut self, id: LocalId, v: Val) -> R<()> {
+        let (i, l) = (id as usize, self.local(id)?);
+        if l.mutable {
+            self.put(i, &v);
+            return Ok(());
+        }
+        self.vals[i] = Some(match v {
+            // 一段说不出来历的文字：从这里起，按“这个变量的长度”记账。
+            Val::Str(Text { from: None, max }) => {
+                self.len[i] = max;
+                self.sources.push(id);
+                Val::Str(Text { from: Some(id), max })
+            }
+            v => v,
+        });
+        Ok(())
+    }
+
+    /// 可变变量被直接赋了一个值。只有整数要记。
+    fn put(&mut self, i: usize, v: &Val) {
+        if let Val::Int(s) = v {
+            self.set[i] = Some(self.set[i].map_or(*s, |old| old.hull(*s)));
+        }
+    }
+
+    fn pat(&mut self, p: &Pat, v: &Val) -> R<()> {
+        match (p, v) {
+            (Pat::Bind(id), v) => self.bind(*id, v.clone()),
+            (Pat::Variant(_, subs) | Pat::Tuple(subs), Val::Void) => subs.iter().try_for_each(|s| self.pat(s, &Val::Void)),
+            (Pat::Variant(Variant::Some, subs), Val::Opt(x)) | (Pat::Variant(Variant::Ok, subs), Val::Res(x, _)) | (Pat::Variant(Variant::Err, subs), Val::Res(_, x)) => subs.iter().try_for_each(|s| self.pat(s, x)),
+            (Pat::Variant(_, subs), _) if subs.is_empty() => Ok(()),
+            (Pat::Tuple(subs), Val::Tup(items)) if subs.len() == items.len() => subs.iter().zip(items).try_for_each(|(s, i)| self.pat(s, i)),
+            (Pat::Tuple(subs), Val::Any) if subs.is_empty() => Ok(()),
+            // “多选一”里没有变量。
+            (Pat::Wild | Pat::Int(_) | Pat::Str(_) | Pat::Bool(_) | Pat::Or(_), _) => Ok(()),
+            _ => Err(SHAPE.into()),
+        }
+    }
+
+    /// 这些变量的长度换成各自的上限，并进固定的部分。
+    fn settle(&self, gone: &[LocalId], bill: &mut Bill) {
+        for v in gone {
+            let c = bill.take(*v);
+            bill.pay(c.saturating_mul(u128::from(self.len[*v as usize])));
+        }
+    }
+
+    /// 从第 `mark` 个起的来源出了作用域。
+    fn leave(&mut self, mark: usize, bills: [&mut Bill; 2], v: &mut Val) {
+        let gone = self.sources.split_off(mark);
+        for b in bills {
+            self.settle(&gone, b);
+        }
+        forget(v, &gone);
+    }
+
+    /// 把这几段文字扫一遍。
+    fn scan(texts: &[Text]) -> Bill {
+        let mut bill = Bill::of(if texts.is_empty() { 0 } else { ROUND_UP });
+        for t in texts {
+            match t.from {
+                Some(v) => bill.pay_len(v, 1),
+                None => bill.pay(u128::from(t.max)),
+            }
+        }
+        bill
+    }
+
+    fn block(&mut self, b: &Block) -> R<(Val, Bill)> {
+        let (mark, undo) = (self.sources.len(), self.undo.len());
+        let mut bill = Bill::default();
+        for s in &b.stmts {
+            bill.pay(STEP);
+            bill.add(self.stmt(s)?);
+            // `if 条件 { 离开 }` 之后：条件一定不成立。
+            if let Stmt::Expr(Expr { kind: ExprKind::If(cond, Block { ty: Ty::Never, .. }, None), .. }) = s {
+                self.assume(cond, false);
+            }
+        }
+        let mut val = match &b.tail {
+            Some(e) => {
+                let (v, c) = self.expr(e)?;
+                bill.add(c);
+                v
+            }
+            None if b.ty == Ty::Never => Val::Void,
+            None => Val::Any,
+        };
+        self.restore(undo);
+        self.leave(mark, [&mut bill, &mut Bill::default()], &mut val);
+        Ok((val, bill))
+    }
+
+    /// 不含语句自己的那一步。
+    fn stmt(&mut self, s: &Stmt) -> R<Bill> {
+        match s {
+            Stmt::Let { pat, init, else_ } => {
+                let (v, mut bill) = self.expr(init)?;
+                bill.pay(pat_cost(pat));
+                if let Some(b) = else_ {
+                    bill.add(self.block(b)?.1);
+                }
+                self.pat(pat, &v)?;
+                Ok(bill)
+            }
+            Stmt::For { pat, iter, body, .. } => self.for_(pat, iter, body),
+            Stmt::Assign { local, value } => self.assign(*local, value),
+            Stmt::Expr(e) => Ok(self.expr(e)?.1),
+        }
+    }
+
+    fn assign(&mut self, id: LocalId, value: &Expr) -> R<Bill> {
+        let i = id as usize;
+        // 预跑时，`x = x + d`、`x = d + x`、`x = x - d` 不算“赋了一个新值”：
+        // 记下它最多能把 x 推多远——这一句最多执行几次 × d 最大多少。
+        if let (false, ExprKind::Binary(op @ (BinOp::Add | BinOp::Sub), a, b)) = (self.strict, &value.kind) {
+            let itself = |e: &Expr| matches!(e.kind, ExprKind::Local(v) if v == id);
+            let by = match op {
+                _ if itself(a) => Some(b),
+                BinOp::Add if itself(b) => Some(a),
+                _ => None,
+            };
+            if let Some(by) = by {
+                let (v, bill) = self.expr(by)?;
+                let Span(lo, hi) = int(&v)?;
+                let (mut down, mut up) = (u128::from(lo.min(0).unsigned_abs()), u128::from(hi.max(0).unsigned_abs()));
+                if *op == BinOp::Sub {
+                    std::mem::swap(&mut down, &mut up);
+                }
+                let p = &mut self.pushed[i];
+                p.0 = p.0.saturating_add(down.saturating_mul(self.times));
+                p.1 = p.1.saturating_add(up.saturating_mul(self.times));
+                return Ok(bill);
+            }
+        }
+        let (v, bill) = self.expr(value)?;
+        self.put(i, &v);
+        Ok(bill)
+    }
+
+    fn for_(&mut self, pat: &Pat, iter: &Iter, body: &Block) -> R<Bill> {
+        let mark = self.sources.len();
+        // 最多几圈；切的是哪段文字；循环变量如果就是切出来的那一段，是谁。
+        let (mut bill, rounds, whole, piece) = match iter {
+            Iter::Range(lo, hi) => {
+                let (l, mut bill) = self.expr(lo)?;
+                let (h, c) = self.expr(hi)?;
+                bill.add(c);
+                let (Span(from, _), Span(_, to)) = (int(&l)?, int(&h)?);
+                let rounds = if from == i64::MIN || to == i64::MAX {
+                    self.refuse("循环的圈数没有上界", u128::MAX)?
+                } else {
+                    (i128::from(to) - i128::from(from)).max(0) as u128
+                };
+                self.pat(pat, &Val::Int(Span(from, to.saturating_sub(1).max(from))))?;
+                (bill, rounds, None, None)
+            }
+            Iter::Each(seq) => {
+                let (v, mut bill) = self.expr(seq)?;
+                let (item, max, whole) = match v {
+                    Val::Seq(item, max, whole) => (*item, max, whole),
+                    Val::Void => (Val::Void, 0, None),
+                    _ => return Err(SHAPE.into()),
+                };
+                // 直接写 `t.lines()`、`t.split(…)` 时，切的这一遍调用时收过了；遍历一个存起来的值，要重新切一遍。
+                if let (Some(t), false) = (whole, matches!(seq.kind, ExprKind::Call(Func::StrLines | Func::StrSplit, _))) {
+                    bill.add(Self::scan(&[t]));
+                }
+                let piece = match (pat, &item, whole) {
+                    (Pat::Bind(id), Val::Str(t), Some(_)) if !self.local(*id)?.mutable => {
+                        self.len[*id as usize] = t.max;
+                        self.vals[*id as usize] = Some(Val::Str(Text { from: Some(*id), max: t.max }));
+                        Some(*id)
+                    }
+                    // 目录下的一个文件：内容放在哪个变量里，就按哪个变量的长度记账。
+                    (Pat::Bind(id), Val::Tup(_), Some(_)) => Some(self.file(pat, *id, item)?),
+                    (Pat::Tuple(subs), Val::Tup(_), Some(_)) => match subs.as_slice() {
+                        [_, Pat::Bind(id)] => Some(self.file(pat, *id, item)?),
+                        _ => {
+                            self.pat(pat, &item)?;
+                            None
+                        }
+                    },
+                    _ => {
+                        self.pat(pat, &item)?;
+                        None
+                    }
+                };
+                (bill, u128::from(max), whole, piece)
+            }
+        };
+        let outer = self.times;
+        self.times = outer.saturating_mul(rounds);
+        let round = self.block(body);
+        self.times = outer;
+        let mut round = round?.1;
+        round.pay(STEP + pat_cost(pat));
+        self.leave(mark, [&mut round, &mut Bill::default()], &mut Val::Any);
+        // 按“这一段的长度”记的账：各圈的长度加起来不超过整段文字。
+        let per_byte = piece.map_or(0, |v| round.take(v));
+
+        match whole.and_then(|t| t.from.map(|v| (v, t))) {
+            // 圈数不超过 len(v) + 1：固定的部分、别的变量的部分都乘上它；两个长度相乘时，把其中一个换成上限。
+            Some((v, _)) => {
+                let mut on_v = round.flat.saturating_add(per_byte);
+                for (w, c) in &round.by_len {
+                    on_v = on_v.saturating_add(c.saturating_mul(u128::from(self.len[*w as usize])));
+                }
+                bill.add(round);
+                bill.pay_len(v, on_v);
+            }
+            None => {
+                bill.pay(round.flat.saturating_mul(rounds));
+                if rounds > 0 {
+                    round.by_len.iter().for_each(|(w, c)| bill.pay_len(*w, c.saturating_mul(rounds)));
+                }
+                bill.pay(per_byte.saturating_mul(whole.map_or(0, |t| u128::from(t.max))));
+            }
+        }
+        Ok(bill)
+    }
+
+    /// 循环变量拿到目录下的一个文件（名字，内容）。内容的长度从这里起记在变量 `id` 名下；给出 `id`。
+    fn file(&mut self, pat: &Pat, id: LocalId, item: Val) -> R<LocalId> {
+        let Val::Tup(mut parts) = item else { return Err(SHAPE.into()) };
+        let Some(Val::Res(ok, _)) = parts.last_mut() else { return Err(SHAPE.into()) };
+        match &mut **ok {
+            Val::Str(t) => {
+                self.local(id)?;
+                self.len[id as usize] = t.max;
+                t.from = Some(id);
+            }
+            Val::Void => {}
+            _ => return Err(SHAPE.into()),
+        }
+        self.pat(pat, &Val::Tup(parts))?;
+        Ok(id)
+    }
+
+    fn all(&mut self, items: &[Expr]) -> R<(Vec<Val>, Bill)> {
+        let (mut vals, mut bill) = (Vec::new(), Bill::default());
+        for e in items {
+            let (v, c) = self.expr(e)?;
+            vals.push(v);
+            bill.add(c);
+        }
+        Ok((vals, bill))
+    }
+
+    fn expr(&mut self, e: &Expr) -> R<(Val, Bill)> {
+        let (val, mut bill) = match &e.kind {
+            ExprKind::Int(n) => (Val::Int(Span(*n, *n)), Bill::default()),
+            ExprKind::Str(s) => (Val::Str(Text { from: None, max: s.len() as u64 }), Bill::default()),
+            ExprKind::Bool(_) => (Val::Any, Bill::default()),
+            ExprKind::Break | ExprKind::Continue => (Val::Void, Bill::default()),
+            ExprKind::Local(id) => {
+                let l = self.local(*id)?;
+                let v = match &self.vals[*id as usize] {
+                    // 可变的变量随时会被改：整数用预跑得到的范围，别的只按类型说。
+                    _ if l.mutable && l.ty == Ty::Int => Val::Int(self.spans[*id as usize]),
+                    Some(v) if !l.mutable => v.clone(),
+                    _ => self.any(&l.ty),
+                };
+                (v, Bill::default())
+            }
+            ExprKind::Call(f, args) => self.call(*f, args)?,
+            ExprKind::Make(v, args) => {
+                let (mut vals, bill) = self.all(args)?;
+                let mut one = || Box::new(vals.pop().unwrap_or(Val::Void));
+                let val = match v {
+                    Variant::Some | Variant::None => Val::Opt(one()),
+                    Variant::Ok => Val::Res(one(), Box::new(Val::Void)),
+                    Variant::Err => Val::Res(Box::new(Val::Void), one()),
+                    Variant::FsNotFound | Variant::FsDenied | Variant::FsTooBig | Variant::FsNotFile | Variant::FsOther => Val::Any,
+                };
+                (val, bill)
+            }
+            ExprKind::Field(inner, f) => {
+                let val = match f {
+                    Field::ListenerPort => Val::Int(Span(0, MAX_PORT)),
+                    Field::ProcPid => Val::Int(Span(0, MAX_PID)),
+                    Field::ListenerProcess | Field::ProcName => Val::Str(Text { from: None, max: MAX_NAME }),
+                };
+                (val, self.expr(inner)?.1)
+            }
+            ExprKind::Unary(op, inner) => {
+                let (v, bill) = self.expr(inner)?;
+                let val = match op {
+                    UnOp::Not => Val::Any,
+                    UnOp::Neg => Val::Int(match int(&v)? {
+                        Span(i64::MIN, _) => self.refuse(OVERFLOW, Span::ANY)?,
+                        Span(lo, hi) => Span(-hi, -lo),
+                    }),
+                };
+                (val, bill)
+            }
+            ExprKind::Binary(op, a, b) => {
+                let (x, mut bill) = self.expr(a)?;
+                let (y, c) = self.expr(b)?;
+                bill.add(c);
+                let val = match op {
+                    BinOp::Eq | BinOp::Ne => {
+                        // 比两段文字，要把它们扫一遍。
+                        if let (Val::Str(s), Val::Str(t)) = (&x, &y) {
+                            bill.add(Self::scan(&[*s, *t]));
+                        }
+                        Val::Any
+                    }
+                    BinOp::Or | BinOp::And | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => Val::Any,
+                    BinOp::BitOr | BinOp::BitAnd | BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => Val::Int(self.arith(*op, int(&x)?, int(&y)?)?),
+                };
+                (val, bill)
+            }
+            ExprKind::Tuple(items) => {
+                let (vals, bill) = self.all(items)?;
+                (if vals.is_empty() { Val::Any } else { Val::Tup(vals) }, bill)
+            }
+            ExprKind::Block(b) => self.block(b)?,
+            ExprKind::If(cond, then, other) => {
+                let (_, mut bill) = self.expr(cond)?;
+                let undo = self.undo.len();
+                self.assume(cond, true);
+                let (a, x) = self.block(then)?;
+                self.restore(undo);
+                let (b, y) = match other {
+                    None => (Val::Any, Bill::default()),
+                    Some(other) => {
+                        self.assume(cond, false);
+                        let out = self.expr(other)?;
+                        self.restore(undo);
+                        out
+                    }
+                };
+                bill.add(x.or(y));
+                (join(a, b)?, bill)
+            }
+            ExprKind::Match(subject, arms) => {
+                let (subject, mut bill) = self.expr(subject)?;
+                let (mut out, mut dearest) = (Val::Void, Bill::default());
+                for arm in arms {
+                    let (mark, undo) = (self.sources.len(), self.undo.len());
+                    // 每一支的模式和条件都当作试过。
+                    let mut tried = Bill::of(pat_cost(&arm.pat));
+                    self.pat(&arm.pat, &subject)?;
+                    if let Some(g) = &arm.guard {
+                        tried.add(self.expr(g)?.1);
+                        self.assume(g, true);
+                    }
+                    let (mut v, mut body) = self.expr(&arm.body)?;
+                    self.restore(undo);
+                    self.leave(mark, [&mut tried, &mut body], &mut v);
+                    bill.add(tried);
+                    dearest = dearest.or(body);
+                    out = join(out, v)?;
+                }
+                bill.add(dearest);
+                (out, bill)
+            }
+            ExprKind::Return(inner) => (Val::Void, self.expr(inner)?.1),
+        };
+        bill.pay(STEP);
+        Ok((val, bill))
+    }
+
+    fn call(&mut self, f: Func, args: &[Expr]) -> R<(Val, Bill)> {
+        let (vals, mut bill) = self.all(args)?;
+        if f.needs().is_some() {
+            bill.pay(u128::from(SYSTEM) * STEP);
+        }
+        let texts: Vec<Text> = vals.iter().filter_map(|v| if let Val::Str(t) = v { Some(*t) } else { None }).collect();
+        if f.scans() && f != Func::SeqNth {
+            bill.add(Self::scan(&texts));
+        }
+        // 接收者（`Str` 的方法）那段文字。类型核对过，一定有；接收者不会有值时，当作空的。
+        let recv = texts.first().copied().unwrap_or(Text { from: None, max: 0 });
+        let opt = |v| Val::Opt(Box::new(v));
+        let val = match f {
+            Func::FsRead | Func::FsReadDir => {
+                // 一次最多读多少，只能直接写成一个大于 0 的数字。
+                let max = match args.get(1).map(|a| &a.kind) {
+                    Some(ExprKind::Int(n)) if *n > 0 => n.unsigned_abs(),
+                    _ => return Err("读文件的 max 只能直接写成一个大于 0 的数字".into()),
+                };
+                self.bytes = self.bytes.saturating_add(u128::from(max).saturating_mul(self.times));
+                bill.pay(ROUND_UP + u128::from(max));
+                let whole = Text { from: None, max };
+                let content = Val::Res(Box::new(Val::Str(whole)), Box::new(Val::Any));
+                if f == Func::FsReadDir {
+                    // 每个文件各碰一次系统；内容加起来不超过 max。
+                    bill.pay(u128::from(MAX_FILES * SYSTEM) * STEP);
+                    let name = Val::Str(Text { from: None, max: MAX_FILE_NAME });
+                    Val::Res(Box::new(Val::Seq(Box::new(Val::Tup(vec![name, content])), MAX_FILES, Some(whole))), Box::new(Val::Any))
+                } else {
+                    content
+                }
+            }
+            Func::FsMode => Val::Res(Box::new(Val::Int(Span(0, MAX_MODE))), Box::new(Val::Any)),
+            Func::HostListeners => Val::Seq(Box::new(Val::Any), MAX_LISTENERS, None),
+            Func::HostProcs => Val::Seq(Box::new(Val::Any), MAX_PROCS, None),
+            // 切出来的每一段都是原文的一部分；最多“长度 + 1”段。
+            Func::StrLines | Func::StrSplit => Val::Seq(Box::new(Val::Str(recv)), recv.max.saturating_add(1), Some(recv)),
+            Func::StrTrim => Val::Str(recv),
+            Func::StrStripPrefix => opt(Val::Str(recv)),
+            Func::StrSplitOnce => opt(Val::Tup(vec![Val::Str(recv), Val::Str(recv)])),
+            // 文件里写的数字可以是任何数。
+            Func::StrParseInt => opt(Val::Int(Span::ANY)),
+            Func::SeqNth => match vals.into_iter().next() {
+                Some(Val::Seq(item, _, whole)) => {
+                    // 取第 n 项要从头切起。
+                    bill.add(Self::scan(whole.as_slice()));
+                    Val::Opt(item)
+                }
+                Some(Val::Void) => Val::Void,
+                _ => return Err(SHAPE.into()),
+            },
+            Func::FsExists | Func::FindingPass | Func::FindingHit | Func::FindingSkipped | Func::StrStartsWith | Func::StrEndsWith | Func::StrContains | Func::StrEqIgnoreCase | Func::StrIsEmpty | Func::ListenerLoopback => Val::Any,
+        };
+        Ok((val, bill))
+    }
+
+    /// 两个范围里的数做一次运算，结果在什么范围里。
+    fn arith(&self, op: BinOp, x: Span, y: Span) -> R<Span> {
+        let ((a, b), (c, d)) = ((i128::from(x.0), i128::from(x.1)), (i128::from(y.0), i128::from(y.1)));
+        // 四个角里最小的和最大的。乘法、除数不变号的除法，极值都在角上。
+        let corners = |f: fn(i128, i128) -> i128| {
+            let all = [f(a, c), f(a, d), f(b, c), f(b, d)];
+            all.iter().fold((all[0], all[0]), |(lo, hi), n| (lo.min(*n), hi.max(*n)))
+        };
+        let (lo, hi) = match op {
+            BinOp::Add => (a + c, b + d),
+            BinOp::Sub => (a - d, b - c),
+            BinOp::Mul => corners(|x, y| x * y),
+            BinOp::Div | BinOp::Rem if c <= 0 && d >= 0 => return self.refuse("除数可能是 0", Span::ANY),
+            // 最小的负数除以 -1，结果装不下。
+            BinOp::Div | BinOp::Rem if x.0 == i64::MIN && c <= -1 && d >= -1 => return self.refuse(OVERFLOW, Span::ANY),
+            BinOp::Div => corners(|x, y| x / y),
+            BinOp::Rem => {
+                let most = c.abs().max(d.abs()) - 1;
+                (if a < 0 { -most } else { 0 }, if b > 0 { most } else { 0 })
+            }
+            // 有一边不是负数，“与”就不是负数，也不会比那一边大。
+            BinOp::BitAnd => match (a >= 0, c >= 0) {
+                (true, true) => (0, b.min(d)),
+                (true, false) => (0, b),
+                (false, true) => (0, d),
+                (false, false) => return Ok(Span::ANY),
+            },
+            // 两边都不是负数，“或”不会超出两边用到的位。
+            BinOp::BitOr if a >= 0 && c >= 0 => (0, ((b.max(d) + 1) as u128).next_power_of_two() as i128 - 1),
+            _ => return Ok(Span::ANY),
+        };
+        match (i64::try_from(lo), i64::try_from(hi)) {
+            (Ok(lo), Ok(hi)) => Ok(Span(lo, hi)),
+            _ => self.refuse(OVERFLOW, Span::ANY),
+        }
+    }
+
+    // ── 条件 ──────────────────────────────────────────────
+
+    /// 接下来的代码里 `cond` 是真（或假）：把能收窄的不可变整数收窄。
+    fn assume(&mut self, cond: &Expr, truth: bool) {
+        let mut facts = Vec::new();
+        self.facts(cond, truth, &mut facts);
+        for (id, to) in facts {
+            let slot = &mut self.vals[id as usize];
+            let Some(Val::Int(now)) = slot else { continue };
+            let both = Span(now.0.max(to.0), now.1.min(to.1));
+            // 没有重叠：这段代码走不到，不用管。
+            if both.0 <= both.1 {
+                self.undo.push((id, slot.replace(Val::Int(both))));
+            }
+        }
+    }
+
+    fn restore(&mut self, mark: usize) {
+        for (id, old) in self.undo.drain(mark..).rev() {
+            self.vals[id as usize] = old;
+        }
+    }
+
+    fn facts(&self, cond: &Expr, truth: bool, out: &mut Vec<(LocalId, Span)>) {
+        match &cond.kind {
+            ExprKind::Unary(UnOp::Not, inner) => self.facts(inner, !truth, out),
+            // “且”成立，两边都成立；“或”不成立，两边都不成立。另外两种情况说不出是哪一边。
+            ExprKind::Binary(op @ (BinOp::And | BinOp::Or), a, b) if truth == (*op == BinOp::And) => {
+                self.facts(a, truth, out);
+                self.facts(b, truth, out);
+            }
+            ExprKind::Binary(op, a, b) => {
+                if let (ExprKind::Local(id), Some(c)) = (&a.kind, self.known(b)) {
+                    out.extend(side(*op, truth, false, c).map(|s| (*id, s)));
+                } else if let (Some(c), ExprKind::Local(id)) = (self.known(a), &b.kind) {
+                    out.extend(side(*op, truth, true, c).map(|s| (*id, s)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 一眼看得出是哪个数：写明的数字，或者值已经确定的不可变变量。
+    fn known(&self, e: &Expr) -> Option<i64> {
+        match &e.kind {
+            ExprKind::Int(n) => Some(*n),
+            ExprKind::Unary(UnOp::Neg, inner) => match inner.kind {
+                ExprKind::Int(n) => n.checked_neg(),
+                _ => None,
+            },
+            ExprKind::Local(id) => match self.vals.get(*id as usize) {
+                Some(Some(Val::Int(Span(lo, hi)))) if lo == hi => Some(*lo),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+/// `x op c`（`flipped` 时是 `c op x`）是真（或假），x 在什么范围里。
+fn side(op: BinOp, truth: bool, flipped: bool, c: i64) -> Option<Span> {
+    let below = |hi| Span(i64::MIN, hi);
+    let above = |lo| Span(lo, i64::MAX);
+    // 一共只有四种样子：x < c、x <= c、x > c、x >= c。取反、左右对调都是在它们之间换。
+    let (less, with_c) = match op {
+        BinOp::Lt => (true, false),
+        BinOp::Le => (true, true),
+        BinOp::Gt => (false, false),
+        BinOp::Ge => (false, true),
+        BinOp::Eq if truth => return Some(Span(c, c)),
+        BinOp::Ne if !truth => return Some(Span(c, c)),
+        _ => return None,
+    };
+    match (less ^ flipped ^ !truth, with_c ^ !truth) {
+        (true, true) => Some(below(c)),
+        (true, false) => c.checked_sub(1).map(below),
+        (false, true) => Some(above(c)),
+        (false, false) => c.checked_add(1).map(above),
+    }
+}
+
+const OVERFLOW: &str = "算术可能超出 64 位整数的范围";
+
+fn int(v: &Val) -> R<Span> {
+    match v {
+        Val::Int(s) => Ok(*s),
+        // 不会有值，说它是什么都行。
+        Val::Void => Ok(Span(0, 0)),
+        _ => Err(SHAPE.into()),
+    }
+}
+
+/// 拿一个值去对这个模式：每个模式节点一步，文字另按长度收。
+fn pat_cost(p: &Pat) -> u128 {
+    STEP.saturating_add(match p {
+        Pat::Str(s) if !s.is_empty() => ROUND_UP + s.len() as u128,
+        Pat::Variant(_, subs) | Pat::Tuple(subs) | Pat::Or(subs) => subs.iter().map(pat_cost).fold(0, u128::saturating_add),
+        Pat::Wild | Pat::Bind(_) | Pat::Int(_) | Pat::Str(_) | Pat::Bool(_) => 0,
+    })
+}

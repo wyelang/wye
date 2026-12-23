@@ -1,0 +1,238 @@
+//! 语法树。只记录写了什么，不做任何判断：类型、权限、上界都是后面几层的事。
+
+use crate::span::Span;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct File {
+    pub check: Check,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ident {
+    pub name: String,
+    pub span: Span,
+}
+
+/// 探针的一个参数：`line: Str max 8K`。类型只有 `Str`，最长多少字节必须写。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Param {
+    pub name: Ident,
+    pub max: u64,
+}
+
+/// 一项检查或者一个探针：名字、返回类型、契约、程序体。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Check {
+    /// `probe`：给它文字，还你数据。`check` 没有参数，给出结论。
+    pub probe: bool,
+    pub params: Vec<Param>,
+    pub name: Ident,
+    pub ret: Type,
+    pub contract: Vec<Clause>,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Clause {
+    pub kind: ClauseKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClauseKind {
+    /// 可以读这些文件的内容。
+    Reads(Vec<StrLit>),
+    /// 可以看这些文件在不在、权限位和大小，看不到内容。
+    Stats(Vec<StrLit>),
+    /// 可以看节点采集好的事实：`ports`（监听端口）、`procs`（进程）。
+    Sees(Vec<Ident>),
+    Budget(Vec<BudgetItem>),
+    /// 一定终止，不会崩溃。
+    Total,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StrLit {
+    pub value: String,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BudgetKind {
+    Steps,
+    Bytes,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BudgetItem {
+    pub kind: BudgetKind,
+    pub value: u64,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Type {
+    pub kind: TypeKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TypeKind {
+    /// `Finding`、`Option<Str>`、`Result<Text, FsError>`
+    Named { name: Ident, args: Vec<Type> },
+    Tuple(Vec<Type>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    /// 最后一个不带分号的表达式，是这个块的值。
+    pub tail: Option<Box<Expr>>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StmtKind {
+    /// `let 模式 = 初值;`，或者带 `else { 跳走 }`。
+    Let { mutable: bool, pat: Pat, ty: Option<Type>, init: Expr, else_: Option<Block> },
+    For { pat: Pat, iter: Iter, body: Block },
+    Assign { target: Ident, op: AssignOp, value: Expr },
+    Expr(Expr),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Iter {
+    /// `for x in 某个能遍历的东西`
+    Expr(Expr),
+    /// `for i in 下界..上界`
+    Range { lo: Expr, hi: Expr },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssignOp {
+    Set,
+    Add,
+    Sub,
+    Mul,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExprKind {
+    Int(u64),
+    Str(String),
+    Bool(bool),
+    /// 变量、变体或函数的名字：`text`、`None`、`Finding::pass`
+    Path(Vec<Ident>),
+    Unary { op: UnOp, expr: Box<Expr> },
+    Binary { op: BinOp, lhs: Box<Expr>, rhs: Box<Expr> },
+    /// `fs::read("/etc/x", max: 256K)`
+    Call { callee: Vec<Ident>, args: Vec<Arg> },
+    /// `text.lines()`
+    MethodCall { recv: Box<Expr>, name: Ident, args: Vec<Arg> },
+    /// `listener.port`
+    Field { recv: Box<Expr>, name: Ident },
+    Tuple(Vec<Expr>),
+    Block(Block),
+    If { cond: Box<Expr>, then: Block, else_: Option<Box<Expr>> },
+    Match { scrutinee: Box<Expr>, arms: Vec<Arm> },
+    Return(Option<Box<Expr>>),
+    Break,
+    Continue,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Arg {
+    /// `max: 256K` 里的 `max`
+    pub name: Option<Ident>,
+    pub value: Expr,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Arm {
+    pub pat: Pat,
+    pub guard: Option<Expr>,
+    pub body: Expr,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnOp {
+    Not,
+    Neg,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinOp {
+    Or,
+    And,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    BitOr,
+    BitAnd,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+}
+
+impl BinOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            BinOp::Or => "||",
+            BinOp::And => "&&",
+            BinOp::Eq => "==",
+            BinOp::Ne => "!=",
+            BinOp::Lt => "<",
+            BinOp::Le => "<=",
+            BinOp::Gt => ">",
+            BinOp::Ge => ">=",
+            BinOp::BitOr => "|",
+            BinOp::BitAnd => "&",
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Mul => "*",
+            BinOp::Div => "/",
+            BinOp::Rem => "%",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pat {
+    pub kind: PatKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PatKind {
+    /// `_`
+    Wild,
+    /// 小写开头的名字：绑定一个变量。
+    Bind(Ident),
+    Int { value: u64, negative: bool },
+    Str(String),
+    Bool(bool),
+    /// 大写开头的名字：匹配一个变体，比如 `Ok(text)`、`None`。
+    Variant { path: Vec<Ident>, args: Vec<Pat> },
+    Tuple(Vec<Pat>),
+    /// `3306 | 5432`
+    Or(Vec<Pat>),
+}

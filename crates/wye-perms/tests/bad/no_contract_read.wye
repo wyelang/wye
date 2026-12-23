@@ -1,0 +1,11 @@
+// 期望 4:29 程序要碰的每个文件都要在契约里写明
+check t() -> Finding
+{
+    let Ok(text) = fs::read("/etc/passwd", max: 1K) else {
+        return Finding::skipped("读不了");
+    };
+    if text.is_empty() {
+        return Finding::hit("空的");
+    }
+    Finding::pass()
+}

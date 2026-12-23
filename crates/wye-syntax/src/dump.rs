@@ -1,0 +1,185 @@
+//! 把语法树印成带括号的文字，给 `wye parse --ast` 和测试用。
+//!
+//! 每个节点是一对括号，第一个词是节点的种类：`a + b * c` 印成 `(+ a (* b c))`。
+//! 这样运算符的结合方式一眼能看出来，测试里也好写。
+
+use crate::ast::*;
+
+/// 括号树：要么是一个词，要么是一串子树。
+pub enum S {
+    Atom(String),
+    List(Vec<S>),
+}
+
+fn atom(s: impl Into<String>) -> S {
+    S::Atom(s.into())
+}
+
+fn list(head: &str, rest: impl IntoIterator<Item = S>) -> S {
+    S::List(std::iter::once(atom(head)).chain(rest).collect())
+}
+
+fn quoted(s: &str) -> S {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out += "\\\"",
+            '\\' => out += "\\\\",
+            '\n' => out += "\\n",
+            '\r' => out += "\\r",
+            '\t' => out += "\\t",
+            '\0' => out += "\\0",
+            c => out.push(c),
+        }
+    }
+    atom(out + "\"")
+}
+
+fn path(segs: &[Ident]) -> S {
+    atom(segs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::"))
+}
+
+impl S {
+    /// 印成一行。
+    pub fn compact(&self) -> String {
+        match self {
+            S::Atom(a) => a.clone(),
+            S::List(items) => format!("({})", items.iter().map(S::compact).collect::<Vec<_>>().join(" ")),
+        }
+    }
+
+    /// 印成多行：一行放得下（`width` 列以内）就放一行，放不下就每个子树另起一行并缩进。
+    pub fn pretty(&self, width: usize) -> String {
+        let mut out = String::new();
+        self.write(&mut out, 0, width);
+        out
+    }
+
+    fn write(&self, out: &mut String, indent: usize, width: usize) {
+        let flat = self.compact();
+        let S::List(items) = self else { return out.push_str(&flat) };
+        if indent + flat.chars().count() <= width || items.len() < 2 {
+            return out.push_str(&flat);
+        }
+        out.push('(');
+        items[0].write(out, indent + 1, width);
+        for item in &items[1..] {
+            out.push('\n');
+            out.push_str(&" ".repeat(indent + 2));
+            item.write(out, indent + 2, width);
+        }
+        out.push(')');
+    }
+}
+
+pub fn file(f: &File) -> S {
+    let c = &f.check;
+    let params = (!c.params.is_empty()).then(|| list("params", c.params.iter().map(|p| list(&p.name.name, [atom(p.max.to_string())]))));
+    list(if c.probe { "probe" } else { "check" }, [atom(&c.name.name)].into_iter().chain(params).chain([list("->", [ty(&c.ret)])]).chain(c.contract.iter().map(clause)).chain([block(&c.body)]))
+}
+
+fn clause(c: &Clause) -> S {
+    match &c.kind {
+        ClauseKind::Reads(paths) => list("reads", paths.iter().map(|p| quoted(&p.value))),
+        ClauseKind::Stats(paths) => list("stats", paths.iter().map(|p| quoted(&p.value))),
+        ClauseKind::Sees(facts) => list("sees", facts.iter().map(|f| atom(&f.name))),
+        ClauseKind::Budget(items) => list(
+            "budget",
+            items.iter().map(|i| {
+                let what = match i.kind {
+                    BudgetKind::Steps => "steps",
+                    BudgetKind::Bytes => "bytes",
+                };
+                list(what, [atom(i.value.to_string())])
+            }),
+        ),
+        ClauseKind::Total => list("total", []),
+    }
+}
+
+pub fn ty(t: &Type) -> S {
+    match &t.kind {
+        TypeKind::Named { name, args } if args.is_empty() => atom(&name.name),
+        TypeKind::Named { name, args } => list(&name.name, args.iter().map(ty)),
+        TypeKind::Tuple(items) => list("tuple", items.iter().map(ty)),
+    }
+}
+
+pub fn block(b: &Block) -> S {
+    list("block", b.stmts.iter().map(stmt).chain(b.tail.iter().map(|e| list("value", [expr(e)]))))
+}
+
+fn stmt(s: &Stmt) -> S {
+    match &s.kind {
+        StmtKind::Let { mutable, pat: p, ty: t, init, else_ } => {
+            let head = match (mutable, else_.is_some()) {
+                (true, _) => "let-mut",
+                (false, true) => "let-else",
+                (false, false) => "let",
+            };
+            list(head, [pat(p)].into_iter().chain(t.iter().map(|t| list(":", [ty(t)]))).chain([expr(init)]).chain(else_.iter().map(block)))
+        }
+        StmtKind::For { pat: p, iter, body } => {
+            let it = match iter {
+                Iter::Expr(e) => expr(e),
+                Iter::Range { lo, hi } => list("range", [expr(lo), expr(hi)]),
+            };
+            list("for", [pat(p), it, block(body)])
+        }
+        StmtKind::Assign { target, op, value } => {
+            let op = match op {
+                AssignOp::Set => "=",
+                AssignOp::Add => "+=",
+                AssignOp::Sub => "-=",
+                AssignOp::Mul => "*=",
+            };
+            list(op, [atom(&target.name), expr(value)])
+        }
+        StmtKind::Expr(e) => expr(e),
+    }
+}
+
+fn args(items: &[Arg]) -> impl Iterator<Item = S> + '_ {
+    items.iter().map(|a| match &a.name {
+        Some(name) => list(&format!("{}:", name.name), [expr(&a.value)]),
+        None => expr(&a.value),
+    })
+}
+
+pub fn expr(e: &Expr) -> S {
+    match &e.kind {
+        ExprKind::Int(n) => atom(n.to_string()),
+        ExprKind::Str(s) => quoted(s),
+        ExprKind::Bool(b) => atom(b.to_string()),
+        ExprKind::Path(segs) => path(segs),
+        ExprKind::Unary { op, expr: inner } => list(if *op == UnOp::Not { "!" } else { "neg" }, [expr(inner)]),
+        ExprKind::Binary { op, lhs, rhs } => list(op.symbol(), [expr(lhs), expr(rhs)]),
+        ExprKind::Call { callee, args: a } => list("call", [path(callee)].into_iter().chain(args(a))),
+        ExprKind::MethodCall { recv, name, args: a } => list(&format!(".{}", name.name), [expr(recv)].into_iter().chain(args(a))),
+        ExprKind::Field { recv, name } => list("field", [expr(recv), atom(&name.name)]),
+        ExprKind::Tuple(items) => list("tuple", items.iter().map(expr)),
+        ExprKind::Block(b) => block(b),
+        ExprKind::If { cond, then, else_ } => list("if", [expr(cond), block(then)].into_iter().chain(else_.iter().map(|e| expr(e)))),
+        ExprKind::Match { scrutinee, arms } => list(
+            "match",
+            [expr(scrutinee)].into_iter().chain(arms.iter().map(|a| list("arm", [pat(&a.pat)].into_iter().chain(a.guard.iter().map(|g| list("if", [expr(g)]))).chain([expr(&a.body)])))),
+        ),
+        ExprKind::Return(value) => list("return", value.iter().map(|v| expr(v))),
+        ExprKind::Break => atom("break"),
+        ExprKind::Continue => atom("continue"),
+    }
+}
+
+pub fn pat(p: &Pat) -> S {
+    match &p.kind {
+        PatKind::Wild => atom("_"),
+        PatKind::Bind(id) => atom(&id.name),
+        PatKind::Int { value, negative } => atom(format!("{}{value}", if *negative { "-" } else { "" })),
+        PatKind::Str(s) => quoted(s),
+        PatKind::Bool(b) => atom(b.to_string()),
+        PatKind::Variant { path: p, args } if args.is_empty() => path(p),
+        PatKind::Variant { path: p, args } => S::List([path(p)].into_iter().chain(args.iter().map(pat)).collect()),
+        PatKind::Tuple(items) => list("tuple", items.iter().map(pat)),
+        PatKind::Or(alts) => list("|", alts.iter().map(pat)),
+    }
+}

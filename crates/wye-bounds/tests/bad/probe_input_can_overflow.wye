@@ -1,0 +1,4 @@
+// 期望 3:38 溢出
+probe p(a: Str max 40) -> Int budget steps 99 total {
+    match a.parse_int() { Some(n) => n + 1, None => 0 }
+}

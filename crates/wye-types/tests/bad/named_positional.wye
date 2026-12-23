@@ -1,0 +1,9 @@
+// 期望 5:26 直接写值
+check t() -> Finding
+    total
+{
+    if "abc".starts_with(prefix: "a") {
+        return Finding::pass();
+    }
+    Finding::pass()
+}

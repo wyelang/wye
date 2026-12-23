@@ -1,0 +1,15 @@
+// 期望 8:29 一次调用的结果
+check t() -> Finding
+    reads "/etc/hostname"
+{
+    let Ok(name) = fs::read("/etc/hostname", max: 1K) else {
+        return Finding::skipped("读不了");
+    };
+    let Ok(text) = fs::read(name.trim(), max: 1K) else {
+        return Finding::skipped("读不了第二个");
+    };
+    if text.is_empty() {
+        return Finding::hit("空的");
+    }
+    Finding::pass()
+}

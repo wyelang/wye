@@ -1,0 +1,18 @@
+// 期望 5:12 步
+// 一行一行看主文件，每一行都把整个目录再走一遍：行数乘文件数。
+check t() -> Finding
+    reads "/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d/"
+    budget steps 20_000_000, bytes 128K
+    total
+{
+    let Ok(main) = fs::read("/etc/ssh/sshd_config", max: 64K) else { return Finding::pass(); };
+    let Ok(files) = fs::read_dir("/etc/ssh/sshd_config.d/", max: 64K) else { return Finding::pass(); };
+    for line in main.lines() {
+        if line.starts_with("Include") {
+            for (name, _) in files {
+                if name.is_empty() { return Finding::hit("有"); }
+            }
+        }
+    }
+    Finding::pass()
+}

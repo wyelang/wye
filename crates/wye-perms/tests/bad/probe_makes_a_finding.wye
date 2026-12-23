@@ -1,0 +1,2 @@
+// 期望 2:60 探针里不能调用 Finding::hit
+probe p(a: Str max 9) -> Bool budget steps 9 total { match Finding::hit("发现") { _ => a.is_empty() } }

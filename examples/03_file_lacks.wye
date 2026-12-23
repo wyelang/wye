@@ -1,0 +1,17 @@
+// 旧格式能做：{"kind":"file_lacks","path":"/etc/sysctl.conf","needle":"net.ipv4.tcp_syncookies = 1"}
+// 应该有的加固配置没有写，才算命中。
+check syncookies_missing() -> Finding
+    reads  "/etc/sysctl.conf"
+    budget steps 10_000, bytes 256K
+    total
+{
+    let text = match fs::read("/etc/sysctl.conf", max: 256K) {
+        Ok(text) => text,
+        Err(FsError::NotFound) => return Finding::pass(),
+        Err(_) => return Finding::skipped("读不了 sysctl.conf"),
+    };
+    if !text.contains("net.ipv4.tcp_syncookies = 1") {
+        return Finding::hit("sysctl.conf 里没有打开 SYN cookies");
+    }
+    Finding::pass()
+}

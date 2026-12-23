@@ -1,0 +1,10 @@
+// 期望 5:13 不能拼字符串
+check t() -> Finding
+    total
+{
+    let a = "x" + "y";
+    if a.is_empty() {
+        return Finding::pass();
+    }
+    Finding::pass()
+}

@@ -1,0 +1,2 @@
+// 期望 2:12 参数只能是 Str
+probe p(n: Int max 9) -> Int budget steps 9 total { n }

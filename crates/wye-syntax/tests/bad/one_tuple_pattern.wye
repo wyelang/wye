@@ -1,0 +1,5 @@
+// 期望 3:9 只有一个成员的元组
+check t() -> Finding total {
+    let (x,) = 1;
+    Finding::pass()
+}

@@ -1,0 +1,9 @@
+// 期望 5:8 不能自己定义函数
+check t() -> Finding
+    total
+{
+    if is_bad(1) {
+        return Finding::pass();
+    }
+    Finding::pass()
+}

@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["crates/wye-syntax", "crates/wye-core", "crates/wye-types", "crates/wye-perms", "crates/wye-bounds", "crates/chitin", "crates/chitin-run", "crates/wye-rust", "crates/wye"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.82"
+license = "Apache-2.0"
+# crates.io 上的 wye 这个名字已被占，暂不发布。
+publish = false
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

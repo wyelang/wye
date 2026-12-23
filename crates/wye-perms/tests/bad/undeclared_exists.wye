@@ -1,0 +1,12 @@
+// 期望 8:19 契约里没有声明看 "/etc/shadow"
+check t() -> Finding
+    reads "/etc/passwd"
+{
+    let Ok(text) = fs::read("/etc/passwd", max: 1K) else {
+        return Finding::skipped("读不了");
+    };
+    if fs::exists("/etc/shadow") && text.is_empty() {
+        return Finding::hit("有");
+    }
+    Finding::pass()
+}

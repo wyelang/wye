@@ -1,0 +1,12 @@
+// 期望 3:26 程序却没有读它
+check t() -> Finding
+    reads "/etc/passwd", "/etc/shadow"
+{
+    let Ok(text) = fs::read("/etc/passwd", max: 1K) else {
+        return Finding::skipped("读不了");
+    };
+    if text.is_empty() {
+        return Finding::hit("空的");
+    }
+    Finding::pass()
+}

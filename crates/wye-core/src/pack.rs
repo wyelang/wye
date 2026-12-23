@@ -1,0 +1,660 @@
+//! 程序包：核心表示写成字节，下发给节点。
+//!
+//! 前端用 [`encode`] 写，几丁用 [`decode`] 读。读的这一半在可信基里，所以格式只求简单：
+//! 从头到尾顺着读一遍，没有偏移表、没有回头引用、没有压缩。
+//!
+//! 三条规矩：
+//!
+//! - **一个程序只有一种编码**。数字只能写成最短的样子，结尾不能有多余的字节。读得出来的包，再写一遍得到的字节一定和原来一样
+//!   （测试卡着）。所以“签名签的是这串字节”和“签的是这个程序”是一回事。
+//! - **函数、变体、字段写名字，不写编号**。标准库以后增减、调换顺序，旧包里的意思不会悄悄变成另一个函数；不认识的名字直接拒。
+//! - **不带源文件里的位置，也不带变量的名字**。它们不影响程序做什么，几丁也不看；包里只有会被核对的东西。
+//!
+//! 包可能是故意构造的：长度、套的层数都有上限，读到一半没了、多出来、不认识，一律是报错，不会崩。
+
+use std::fmt;
+
+use crate::ir::{Arm, At, BinOp, Block, Contract, Expr, ExprKind, Grant, Iter, Limit, Local, Pat, Program, Stmt, UnOp, VERSION};
+use crate::stdlib::{Field, Func, Variant};
+use crate::ty::{Ty, MAX_TY_DEPTH};
+
+/// 包的头四个字节。
+pub const MAGIC: [u8; 4] = *b"WYE\0";
+
+/// 一个包最多这么多字节。
+///
+/// 读出来的树比包大几十倍（一个字节的节点在内存里有上百字节），这个数也就管住了读包要用的内存。
+pub const MAX_PACK: usize = 1 << 20;
+
+/// 表达式、块、模式一层套一层，最多这么多层。
+///
+/// 源程序的嵌套上限是 64 层，变成核心表示后每层最多摊成三层。有测试卡着：前端放行的最深的程序装得下。
+pub const MAX_NEST: u32 = 256;
+
+/// 这串字节不是一个程序包。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Malformed {
+    /// 读到第几个字节时发现的。
+    pub at: usize,
+    pub msg: String,
+}
+
+impl fmt::Display for Malformed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}（第 {} 个字节）", self.msg, self.at)
+    }
+}
+
+type R<T> = Result<T, Malformed>;
+
+// ── 写 ────────────────────────────────────────────────────
+
+/// 把程序写成一个包。太大（超过 [`MAX_PACK`]）就是 `None`；探针也是 `None`：格式里没有地方写参数和返回类型，
+/// 所以节点从包里读出来的只可能是检查。
+pub fn encode(p: &Program) -> Option<Vec<u8>> {
+    if p.is_probe() || !p.params.is_empty() {
+        return None;
+    }
+    let mut w = Writer(MAGIC.to_vec());
+    w.num(u64::from(VERSION));
+    w.text(&p.name);
+    w.contract(&p.contract);
+    w.list(&p.locals, |w, l| {
+        w.ty(&l.ty);
+        w.flag(l.mutable);
+    });
+    w.block(&p.body);
+    (w.0.len() <= MAX_PACK).then_some(w.0)
+}
+
+struct Writer(Vec<u8>);
+
+impl Writer {
+    fn byte(&mut self, b: u8) {
+        self.0.push(b);
+    }
+
+    fn flag(&mut self, on: bool) {
+        self.byte(u8::from(on));
+    }
+
+    /// 每个字节放 7 位，低位在前；最高位说明后面还有没有。
+    fn num(&mut self, mut n: u64) {
+        while n >= 0x80 {
+            self.byte(n as u8 | 0x80);
+            n >>= 7;
+        }
+        self.byte(n as u8);
+    }
+
+    /// 有符号的数：0、-1、1、-2 … 依次写成 0、1、2、3 …
+    fn int(&mut self, n: i64) {
+        self.num(((n << 1) ^ (n >> 63)) as u64);
+    }
+
+    fn text(&mut self, s: &str) {
+        self.num(s.len() as u64);
+        self.0.extend_from_slice(s.as_bytes());
+    }
+
+    fn list<T>(&mut self, items: &[T], mut one: impl FnMut(&mut Writer, &T)) {
+        self.num(items.len() as u64);
+        items.iter().for_each(|i| one(self, i));
+    }
+
+    fn ty(&mut self, t: &Ty) {
+        match t {
+            Ty::Int => self.byte(0),
+            Ty::Bool => self.byte(1),
+            Ty::Str => self.byte(2),
+            Ty::Unit => self.byte(3),
+            Ty::Never => self.byte(4),
+            Ty::Finding => self.byte(5),
+            Ty::FsError => self.byte(6),
+            Ty::Listener => self.byte(7),
+            Ty::Proc => self.byte(8),
+            Ty::Option(t) => {
+                self.byte(9);
+                self.ty(t);
+            }
+            Ty::Result(t, e) => {
+                self.byte(10);
+                self.ty(t);
+                self.ty(e);
+            }
+            Ty::Seq(t) => {
+                self.byte(11);
+                self.ty(t);
+            }
+            Ty::Tuple(items) => {
+                self.byte(12);
+                self.list(items, Writer::ty);
+            }
+        }
+    }
+
+    fn contract(&mut self, c: &Contract) {
+        self.list(&c.reads, |w, g| w.text(&g.path));
+        self.list(&c.stats, |w, g| w.text(&g.path));
+        self.flag(c.ports.is_some());
+        self.flag(c.procs.is_some());
+        for limit in [&c.steps, &c.bytes] {
+            self.flag(limit.is_some());
+            if let Some(l) = limit {
+                self.num(l.value);
+            }
+        }
+        self.flag(c.total);
+    }
+
+    fn block(&mut self, b: &Block) {
+        self.ty(&b.ty);
+        self.list(&b.stmts, Writer::stmt);
+        self.flag(b.tail.is_some());
+        if let Some(e) = &b.tail {
+            self.expr(e);
+        }
+    }
+
+    fn stmt(&mut self, s: &Stmt) {
+        match s {
+            Stmt::Let { pat, init, else_ } => {
+                self.byte(if else_.is_some() { 1 } else { 0 });
+                self.pat(pat);
+                self.expr(init);
+                if let Some(b) = else_ {
+                    self.block(b);
+                }
+            }
+            Stmt::For { pat, iter, body, .. } => {
+                self.byte(if matches!(iter, Iter::Range(..)) { 2 } else { 3 });
+                self.pat(pat);
+                match iter {
+                    Iter::Range(lo, hi) => {
+                        self.expr(lo);
+                        self.expr(hi);
+                    }
+                    Iter::Each(e) => self.expr(e),
+                }
+                self.block(body);
+            }
+            Stmt::Assign { local, value } => {
+                self.byte(4);
+                self.num(u64::from(*local));
+                self.expr(value);
+            }
+            Stmt::Expr(e) => {
+                self.byte(5);
+                self.expr(e);
+            }
+        }
+    }
+
+    fn expr(&mut self, e: &Expr) {
+        self.ty(&e.ty);
+        match &e.kind {
+            ExprKind::Int(n) => {
+                self.byte(0);
+                self.int(*n);
+            }
+            ExprKind::Str(s) => {
+                self.byte(1);
+                self.text(s);
+            }
+            ExprKind::Bool(b) => {
+                self.byte(2);
+                self.flag(*b);
+            }
+            ExprKind::Local(id) => {
+                self.byte(3);
+                self.num(u64::from(*id));
+            }
+            ExprKind::Call(f, args) => {
+                self.byte(4);
+                self.text(f.name());
+                self.list(args, Writer::expr);
+            }
+            ExprKind::Make(v, args) => {
+                self.byte(5);
+                self.text(v.name());
+                self.list(args, Writer::expr);
+            }
+            ExprKind::Field(inner, f) => {
+                self.byte(6);
+                self.text(f.name());
+                self.expr(inner);
+            }
+            ExprKind::Unary(op, inner) => {
+                self.byte(7);
+                self.byte(match op {
+                    UnOp::Not => 0,
+                    UnOp::Neg => 1,
+                });
+                self.expr(inner);
+            }
+            ExprKind::Binary(op, a, b) => {
+                self.byte(8);
+                self.text(op.symbol());
+                self.expr(a);
+                self.expr(b);
+            }
+            ExprKind::Tuple(items) => {
+                self.byte(9);
+                self.list(items, Writer::expr);
+            }
+            ExprKind::Block(b) => {
+                self.byte(10);
+                self.block(b);
+            }
+            ExprKind::If(cond, then, other) => {
+                self.byte(if other.is_some() { 12 } else { 11 });
+                self.expr(cond);
+                self.block(then);
+                if let Some(e) = other {
+                    self.expr(e);
+                }
+            }
+            ExprKind::Match(subject, arms) => {
+                self.byte(13);
+                self.expr(subject);
+                self.list(arms, |w, arm| {
+                    w.pat(&arm.pat);
+                    w.flag(arm.guard.is_some());
+                    if let Some(g) = &arm.guard {
+                        w.expr(g);
+                    }
+                    w.expr(&arm.body);
+                });
+            }
+            ExprKind::Return(inner) => {
+                self.byte(14);
+                self.expr(inner);
+            }
+            ExprKind::Break => self.byte(15),
+            ExprKind::Continue => self.byte(16),
+        }
+    }
+
+    fn pat(&mut self, p: &Pat) {
+        match p {
+            Pat::Wild => self.byte(0),
+            Pat::Bind(id) => {
+                self.byte(1);
+                self.num(u64::from(*id));
+            }
+            Pat::Int(n) => {
+                self.byte(2);
+                self.int(*n);
+            }
+            Pat::Str(s) => {
+                self.byte(3);
+                self.text(s);
+            }
+            Pat::Bool(b) => {
+                self.byte(4);
+                self.flag(*b);
+            }
+            Pat::Variant(v, subs) => {
+                self.byte(5);
+                self.text(v.name());
+                self.list(subs, Writer::pat);
+            }
+            Pat::Tuple(subs) => {
+                self.byte(6);
+                self.list(subs, Writer::pat);
+            }
+            Pat::Or(subs) => {
+                self.byte(7);
+                self.list(subs, Writer::pat);
+            }
+        }
+    }
+}
+
+// ── 读 ────────────────────────────────────────────────────
+
+/// 把一个包读成程序。读得出来只说明格式对，不说明程序守规矩——那是几丁的事。
+pub fn decode(bytes: &[u8]) -> R<Program> {
+    let mut r = Reader { bytes, at: 0, depth: 0 };
+    if bytes.len() > MAX_PACK {
+        return r.bad(format!("程序包有 {} 字节，最多 {MAX_PACK}", bytes.len()));
+    }
+    if !bytes.starts_with(&MAGIC) {
+        return r.bad("这不是 Wye 的程序包");
+    }
+    r.at = MAGIC.len();
+    let version = r.num()?;
+    if version != u64::from(VERSION) {
+        return r.bad(format!("程序包是版本 {version} 的，这里只认版本 {VERSION}"));
+    }
+    let name = r.text()?.to_string();
+    let contract = r.contract()?;
+    let locals = r.list(|r| Ok(Local { name: String::new(), ty: r.ty(1)?, mutable: r.flag()? }))?;
+    let body = r.block()?;
+    if r.at != bytes.len() {
+        return r.bad("程序已经结束，后面还有多余的字节");
+    }
+    Ok(Program { name, at: At::default(), params: Vec::new(), ret: Ty::Finding, contract, locals, body })
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+    depth: u32,
+}
+
+impl<'a> Reader<'a> {
+    fn bad<T>(&self, msg: impl Into<String>) -> R<T> {
+        Err(Malformed { at: self.at, msg: msg.into() })
+    }
+
+    fn byte(&mut self) -> R<u8> {
+        let Some(b) = self.bytes.get(self.at) else { return self.bad("程序包不完整") };
+        self.at += 1;
+        Ok(*b)
+    }
+
+    fn flag(&mut self) -> R<bool> {
+        match self.byte()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => self.bad("这里只能是 0 或 1"),
+        }
+    }
+
+    fn num(&mut self) -> R<u64> {
+        let mut out = 0u64;
+        for shift in (0..64).step_by(7) {
+            let b = self.byte()?;
+            let part = u64::from(b & 0x7f);
+            // 第十个字节只剩一位可用。
+            if shift == 63 && part > 1 {
+                return self.bad("数字太大");
+            }
+            out |= part << shift;
+            if b < 0x80 {
+                // 最后一个字节是 0（而且不止一个字节）：同一个数的另一种写法，不收。
+                if b == 0 && shift > 0 {
+                    return self.bad("数字没有写成最短的样子");
+                }
+                return Ok(out);
+            }
+        }
+        self.bad("数字太长")
+    }
+
+    fn int(&mut self) -> R<i64> {
+        let n = self.num()?;
+        Ok((n >> 1) as i64 ^ -((n & 1) as i64))
+    }
+
+    fn id(&mut self) -> R<u32> {
+        match u32::try_from(self.num()?) {
+            Ok(id) => Ok(id),
+            Err(_) => self.bad("变量编号太大"),
+        }
+    }
+
+    fn text(&mut self) -> R<&'a str> {
+        let len = self.num()?;
+        let end = usize::try_from(len).ok().and_then(|n| self.at.checked_add(n));
+        let Some(raw) = end.and_then(|end| self.bytes.get(self.at..end)) else { return self.bad("程序包不完整：文字没有写完") };
+        let Ok(s) = std::str::from_utf8(raw) else { return self.bad("文字不是 UTF-8") };
+        self.at += raw.len();
+        Ok(s)
+    }
+
+    /// 一串东西。每一项至少占一个字节，所以项数写得再大，读到包的结尾也就停了；不按声称的项数预留内存。
+    fn list<T>(&mut self, mut one: impl FnMut(&mut Self) -> R<T>) -> R<Vec<T>> {
+        let n = self.num()?;
+        let mut out = Vec::new();
+        for _ in 0..n {
+            out.push(one(self)?);
+        }
+        Ok(out)
+    }
+
+    /// 往里走一层。
+    fn deeper<T>(&mut self, inner: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        if self.depth >= MAX_NEST {
+            return self.bad(format!("套得太深：最多 {MAX_NEST} 层"));
+        }
+        self.depth += 1;
+        let out = inner(self)?;
+        self.depth -= 1;
+        Ok(out)
+    }
+
+    fn ty(&mut self, depth: usize) -> R<Ty> {
+        if depth > MAX_TY_DEPTH {
+            return self.bad(format!("类型套得太深：最多 {MAX_TY_DEPTH} 层"));
+        }
+        Ok(match self.byte()? {
+            0 => Ty::Int,
+            1 => Ty::Bool,
+            2 => Ty::Str,
+            3 => Ty::Unit,
+            4 => Ty::Never,
+            5 => Ty::Finding,
+            6 => Ty::FsError,
+            7 => Ty::Listener,
+            8 => Ty::Proc,
+            9 => Ty::option(self.ty(depth + 1)?),
+            10 => Ty::result(self.ty(depth + 1)?, self.ty(depth + 1)?),
+            11 => Ty::seq(self.ty(depth + 1)?),
+            12 => Ty::Tuple(self.list(|r| r.ty(depth + 1))?),
+            _ => return self.bad("不认识的类型"),
+        })
+    }
+
+    fn contract(&mut self) -> R<Contract> {
+        let at = At::default();
+        let grant = |r: &mut Self| Ok(Grant { path: r.text()?.to_string(), at });
+        let reads = self.list(grant)?;
+        let stats = self.list(grant)?;
+        let ports = self.flag()?.then_some(at);
+        let procs = self.flag()?.then_some(at);
+        let mut limit = || Ok(if self.flag()? { Some(Limit { value: self.num()?, at }) } else { None });
+        let (steps, bytes) = (limit()?, limit()?);
+        Ok(Contract { reads, stats, ports, procs, steps, bytes, total: self.flag()? })
+    }
+
+    fn block(&mut self) -> R<Block> {
+        self.deeper(|r| {
+            let ty = r.ty(1)?;
+            let stmts = r.list(Self::stmt)?;
+            let tail = if r.flag()? { Some(r.boxed()?) } else { None };
+            Ok(Block { stmts, tail, ty })
+        })
+    }
+
+    fn stmt(&mut self) -> R<Stmt> {
+        let at = At::default();
+        Ok(match self.byte()? {
+            0 => Stmt::Let { pat: self.pat()?, init: self.expr()?, else_: None },
+            1 => Stmt::Let { pat: self.pat()?, init: self.expr()?, else_: Some(self.block()?) },
+            2 => Stmt::For { pat: self.pat()?, iter: Iter::Range(self.expr()?, self.expr()?), body: self.block()?, at },
+            3 => Stmt::For { pat: self.pat()?, iter: Iter::Each(self.expr()?), body: self.block()?, at },
+            4 => Stmt::Assign { local: self.id()?, value: self.expr()? },
+            5 => Stmt::Expr(self.expr()?),
+            _ => return self.bad("不认识的语句"),
+        })
+    }
+
+    fn boxed(&mut self) -> R<Box<Expr>> {
+        Ok(Box::new(self.expr()?))
+    }
+
+    fn expr(&mut self) -> R<Expr> {
+        self.deeper(|r| {
+            let ty = r.ty(1)?;
+            let kind = r.kind()?;
+            Ok(Expr { ty, kind, at: At::default() })
+        })
+    }
+
+    fn kind(&mut self) -> R<ExprKind> {
+        Ok(match self.byte()? {
+            0 => ExprKind::Int(self.int()?),
+            1 => ExprKind::Str(self.text()?.to_string()),
+            2 => ExprKind::Bool(self.flag()?),
+            3 => ExprKind::Local(self.id()?),
+            4 => {
+                let f = self.named("函数", Func::ALL, Func::name)?;
+                ExprKind::Call(f, self.list(Self::expr)?)
+            }
+            5 => {
+                let v = self.named("变体", Variant::ALL, Variant::name)?;
+                ExprKind::Make(v, self.list(Self::expr)?)
+            }
+            6 => {
+                let f = self.named("字段", Field::ALL, Field::name)?;
+                ExprKind::Field(self.boxed()?, f)
+            }
+            7 => {
+                let op = match self.byte()? {
+                    0 => UnOp::Not,
+                    1 => UnOp::Neg,
+                    _ => return self.bad("不认识的运算符"),
+                };
+                ExprKind::Unary(op, self.boxed()?)
+            }
+            8 => {
+                let op = self.named("运算符", BinOp::ALL, BinOp::symbol)?;
+                ExprKind::Binary(op, self.boxed()?, self.boxed()?)
+            }
+            9 => ExprKind::Tuple(self.list(Self::expr)?),
+            10 => ExprKind::Block(self.block()?),
+            11 => ExprKind::If(self.boxed()?, self.block()?, None),
+            12 => ExprKind::If(self.boxed()?, self.block()?, Some(self.boxed()?)),
+            13 => ExprKind::Match(self.boxed()?, self.list(|r| Ok(Arm { pat: r.pat()?, guard: if r.flag()? { Some(r.expr()?) } else { None }, body: r.expr()? }))?),
+            14 => ExprKind::Return(self.boxed()?),
+            15 => ExprKind::Break,
+            16 => ExprKind::Continue,
+            _ => return self.bad("不认识的表达式"),
+        })
+    }
+
+    /// 表里的一个名字。
+    fn named<T: Copy, const N: usize>(&mut self, what: &str, all: [T; N], name: fn(T) -> &'static str) -> R<T> {
+        let got = self.text()?;
+        match all.into_iter().find(|x| name(*x) == got) {
+            Some(x) => Ok(x),
+            // 名字来自包里，可能是任何东西：印出来之前去掉特殊字符，也不印太长。
+            None => self.bad(format!("标准库里没有这个{what}：{}", got.chars().take(40).flat_map(char::escape_debug).collect::<String>())),
+        }
+    }
+
+    fn pat(&mut self) -> R<Pat> {
+        self.deeper(|r| {
+            Ok(match r.byte()? {
+                0 => Pat::Wild,
+                1 => Pat::Bind(r.id()?),
+                2 => Pat::Int(r.int()?),
+                3 => Pat::Str(r.text()?.to_string()),
+                4 => Pat::Bool(r.flag()?),
+                5 => {
+                    let v = r.named("变体", Variant::ALL, Variant::name)?;
+                    Pat::Variant(v, r.list(Self::pat)?)
+                }
+                6 => Pat::Tuple(r.list(Self::pat)?),
+                7 => Pat::Or(r.list(Self::pat)?),
+                _ => return r.bad("不认识的模式"),
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn numbers(f: impl Fn(&mut Writer)) -> Vec<u8> {
+        let mut w = Writer(Vec::new());
+        f(&mut w);
+        w.0
+    }
+
+    fn reader(bytes: &[u8]) -> Reader<'_> {
+        Reader { bytes, at: 0, depth: 0 }
+    }
+
+    #[test]
+    fn numbers_have_exactly_one_spelling() {
+        for n in [0, 1, 127, 128, 300, 16_383, 16_384, u64::from(u32::MAX), u64::MAX - 1, u64::MAX] {
+            assert_eq!(reader(&numbers(|w| w.num(n))).num(), Ok(n));
+        }
+        for n in [0, -1, 1, -64, 63, 64, i64::MIN, i64::MIN + 1, i64::MAX] {
+            assert_eq!(reader(&numbers(|w| w.int(n))).int(), Ok(n));
+        }
+        assert_eq!(numbers(|w| w.num(300)), [0xac, 0x02]);
+        // 多写一个 0 字节还是同一个数：不收。
+        assert!(reader(&[0x80, 0x00]).num().unwrap_err().msg.contains("最短"));
+        assert!(reader(&[0xac, 0x82, 0x00]).num().unwrap_err().msg.contains("最短"));
+        // 超过 64 位的。
+        assert!(reader(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02]).num().unwrap_err().msg.contains("太大"));
+        assert!(reader(&[0xff; 12]).num().is_err());
+        assert!(reader(&[0x80]).num().unwrap_err().msg.contains("不完整"));
+    }
+
+    fn tiny() -> Program {
+        let pass = Expr { ty: Ty::Finding, kind: ExprKind::Call(Func::FindingPass, Vec::new()), at: At::default() };
+        Program { name: "t".into(), at: At::default(), params: Vec::new(), ret: Ty::Finding, contract: Contract { steps: Some(Limit { value: 1, at: At::default() }), total: true, ..Contract::default() }, locals: Vec::new(), body: Block { stmts: Vec::new(), tail: Some(Box::new(pass)), ty: Ty::Finding } }
+    }
+
+    /// 最小的一个包，逐个字节写出来：格式变了，这里会先知道。
+    #[test]
+    fn the_smallest_package_byte_by_byte() {
+        let mut want = b"WYE\0".to_vec();
+        want.push(0); // 版本
+        want.extend([1, b't']); // 名字
+        want.extend([0, 0, 0, 0]); // reads、stats、ports、procs
+        want.extend([1, 1, 0, 1]); // steps 1；没有 bytes；total
+        want.push(0); // 没有变量
+        want.extend([5, 0, 1]); // 块：Finding，没有语句，有结尾的值
+        want.extend([5, 4, 13]); // 表达式：Finding，调用，名字 13 个字节
+        want.extend(b"Finding::pass");
+        want.push(0); // 没有参数
+        assert_eq!(encode(&tiny()).unwrap(), want);
+        assert_eq!(decode(&want), Ok(tiny()));
+        // 少一个字节、多一个字节都不行。
+        for cut in 0..want.len() {
+            assert!(decode(&want[..cut]).is_err(), "{cut}");
+        }
+        want.push(0);
+        assert!(decode(&want).unwrap_err().msg.contains("多余"));
+        want.pop();
+        want[4] = 9;
+        assert!(decode(&want).unwrap_err().msg.contains("版本 9"));
+    }
+
+    #[test]
+    fn unknown_names_and_bottomless_nesting_are_refused() {
+        let good = encode(&tiny()).unwrap();
+        let at = good.windows(4).position(|w| w == b"pass").unwrap();
+        let mut bad = good.clone();
+        bad[at..at + 4].copy_from_slice(b"\x1b[2J");
+        let msg = decode(&bad).unwrap_err().msg;
+        assert!(msg.contains("没有这个函数") && !msg.contains('\x1b'), "{msg}");
+
+        let nest = |n: usize| {
+            let mut p = tiny();
+            let one = || Box::new(Expr { ty: Ty::Int, kind: ExprKind::Int(1), at: At::default() });
+            let deep = (0..n).fold(one(), |e, _| Box::new(Expr { ty: Ty::Int, kind: ExprKind::Unary(UnOp::Neg, e), at: At::default() }));
+            p.body.tail = Some(deep);
+            encode(&p).unwrap()
+        };
+        // 块 1 层、最里面的数字 1 层，中间最多 MAX_NEST - 2 层。
+        assert!(decode(&nest(MAX_NEST as usize - 2)).is_ok());
+        assert!(decode(&nest(MAX_NEST as usize - 1)).unwrap_err().msg.contains("太深"));
+        // 类型套得太深。
+        let mut p = tiny();
+        p.locals.push(Local { name: String::new(), ty: (0..MAX_TY_DEPTH).fold(Ty::Int, |t, _| Ty::option(t)), mutable: false });
+        assert!(decode(&encode(&p).unwrap()).unwrap_err().msg.contains("类型套得太深"));
+        // 声称有 2^64 - 1 项的一串东西：读到结尾就停。
+        let mut huge = b"WYE\0\0\x01t".to_vec();
+        huge.extend([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
+        assert!(decode(&huge).unwrap_err().msg.contains("不完整"));
+        assert!(decode(&vec![0; MAX_PACK + 1]).unwrap_err().msg.contains("最多"));
+    }
+}

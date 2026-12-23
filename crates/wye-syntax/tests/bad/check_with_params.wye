@@ -1,0 +1,2 @@
+// 期望 2:9 不带参数
+check f(path: Str) -> Finding total { Finding::pass() }

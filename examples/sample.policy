@@ -1,0 +1,19 @@
+# 一份示例政策：某个场合最宽允许什么样的契约。没写进来的都不允许。
+# 用法：wye check --policy examples/sample.policy examples
+#
+# 政策只看契约，不看程序：权限检查已经保证了程序不会超出契约。
+
+name  示例
+
+# 能读内容的范围。以 / 结尾的是整个目录（含子目录），否则是单个文件。
+reads /etc/ /opt/ /root/ /home/ /var/ /usr/ /srv/ /tmp/ /boot/
+
+# 只许看属性（在不在、权限位）、不许读内容的范围。上面能读的，自动都能看。
+stats /lib/ /bin/ /sbin/
+
+# 能看的事实来源。
+sees  ports procs
+
+# 契约里的预算最多写到多少。一步是什么见 README 4.3：逐行看完一个 256K 的文件，最坏是几百万步。
+steps 20_000_000
+bytes 1M

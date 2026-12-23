@@ -1,0 +1,5 @@
+// 期望 3:5 不能声明 `writes`
+check f() -> Finding
+    writes "/etc/passwd"
+    total
+{ Finding::pass() }

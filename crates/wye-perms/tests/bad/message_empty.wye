@@ -1,0 +1,5 @@
+// 期望 4:18 不能是空的
+check t() -> Finding
+{
+    Finding::hit("")
+}

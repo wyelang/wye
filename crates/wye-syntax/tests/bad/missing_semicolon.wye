@@ -1,0 +1,6 @@
+// 期望 4:21 少了分号
+check f() -> Finding total {
+    let x = 1;
+    let line = x + 1
+    Finding::pass()
+}

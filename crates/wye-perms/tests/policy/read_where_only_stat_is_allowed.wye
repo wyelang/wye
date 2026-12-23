@@ -1,0 +1,14 @@
+// 期望 3:11 不允许读 "/bin/sh"
+check t() -> Finding
+    reads "/bin/sh"
+    budget steps 200, bytes 1K
+    total
+{
+    let Ok(text) = fs::read("/bin/sh", max: 1K) else {
+        return Finding::skipped("读不了");
+    };
+    if text.is_empty() {
+        return Finding::hit("空的");
+    }
+    Finding::pass()
+}

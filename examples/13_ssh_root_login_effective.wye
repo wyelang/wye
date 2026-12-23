@@ -1,0 +1,80 @@
+// 旧格式做不了：设置可以写在被引入的文件里，要把一个目录和主文件合起来，才知道哪一行算数。
+// 检查 sshd 实际生效的 PermitRootLogin 是不是 yes：同一个设置，先读到的那一行算数。
+check ssh_root_login_effective() -> Finding
+    reads  "/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d/"
+    budget steps 10_000_000, bytes 128K
+    total
+{
+    let Ok(main) = fs::read("/etc/ssh/sshd_config", max: 64K) else {
+        return Finding::skipped("读不到 sshd_config");
+    };
+    // 主文件：Include 之前就写了的，直接算数；之后写的先记下，要等被引入的文件看完。
+    let mut included = false;
+    let mut main_says_yes = false;
+    for line in main.lines() {
+        let line = line.trim();
+        let (key, value) = match line.split_once(" ") {
+            Some(pair) => pair,
+            None => match line.split_once("\t") {
+                Some(pair) => pair,
+                None => continue,
+            },
+        };
+        if key.eq_ignore_case("Match") {
+            break;
+        }
+        if key.eq_ignore_case("Include") {
+            if value.trim() != "/etc/ssh/sshd_config.d/*.conf" {
+                return Finding::skipped("sshd_config 引入了别处的文件");
+            }
+            included = true;
+        }
+        if key.eq_ignore_case("PermitRootLogin") {
+            main_says_yes = value.trim().eq_ignore_case("yes");
+            break;
+        }
+    }
+    if included {
+        match fs::read_dir("/etc/ssh/sshd_config.d/", max: 64K) {
+            // 按文件名的顺序，和 sshd 读它们的顺序一样。
+            Ok(files) => {
+                for (name, content) in files {
+                    if name.starts_with(".") || !name.ends_with(".conf") {
+                        continue;
+                    }
+                    let Ok(text) = content else {
+                        return Finding::skipped("sshd_config.d 里有读不了的文件");
+                    };
+                    for line in text.lines() {
+                        let line = line.trim();
+                        let (key, value) = match line.split_once(" ") {
+                            Some(pair) => pair,
+                            None => match line.split_once("\t") {
+                                Some(pair) => pair,
+                                None => continue,
+                            },
+                        };
+                        if key.eq_ignore_case("Match") {
+                            break;
+                        }
+                        if key.eq_ignore_case("Include") {
+                            return Finding::skipped("被引入的文件又引入了别的文件");
+                        }
+                        if key.eq_ignore_case("PermitRootLogin") {
+                            if value.trim().eq_ignore_case("yes") {
+                                return Finding::hit("sshd 允许 root 用密码登录");
+                            }
+                            return Finding::pass();
+                        }
+                    }
+                }
+            }
+            Err(FsError::NotFound) => {}
+            Err(_) => return Finding::skipped("读不了 sshd_config.d"),
+        }
+    }
+    if main_says_yes {
+        return Finding::hit("sshd 允许 root 用密码登录");
+    }
+    Finding::pass()
+}

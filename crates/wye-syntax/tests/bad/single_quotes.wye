@@ -1,0 +1,4 @@
+// 期望 3:18 双引号
+check f() -> Finding total {
+    Finding::hit('x')
+}

@@ -1,0 +1,6 @@
+// 期望 3:17 `ports` 写了两次
+check t() -> Finding
+    sees ports, ports
+{
+    Finding::pass()
+}

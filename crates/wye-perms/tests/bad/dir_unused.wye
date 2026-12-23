@@ -1,0 +1,6 @@
+// 期望 3:27 /etc/cron.d/
+check t() -> Finding
+    reads "/etc/crontab", "/etc/cron.d/"
+{
+    match fs::read("/etc/crontab", max: 1K) { _ => Finding::pass() }
+}

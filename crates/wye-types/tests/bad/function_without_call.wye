@@ -1,0 +1,7 @@
+// 期望 5:13 要带括号调用
+check t() -> Finding
+    total
+{
+    let f = fs::read;
+    Finding::pass()
+}

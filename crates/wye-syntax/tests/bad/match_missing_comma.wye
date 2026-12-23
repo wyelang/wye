@@ -1,0 +1,7 @@
+// 期望 4:29 少了逗号
+check f() -> Finding total {
+    match 1 {
+        1 => Finding::pass()
+        _ => Finding::pass(),
+    }
+}

@@ -1,0 +1,7 @@
+// 期望 5:13 只有一个成员
+check t() -> Finding
+    total
+{
+    let t = (1,);
+    Finding::pass()
+}

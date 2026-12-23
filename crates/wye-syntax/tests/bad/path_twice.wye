@@ -1,0 +1,7 @@
+// 期望 4:12 写了两次
+check t() -> Finding
+    reads "/etc/passwd", "/etc/shadow"
+    reads  "/etc/passwd"
+{
+    Finding::pass()
+}

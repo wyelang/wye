@@ -1,0 +1,210 @@
+//! 核心表示：名字和类型都已经写明的程序。
+//!
+//! 和语法树的区别：
+//! - 变量不再是名字，而是编号（[`LocalId`]），类型记在 [`Program::locals`] 里。同名的变量各有各的编号。
+//! - 调用指到标准库里确定的一个函数（[`Func`]）；方法调用也是调用，接收者是第一个参数；带名字的参数按位置排好。
+//! - 每个表达式、每个块都带着自己的类型。
+//! - `x += 1` 写成 `x = x + 1`。
+//!
+//! 它保留了源程序的结构（块、if、match、for），没有拆成跳转：
+//! 有结构，“每个循环都有上界”才好核对。
+
+use crate::stdlib::{Field, Func, Variant};
+use crate::ty::Ty;
+
+/// 核心表示的版本。0 表示还在变，不保证兼容。
+pub const VERSION: u32 = 0;
+
+pub type LocalId = u32;
+
+/// 对应源文件里的哪一段（字节偏移）。只用来报错，不是程序的一部分。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct At {
+    pub start: u32,
+    pub end: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Program {
+    pub name: String,
+    /// 名字在源文件里的位置。“契约里少了一项”这种错没有别的地方可指，就指在这里。
+    pub at: At,
+    /// 探针的参数，都是一段文字，写的是最长多少字节。第 i 个参数就是变量 `$i`。检查没有参数。
+    pub params: Vec<u64>,
+    /// 交出来的是什么。检查是 `Finding`；探针是一份数据（[`Ty::is_data`]）。
+    pub ret: Ty,
+    pub contract: Contract,
+    pub locals: Vec<Local>,
+    pub body: Block,
+}
+
+impl Program {
+    /// 探针：给它文字，还你数据，什么都不碰。它只用来生成 Rust、编进别的程序里；程序包里装不下它，所以下发不了。
+    pub fn is_probe(&self) -> bool {
+        self.ret != Ty::Finding
+    }
+}
+
+/// 契约：这项检查声明自己要碰什么、最多花多少。
+///
+/// 类型检查只是把它照抄下来。程序守不守它，权限那一层（`wye-perms`）核对 `reads`、`stats`、`ports`、`procs`；
+/// 预算那一层（`wye-bounds`）核对 `steps`、`bytes`、`total`。
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Contract {
+    /// 可以读内容的文件。
+    pub reads: Vec<Grant>,
+    /// 只能看在不在、权限位是什么的文件。
+    pub stats: Vec<Grant>,
+    /// 可以看监听端口表。
+    pub ports: Option<At>,
+    /// 可以看进程表。
+    pub procs: Option<At>,
+    pub steps: Option<Limit>,
+    pub bytes: Option<Limit>,
+    pub total: bool,
+}
+
+/// 契约里的一个路径。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Grant {
+    pub path: String,
+    pub at: At,
+}
+
+/// 契约里的一项预算。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limit {
+    pub value: u64,
+    pub at: At,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Local {
+    pub name: String,
+    pub ty: Ty,
+    pub mutable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    pub tail: Option<Box<Expr>>,
+    /// 块的值的类型；里面有一句一定会离开的话就是 `Never`。
+    pub ty: Ty,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Stmt {
+    /// 没有 `else_` 时模式一定对得上；有的话 `else_` 一定会离开。
+    Let { pat: Pat, init: Expr, else_: Option<Block> },
+    For { pat: Pat, iter: Iter, body: Block, at: At },
+    Assign { local: LocalId, value: Expr },
+    /// 类型是 `Unit` 或 `Never`：别的值不能丢。
+    Expr(Expr),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Iter {
+    Range(Expr, Expr),
+    Each(Expr),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Expr {
+    pub ty: Ty,
+    pub kind: ExprKind,
+    pub at: At,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExprKind {
+    Int(i64),
+    Str(String),
+    Bool(bool),
+    Local(LocalId),
+    Call(Func, Vec<Expr>),
+    /// 造一个变体的值：`Some(x)`、`None`、`FsError::NotFound`。
+    Make(Variant, Vec<Expr>),
+    Field(Box<Expr>, Field),
+    Unary(UnOp, Box<Expr>),
+    Binary(BinOp, Box<Expr>, Box<Expr>),
+    /// 空的是 `()`。
+    Tuple(Vec<Expr>),
+    Block(Block),
+    If(Box<Expr>, Block, Option<Box<Expr>>),
+    /// 不带条件的那几支合起来一定把每种情况都写到了。
+    Match(Box<Expr>, Vec<Arm>),
+    Return(Box<Expr>),
+    Break,
+    Continue,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Arm {
+    pub pat: Pat,
+    pub guard: Option<Expr>,
+    pub body: Expr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnOp {
+    Not,
+    Neg,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinOp {
+    Or,
+    And,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    BitOr,
+    BitAnd,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+}
+
+impl BinOp {
+    pub const ALL: [BinOp; 15] = [BinOp::Or, BinOp::And, BinOp::Eq, BinOp::Ne, BinOp::Lt, BinOp::Le, BinOp::Gt, BinOp::Ge, BinOp::BitOr, BinOp::BitAnd, BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::Div, BinOp::Rem];
+
+    pub fn symbol(self) -> &'static str {
+        match self {
+            BinOp::Or => "||",
+            BinOp::And => "&&",
+            BinOp::Eq => "==",
+            BinOp::Ne => "!=",
+            BinOp::Lt => "<",
+            BinOp::Le => "<=",
+            BinOp::Gt => ">",
+            BinOp::Ge => ">=",
+            BinOp::BitOr => "|",
+            BinOp::BitAnd => "&",
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Mul => "*",
+            BinOp::Div => "/",
+            BinOp::Rem => "%",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pat {
+    Wild,
+    Bind(LocalId),
+    Int(i64),
+    Str(String),
+    Bool(bool),
+    Variant(Variant, Vec<Pat>),
+    /// 空的对上 `()`。
+    Tuple(Vec<Pat>),
+    /// 多选一。里面不取变量。
+    Or(Vec<Pat>),
+}

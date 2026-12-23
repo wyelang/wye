@@ -1,0 +1,17 @@
+// 期望 4:26 最多要读进 2 KB
+check t() -> Finding
+    reads "/etc/x", "/etc/y"
+    budget steps 10_000, bytes 1K
+    total
+{
+    let Ok(text) = fs::read("/etc/x", max: 1K) else {
+        return Finding::skipped("读不了");
+    };
+    let Ok(other) = fs::read("/etc/y", max: 1K) else {
+        return Finding::skipped("读不了");
+    };
+    if text.is_empty() && other.is_empty() {
+        return Finding::hit("有");
+    }
+    Finding::pass()
+}

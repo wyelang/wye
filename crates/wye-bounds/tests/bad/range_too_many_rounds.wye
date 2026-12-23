@@ -1,0 +1,14 @@
+// 期望 2:7 算不出来
+check t() -> Finding
+    budget steps 10_000
+    total
+{
+    for i in 0..4_000_000_000_000_000_000 {
+        for j in 0..4_000_000_000_000_000_000 {
+            if i > j {
+                return Finding::hit("有");
+            }
+        }
+    }
+    Finding::pass()
+}

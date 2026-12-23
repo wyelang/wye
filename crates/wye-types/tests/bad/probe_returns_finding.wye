@@ -1,0 +1,2 @@
+// 期望 2:26 探针交不出 Finding
+probe p(a: Str max 9) -> Finding budget steps 9 total { if a.is_empty() { } Finding::pass() }

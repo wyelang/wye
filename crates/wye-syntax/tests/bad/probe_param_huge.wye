@@ -1,0 +1,2 @@
+// 期望 2:20 1 字节到 1M
+probe p(a: Str max 1025K) -> Bool budget steps 9 total { a.is_empty() }

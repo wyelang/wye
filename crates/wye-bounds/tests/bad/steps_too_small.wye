@@ -1,0 +1,12 @@
+// 期望 3:12 契约只给了 100 步
+check t() -> Finding
+    budget steps 100
+    total
+{
+    for i in 0..1000 {
+        if i > 5 {
+            return Finding::hit("有");
+        }
+    }
+    Finding::pass()
+}

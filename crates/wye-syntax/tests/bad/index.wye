@@ -1,0 +1,6 @@
+// 期望 4:29 不支持用下标
+check f() -> Finding reads "/etc/passwd" total {
+    let Ok(text) = fs::read("/etc/passwd", max: 1K) else { return Finding::pass(); };
+    let first = text.lines()[0];
+    Finding::pass()
+}

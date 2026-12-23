@@ -1,0 +1,2 @@
+// 期望 2:40 契约只给了 1 步
+probe p(a: Str max 640) -> Bool budget steps 1 total { a.is_empty() }

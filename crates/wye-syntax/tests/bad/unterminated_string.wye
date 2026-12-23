@@ -1,0 +1,4 @@
+// 期望 3:25 字符串没有结束
+check f() -> Finding total {
+    return Finding::hit("sshd 允许密码登录);
+}

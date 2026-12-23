@@ -1,0 +1,15 @@
+// 期望 6:12 没有 `rest` 这个变量
+check t() -> Finding
+    total
+{
+    let Some(rest) = "ab".strip_prefix("a") else {
+        if rest.is_empty() {
+            return Finding::pass();
+        }
+        return Finding::pass();
+    };
+    if rest.is_empty() {
+        return Finding::pass();
+    }
+    Finding::pass()
+}

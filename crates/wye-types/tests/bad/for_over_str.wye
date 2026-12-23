@@ -1,0 +1,14 @@
+// 期望 8:17 .lines()
+check t() -> Finding
+    total
+{
+    let Ok(text) = fs::read("/etc/hosts", max: 1K) else {
+        return Finding::pass();
+    };
+    for line in text {
+        if line.is_empty() {
+            return Finding::pass();
+        }
+    }
+    Finding::pass()
+}

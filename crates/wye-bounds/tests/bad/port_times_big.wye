@@ -1,0 +1,13 @@
+// 期望 8:12 超出 Int 范围
+check t() -> Finding
+    sees ports
+    budget steps 100_000
+    total
+{
+    for l in host::listeners() {
+        if l.port * 1_000_000_000_000_000 > 0 {
+            return Finding::hit("有");
+        }
+    }
+    Finding::pass()
+}

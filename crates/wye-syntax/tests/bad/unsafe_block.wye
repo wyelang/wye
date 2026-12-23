@@ -1,0 +1,5 @@
+// 期望 3:5 没有 `unsafe`
+check f() -> Finding total {
+    unsafe { }
+    Finding::pass()
+}

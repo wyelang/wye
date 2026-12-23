@@ -1,0 +1,7 @@
+// 期望 3:12 最坏要 1 步，契约只给了 0 步
+check t() -> Finding
+    budget steps 0
+    total
+{
+    Finding::pass()
+}

@@ -1,0 +1,11 @@
+// 期望 6:9 `n` 要的是 Int
+check t() -> Finding
+    total
+{
+    let mut n = 0;
+    n = "x";
+    if n > 0 {
+        return Finding::pass();
+    }
+    Finding::pass()
+}

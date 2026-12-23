@@ -1,0 +1,4 @@
+// 期望 4:1 这里什么都没有
+probe p(a: Str max 9) -> Bool budget steps 9 total {
+    if a.is_empty() { return true; } let _ = 1;
+}

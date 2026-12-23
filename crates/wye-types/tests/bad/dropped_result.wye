@@ -1,0 +1,7 @@
+// 期望 5:5 结果必须处理
+check t() -> Finding
+    total
+{
+    fs::read("/etc/passwd", max: 1K);
+    Finding::pass()
+}

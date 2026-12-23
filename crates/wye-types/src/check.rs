@@ -1,0 +1,883 @@
+//! 类型检查：一边查，一边把语法树变成核心表示。
+//!
+//! 没有类型推导的“未知数”：每个表达式的类型都能从它自己和它的上下文直接得出。
+//! 得不出来的（比如单独一个 `None`）就报错，要求写明。这样几丁核对时也不用推导。
+//!
+//! 遇到第一个错就停。报错是写给模型看的，尽量说清楚该怎么改。
+
+use wye_core::ir::{self, At, LocalId};
+use wye_core::cost::MAX_PARAMS;
+use wye_core::stdlib::{self, Func, Variant};
+use wye_core::ty::{Ty, MAX_TUPLE, MAX_TY_DEPTH, MAX_TY_NODES};
+use wye_syntax::ast::{self, AssignOp, BinOp, ClauseKind, ExprKind, PatKind, StmtKind, TypeKind, UnOp};
+use wye_syntax::{Diag, Span};
+
+use crate::exhaust;
+
+type R<T> = Result<T, Diag>;
+
+fn too_big(span: Span) -> Diag {
+    Diag::new(span, format!("这个值的类型太大了：一个类型最多由 {MAX_TY_NODES} 个部分组成、最多套 {MAX_TY_DEPTH} 层")).hint("不要把元组一层层地包进元组里；把要用的那几个值单独取出来")
+}
+
+/// 程序能调用的全部函数，报错时列给模型看。
+const CALLABLE: &str = "能调用的只有：fs::read、fs::exists、fs::mode、host::listeners、host::procs、Finding::pass、Finding::hit、Finding::skipped";
+const TYPES: &str = "阶段一的类型：Int、Bool、Str、Option<T>、Result<T, E>、Seq<T>、Finding、FsError、Listener、Proc，以及元组";
+
+/// 类型检查。在自己开的栈上跑（见 `wye_syntax::stack`），调用方的栈有多大都不会崩。
+pub fn check(file: &ast::File) -> R<ir::Program> {
+    wye_syntax::stack::on_own_stack(|| check_on_this_stack(file))
+}
+
+/// 就在当前线程的栈上检查。只有确定栈够大时才直接用它。
+pub fn check_on_this_stack(file: &ast::File) -> R<ir::Program> {
+    let c = &file.check;
+    let mut cx = Cx { locals: Vec::new(), vars: Vec::new(), scopes: Vec::new(), loops: 0, fuel: exhaust::FUEL, ret: Ty::Finding };
+    let ret = cx.resolve(&c.ret)?;
+    if c.probe {
+        return probe(cx, c, ret);
+    }
+    if ret != Ty::Finding {
+        return Err(Diag::new(c.ret.span, format!("阶段一的 check 只能返回 Finding，这里写的是 {ret}")).hint("写成 check 名字() -> Finding"));
+    }
+    let body = cx.block(&c.body, Some(&Ty::Finding))?;
+    match &body.ty {
+        Ty::Finding | Ty::Never => {}
+        Ty::Unit => {
+            let end = c.body.span.end;
+            return Err(Diag::new(Span { start: end.saturating_sub(1), end }, "检查走到这里就结束了，还没有给出结论").hint("在最后写上结论，比如 Finding::pass()（没发现问题）"));
+        }
+        other => {
+            let span = c.body.tail.as_ref().map_or(c.body.span, |e| value_span(e));
+            return Err(Diag::new(span, format!("check 最后要给出一个 Finding，这里是 {other}")).hint("结论用 Finding::pass()、Finding::hit(\"说明\") 或 Finding::skipped(\"说明\") 来写"));
+        }
+    }
+    cx.unused()?;
+    Ok(ir::Program { name: c.name.name.clone(), at: at(c.name.span), params: Vec::new(), ret, contract: contract(&c.contract), locals: cx.locals, body })
+}
+
+/// 探针：参数就是最前面的几个变量，最后给出的是一份数据。
+fn probe(mut cx: Cx, c: &ast::Check, ret: Ty) -> R<ir::Program> {
+    if !ret.is_data() {
+        return Err(Diag::new(c.ret.span, format!("探针交不出 {ret}")).hint("探针还的是数据：Int、Bool、Str，和由它们拼成的 Option、Result、元组"));
+    }
+    if let Some(extra) = c.params.get(MAX_PARAMS) {
+        return Err(Diag::new(extra.name.span, format!("探针最多 {MAX_PARAMS} 个参数")));
+    }
+    cx.scopes.push(Vec::new());
+    for (i, p) in c.params.iter().enumerate() {
+        if c.params[..i].iter().any(|q| q.name.name == p.name.name) {
+            return Err(Diag::new(p.name.span, format!("参数 `{}` 写了两次", p.name.name)));
+        }
+        cx.declare(&p.name, &Ty::Str, false);
+    }
+    cx.ret = ret.clone();
+    let body = cx.block(&c.body, Some(&ret))?;
+    if body.ty != Ty::Never && body.ty != ret {
+        let end = c.body.span.end;
+        let span = c.body.tail.as_ref().map_or(Span { start: end.saturating_sub(1), end }, |e| value_span(e));
+        let got = if body.ty == Ty::Unit { "什么都没有".to_string() } else { format!("是 {}", body.ty) };
+        return Err(Diag::new(span, format!("探针最后要给出一个 {ret}，这里{got}")).hint("最后一行写上要交出去的值，不带分号"));
+    }
+    cx.unused()?;
+    Ok(ir::Program { name: c.name.name.clone(), at: at(c.name.span), params: c.params.iter().map(|p| p.max).collect(), ret, contract: contract(&c.contract), locals: cx.locals, body })
+}
+
+/// 契约照抄进核心表示。守不守得住是后面几层的事。
+fn contract(clauses: &[ast::Clause]) -> ir::Contract {
+    let mut out = ir::Contract::default();
+    for clause in clauses {
+        match &clause.kind {
+            ClauseKind::Reads(paths) | ClauseKind::Stats(paths) => {
+                let list = if matches!(clause.kind, ClauseKind::Reads(_)) { &mut out.reads } else { &mut out.stats };
+                list.extend(paths.iter().map(|p| ir::Grant { path: p.value.clone(), at: at(p.span) }));
+            }
+            ClauseKind::Sees(facts) => {
+                for fact in facts {
+                    let slot = if fact.name == "ports" { &mut out.ports } else { &mut out.procs };
+                    slot.get_or_insert(at(fact.span));
+                }
+            }
+            ClauseKind::Budget(items) => {
+                for item in items {
+                    let limit = Some(ir::Limit { value: item.value, at: at(item.span) });
+                    match item.kind {
+                        ast::BudgetKind::Steps => out.steps = limit,
+                        ast::BudgetKind::Bytes => out.bytes = limit,
+                    }
+                }
+            }
+            ClauseKind::Total => out.total = true,
+        }
+    }
+    out
+}
+
+/// 一个变量在源文件里的位置和被读了几次。和 `Cx::locals` 一一对应。
+struct Var {
+    span: Span,
+    uses: u32,
+}
+
+struct Cx {
+    locals: Vec<ir::Local>,
+    vars: Vec<Var>,
+    /// 一层花括号一层；后声明的同名变量盖住先声明的。
+    scopes: Vec<Vec<(String, LocalId)>>,
+    /// 现在在几层 for 里面。
+    loops: u32,
+    /// 查模式有没有写全，整个程序一共还能花多少步。
+    fuel: u32,
+    /// `return` 后面要的类型。
+    ret: Ty,
+}
+
+fn at(span: Span) -> At {
+    At { start: span.start, end: span.end }
+}
+
+fn upper(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_uppercase())
+}
+
+fn join(segs: &[ast::Ident]) -> String {
+    segs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::")
+}
+
+fn span_of(segs: &[ast::Ident], fallback: Span) -> Span {
+    match (segs.first(), segs.last()) {
+        (Some(a), Some(b)) => a.span.to(b.span),
+        _ => fallback,
+    }
+}
+
+/// 一个表达式的“值”写在哪里：块的话是它最后那个表达式。报类型不对时指在这里。
+fn value_span(e: &ast::Expr) -> Span {
+    match &e.kind {
+        ExprKind::Block(b) => b.tail.as_ref().map_or(b.span, |t| value_span(t)),
+        _ => e.span,
+    }
+}
+
+fn same(got: &Ty, want: &Ty, span: Span, what: &str) -> R<()> {
+    if got == want {
+        return Ok(());
+    }
+    let d = Diag::new(span, format!("{what}要的是 {want}，这里是 {got}"));
+    Err(match (want, got) {
+        (Ty::Int, Ty::Str) => d.hint("文字要先变成数字：.parse_int() 给出 Option<Int>"),
+        (Ty::Str, Ty::Int) => d.hint("这里要的是文字，写成带引号的字符串"),
+        (_, Ty::Option(inner)) if **inner == *want => d.hint("这个值可能没有，先拆开：let Some(x) = … else { … };"),
+        (_, Ty::Result(ok, _)) if **ok == *want => d.hint("这一步可能失败，先拆开：let Ok(x) = … else { … };"),
+        _ => d,
+    })
+}
+
+/// 两条分支的类型合成一个：会离开的那一条不算。
+fn merge(a: &Ty, b: &Ty) -> Option<Ty> {
+    match (a, b) {
+        (Ty::Never, other) | (other, Ty::Never) => Some(other.clone()),
+        _ if a == b => Some(a.clone()),
+        _ => None,
+    }
+}
+
+fn int(value: u64, negative: bool, span: Span) -> R<i64> {
+    let out = if negative { 0i64.checked_sub_unsigned(value) } else { i64::try_from(value).ok() };
+    out.ok_or_else(|| Diag::new(span, "这个数字超出了 Int 的范围").hint("Int 是 64 位有符号整数，最大 9223372036854775807"))
+}
+
+fn unreachable(span: Span) -> Diag {
+    Diag::new(span, "这里永远走不到").hint("前面那一句已经离开了（return、break 或 continue）；把走不到的部分删掉")
+}
+
+/// 算出了一个值却没有用。
+fn dropped(span: Span, ty: &Ty) -> Diag {
+    let hint = match ty {
+        Ty::Finding => "要用它结束检查，就写 return …;",
+        Ty::Result(..) => "这一步可能失败，结果必须处理：let Ok(x) = … else { … };",
+        Ty::Option(_) => "这个值可能没有，要处理：let Some(x) = … else { … };",
+        _ => "用不上就删掉这一句；要用就用 let 接住",
+    };
+    Diag::new(span, format!("这里算出了一个 {ty}，却没有用它")).hint(hint)
+}
+
+fn no_such_variant(name: &str, span: Span) -> Diag {
+    Diag::new(span, format!("不认识 `{name}`")).hint("大写开头的名字是变体。阶段一的变体：Some(x)、None、Ok(x)、Err(e)、FsError::NotFound、FsError::Denied、FsError::TooBig、FsError::NotFile、FsError::Other")
+}
+
+fn pat_mismatch(span: Span, ty: &Ty, what: &str) -> Diag {
+    let d = Diag::new(span, format!("这里的值是 {ty}，模式却是{what}"));
+    match ty {
+        Ty::Option(_) => d.hint("Option 的模式是 Some(x) 和 None"),
+        Ty::Result(..) => d.hint("Result 的模式是 Ok(x) 和 Err(e)"),
+        Ty::Tuple(items) => d.hint(format!("元组的模式要把 {} 个成员都写出来，用不上的写 `_`", items.len())),
+        Ty::Finding | Ty::Listener | Ty::Proc | Ty::Seq(_) => d.hint("这种值拆不开，只能用变量名或 `_` 接住"),
+        _ => d,
+    }
+}
+
+impl Cx {
+    // ── 名字 ────────────────────────────────────────────────
+
+    fn lookup(&self, name: &str) -> Option<LocalId> {
+        self.scopes.iter().rev().find_map(|scope| scope.iter().rev().find(|(n, _)| n == name).map(|(_, id)| *id))
+    }
+
+    fn declare(&mut self, id: &ast::Ident, ty: &Ty, mutable: bool) -> LocalId {
+        let n = self.locals.len() as LocalId;
+        self.locals.push(ir::Local { name: id.name.clone(), ty: ty.clone(), mutable });
+        self.vars.push(Var { span: id.span, uses: 0 });
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.push((id.name.clone(), n));
+        }
+        n
+    }
+
+    fn no_such_var(&self, id: &ast::Ident) -> Diag {
+        let d = Diag::new(id.span, format!("没有 `{}` 这个变量", id.name));
+        if self.locals.iter().any(|l| l.name == id.name) {
+            d.hint("同名的变量是在别的花括号里声明的，出了那对花括号就没有了。把 let 挪到外面来")
+        } else {
+            d.hint("变量要先用 let 声明")
+        }
+    }
+
+    fn no_such_fn(&self, callee: &[ast::Ident], span: Span) -> Diag {
+        let name = join(callee);
+        let [single] = callee else {
+            let space = callee.first().map_or("", |s| s.name.as_str());
+            let last = callee.last().map_or("", |s| s.name.as_str());
+            let why = match (space, last) {
+                ("net" | "http" | "https" | "tcp" | "udp" | "socket" | "dns" | "url" | "curl" | "web", _) => "：检查不能联网",
+                ("cmd" | "exec" | "process" | "os" | "shell" | "sh" | "command" | "sys" | "proc" | "system", _) => "：检查不能执行命令",
+                ("env", _) => "：检查看不到环境变量",
+                ("fs" | "file" | "io", "write" | "append" | "remove" | "delete" | "create" | "rename" | "chmod" | "chown" | "mkdir" | "truncate" | "copy") => "：检查不能改动任何文件",
+                _ => "",
+            };
+            let same_space: Vec<&str> = stdlib::functions().into_iter().filter(|f| f.split("::").next() == Some(space)).collect();
+            let d = Diag::new(span, format!("标准库里没有 `{name}`{why}"));
+            return if why.is_empty() && !same_space.is_empty() { d.hint(format!("{space} 里有：{}", same_space.join("、"))) } else { d.hint(CALLABLE) };
+        };
+        if self.lookup(&single.name).is_some() {
+            return Diag::new(span, format!("`{name}` 是变量，不能当函数调用"));
+        }
+        Diag::new(span, format!("没有 `{name}` 这个函数")).hint(format!("阶段一不能自己定义函数。{CALLABLE}"))
+    }
+
+    /// 查完之后：有没有拿到值却从来没读过的变量。
+    fn unused(&self) -> R<()> {
+        let first = self.vars.iter().zip(&self.locals).filter(|(v, _)| v.uses == 0).min_by_key(|(v, _)| v.span.start);
+        match first {
+            Some((v, l)) if l.mutable => Err(Diag::new(v.span, format!("`{}` 只被赋值，从来没有被读过", l.name)).hint("用不上就把它和给它赋值的那几句一起删掉")),
+            Some((v, l)) => Err(Diag::new(v.span, format!("`{}` 拿到了值，却从来没有用过", l.name)).hint("用不上的值写成 `_`，比如 let (_, rest) = …; 或 for _ in 0..3 { … }")),
+            None => Ok(()),
+        }
+    }
+
+    // ── 类型的写法 ──────────────────────────────────────────
+
+    fn resolve(&self, t: &ast::Type) -> R<Ty> {
+        let ty = self.resolve_inner(t)?;
+        if !ty.fits() {
+            return Err(too_big(t.span));
+        }
+        Ok(ty)
+    }
+
+    fn resolve_inner(&self, t: &ast::Type) -> R<Ty> {
+        match &t.kind {
+            TypeKind::Tuple(items) => match items.as_slice() {
+                [] => Ok(Ty::Unit),
+                [one] => self.resolve(one),
+                many if many.len() > MAX_TUPLE => Err(Diag::new(t.span, format!("元组最多 {MAX_TUPLE} 个成员"))),
+                many => Ok(Ty::Tuple(many.iter().map(|i| self.resolve(i)).collect::<R<_>>()?)),
+            },
+            TypeKind::Named { name, args } => {
+                let (ty, arity): (fn(Vec<Ty>) -> Ty, usize) = match name.name.as_str() {
+                    "Int" => (|_| Ty::Int, 0),
+                    "Bool" => (|_| Ty::Bool, 0),
+                    "Str" => (|_| Ty::Str, 0),
+                    "Finding" => (|_| Ty::Finding, 0),
+                    "FsError" => (|_| Ty::FsError, 0),
+                    "Listener" => (|_| Ty::Listener, 0),
+                    "Proc" => (|_| Ty::Proc, 0),
+                    "Option" => (|mut a| Ty::option(a.remove(0)), 1),
+                    "Seq" => (|mut a| Ty::seq(a.remove(0)), 1),
+                    "Result" => (|mut a| Ty::result(a.remove(0), a.remove(0)), 2),
+                    other => {
+                        let d = Diag::new(name.span, format!("不认识的类型 `{other}`"));
+                        return Err(match other {
+                            "String" | "Text" => d.hint("文字的类型叫 Str"),
+                            "Vec" | "List" | "Array" | "Iter" => d.hint("一串值的类型叫 Seq<T>"),
+                            "I64" | "I32" | "U64" | "U32" | "Usize" | "Integer" | "Number" => d.hint("整数只有一种，叫 Int"),
+                            "Boolean" => d.hint("布尔值的类型叫 Bool"),
+                            _ => d.hint(TYPES),
+                        });
+                    }
+                };
+                if args.len() != arity {
+                    let want = if arity == 0 { "不带参数".to_string() } else { format!("要带 {arity} 个类型参数") };
+                    return Err(Diag::new(t.span, format!("`{}` {want}，这里写了 {} 个", name.name, args.len())));
+                }
+                Ok(ty(args.iter().map(|a| self.resolve(a)).collect::<R<_>>()?))
+            }
+        }
+    }
+
+    // ── 块和语句 ────────────────────────────────────────────
+
+    fn block(&mut self, b: &ast::Block, want: Option<&Ty>) -> R<ir::Block> {
+        self.scopes.push(Vec::new());
+        let mut stmts = Vec::new();
+        let mut left = false;
+        for s in &b.stmts {
+            if left {
+                return Err(unreachable(s.span));
+            }
+            let stmt = self.stmt(s)?;
+            left = matches!(&stmt, ir::Stmt::Expr(e) if e.ty == Ty::Never);
+            stmts.push(stmt);
+        }
+        let tail = match &b.tail {
+            Some(e) if left => return Err(unreachable(e.span)),
+            Some(e) => Some(Box::new(self.expr(e, want)?)),
+            None => None,
+        };
+        self.scopes.pop();
+        let ty = if left { Ty::Never } else { tail.as_ref().map_or(Ty::Unit, |e| e.ty.clone()) };
+        Ok(ir::Block { stmts, tail, ty })
+    }
+
+    fn stmt(&mut self, s: &ast::Stmt) -> R<ir::Stmt> {
+        match &s.kind {
+            StmtKind::Let { mutable, pat, ty, init, else_ } => {
+                let want = ty.as_ref().map(|t| self.resolve(t)).transpose()?;
+                let init_ir = self.value(init, want.as_ref())?;
+                if let Some(want) = &want {
+                    same(&init_ir.ty, want, value_span(init), "左边写明")?;
+                }
+                // else 里看不到这个 let 声明的变量，所以先查 else，再声明。
+                let else_ir = match else_ {
+                    Some(b) => {
+                        let block = self.block(b, None)?;
+                        if block.ty != Ty::Never {
+                            return Err(Diag::new(b.span, "let … else 的 else 里必须离开").hint("else 是“对不上的时候怎么办”，最后要用 return …;、continue; 或 break; 离开"));
+                        }
+                        Some(block)
+                    }
+                    None => None,
+                };
+                let pat_ir = self.pattern(pat, &init_ir.ty, *mutable, false, &mut Vec::new())?;
+                match (self.missing(&[&pat_ir], &init_ir.ty, pat.span)?, else_) {
+                    (Some(gap), None) => {
+                        let also = if gap == "_" { "别的值".to_string() } else { format!("`{gap}`") };
+                        Err(Diag::new(pat.span, format!("这个模式不一定对得上：值也可能是{also}")).hint("写成 let … = … else { … }; 在对不上的时候离开；或者用 match 把每种情况都写出来"))
+                    }
+                    (None, Some(b)) => Err(Diag::new(b.span, "这个模式一定对得上，else 永远用不到").hint("去掉 else { … }")),
+                    _ => Ok(ir::Stmt::Let { pat: pat_ir, init: init_ir, else_: else_ir }),
+                }
+            }
+            StmtKind::For { pat, iter, body } => {
+                let (iter_ir, item) = match iter {
+                    ast::Iter::Range { lo, hi } => {
+                        let lo_ir = self.value(lo, Some(&Ty::Int))?;
+                        same(&lo_ir.ty, &Ty::Int, lo.span, "范围的下界")?;
+                        let hi_ir = self.value(hi, Some(&Ty::Int))?;
+                        same(&hi_ir.ty, &Ty::Int, hi.span, "范围的上界")?;
+                        (ir::Iter::Range(lo_ir, hi_ir), Ty::Int)
+                    }
+                    ast::Iter::Expr(e) => {
+                        let it = self.value(e, None)?;
+                        let item = match &it.ty {
+                            Ty::Seq(item) => (**item).clone(),
+                            other => {
+                                let hint = match other {
+                                    Ty::Str => "要一行一行看就写 .lines()，要按分隔符拆开就写 .split(\"…\")",
+                                    Ty::Int => "要数数就写范围：for i in 0..10 { … }",
+                                    Ty::Option(_) | Ty::Result(..) => "先把它拆开：let Some(x) = … else { … }; 或 let Ok(x) = … else { … };",
+                                    _ => "能遍历的有：text.lines()、text.split(\"…\")、host::listeners()、host::procs()，以及 下界..上界",
+                                };
+                                return Err(Diag::new(e.span, format!("for 要遍历一串值，这里是 {other}")).hint(hint));
+                            }
+                        };
+                        (ir::Iter::Each(it), item)
+                    }
+                };
+                self.scopes.push(Vec::new());
+                let pat_ir = self.pattern(pat, &item, false, false, &mut Vec::new())?;
+                if self.missing(&[&pat_ir], &item, pat.span)?.is_some() {
+                    return Err(Diag::new(pat.span, "for 的模式必须一定对得上").hint("先用变量名接住，再在循环体里写 let … else { continue; };"));
+                }
+                self.loops += 1;
+                let body_ir = self.block(body, None)?;
+                self.loops -= 1;
+                self.scopes.pop();
+                if !matches!(body_ir.ty, Ty::Unit | Ty::Never) {
+                    return Err(dropped(body.tail.as_ref().map_or(body.span, |e| value_span(e)), &body_ir.ty));
+                }
+                Ok(ir::Stmt::For { pat: pat_ir, iter: iter_ir, body: body_ir, at: at(s.span) })
+            }
+            StmtKind::Assign { target, op, value } => {
+                let Some(id) = self.lookup(&target.name) else { return Err(self.no_such_var(target)) };
+                let local = &self.locals[id as usize];
+                if !local.mutable {
+                    return Err(Diag::new(target.span, format!("`{}` 不能再赋值", target.name)).hint(format!("要改它的值，声明的时候写成 let mut {} = …;", target.name)));
+                }
+                let ty = local.ty.clone();
+                let rhs = self.value(value, Some(&ty))?;
+                let op = match op {
+                    AssignOp::Set => {
+                        same(&rhs.ty, &ty, value_span(value), &format!("`{}` ", target.name))?;
+                        return Ok(ir::Stmt::Assign { local: id, value: rhs });
+                    }
+                    AssignOp::Add => ir::BinOp::Add,
+                    AssignOp::Sub => ir::BinOp::Sub,
+                    AssignOp::Mul => ir::BinOp::Mul,
+                };
+                // x += 1 就是 x = x + 1。这一次读不算“用过”：只加不看的变量等于没用。
+                if ty != Ty::Int {
+                    return Err(Diag::new(target.span, format!("`{}=` 只能用在 Int 上，`{}` 是 {ty}", op.symbol(), target.name)));
+                }
+                same(&rhs.ty, &Ty::Int, value_span(value), &format!("`{}=` 右边", op.symbol()))?;
+                let old = ir::Expr { ty: Ty::Int, kind: ir::ExprKind::Local(id), at: at(target.span) };
+                Ok(ir::Stmt::Assign { local: id, value: ir::Expr { ty: Ty::Int, kind: ir::ExprKind::Binary(op, Box::new(old), Box::new(rhs)), at: at(s.span) } })
+            }
+            StmtKind::Expr(e) => {
+                let expr = self.expr(e, None)?;
+                if !matches!(expr.ty, Ty::Unit | Ty::Never) {
+                    return Err(dropped(value_span(e), &expr.ty));
+                }
+                Ok(ir::Stmt::Expr(expr))
+            }
+        }
+    }
+
+    // ── 表达式 ──────────────────────────────────────────────
+
+    /// 一个要拿来用的值：不能是 `return` 这种不留下值的东西。
+    fn value(&mut self, e: &ast::Expr, want: Option<&Ty>) -> R<ir::Expr> {
+        let expr = self.expr(e, want)?;
+        if expr.ty == Ty::Never {
+            return Err(Diag::new(e.span, "这里要一个值，可是这一段只会离开，不会留下值").hint("return、break、continue 不能当值用"));
+        }
+        Ok(expr)
+    }
+
+    /// `want` 是上下文希望的类型，只是个提示（用来确定 `None`、`Ok(…)` 是哪一种）；对不对得上由调用的地方查。
+    fn expr(&mut self, e: &ast::Expr, want: Option<&Ty>) -> R<ir::Expr> {
+        let (ty, kind) = match &e.kind {
+            ExprKind::Int(n) => (Ty::Int, ir::ExprKind::Int(int(*n, false, e.span)?)),
+            ExprKind::Str(s) => (Ty::Str, ir::ExprKind::Str(s.clone())),
+            ExprKind::Bool(b) => (Ty::Bool, ir::ExprKind::Bool(*b)),
+            ExprKind::Path(segs) => self.path(segs, e.span, want)?,
+            ExprKind::Unary { op, expr } => {
+                let inner = self.value(expr, None)?;
+                let (op, ty, symbol) = match op {
+                    UnOp::Not => (ir::UnOp::Not, Ty::Bool, "!"),
+                    UnOp::Neg => (ir::UnOp::Neg, Ty::Int, "-"),
+                };
+                same(&inner.ty, &ty, expr.span, &format!("`{symbol}` 后面"))?;
+                (ty, ir::ExprKind::Unary(op, Box::new(inner)))
+            }
+            ExprKind::Binary { op, lhs, rhs } => self.binary(*op, lhs, rhs, e.span)?,
+            ExprKind::Call { callee, args } => {
+                let Some(last) = callee.last() else { return Err(Diag::new(e.span, "这里少了函数的名字")) };
+                if upper(&last.name) {
+                    let name = join(callee);
+                    let Some(v) = Variant::lookup(&name) else { return Err(no_such_variant(&name, span_of(callee, e.span))) };
+                    self.make(v, args, e.span, want)?
+                } else {
+                    let Some(f) = stdlib::function(&join(callee)) else { return Err(self.no_such_fn(callee, span_of(callee, e.span))) };
+                    (f.ret(None), ir::ExprKind::Call(f, self.args(f, args, e.span)?))
+                }
+            }
+            ExprKind::MethodCall { recv, name, args } => {
+                let recv_ir = self.value(recv, None)?;
+                let Some(f) = stdlib::method(&recv_ir.ty, &name.name) else { return Err(no_such_method(&recv_ir.ty, name)) };
+                let ret = f.ret(Some(&recv_ir.ty));
+                let mut all = vec![recv_ir];
+                all.extend(self.args(f, args, name.span.to(e.span))?);
+                (ret, ir::ExprKind::Call(f, all))
+            }
+            ExprKind::Field { recv, name } => {
+                let recv_ir = self.value(recv, None)?;
+                let Some(field) = stdlib::field(&recv_ir.ty, &name.name) else { return Err(no_such_field(&recv_ir.ty, name)) };
+                (field.ty(), ir::ExprKind::Field(Box::new(recv_ir), field))
+            }
+            ExprKind::Tuple(items) => match items.len() {
+                0 => (Ty::Unit, ir::ExprKind::Tuple(Vec::new())),
+                1 => return Err(Diag::new(e.span, "只有一个成员的元组没有用处").hint("去掉括号里的逗号")),
+                n if n > MAX_TUPLE => return Err(Diag::new(e.span, format!("元组最多 {MAX_TUPLE} 个成员，这里有 {n} 个"))),
+                n => {
+                    let wants = match want {
+                        Some(Ty::Tuple(tys)) if tys.len() == n => Some(tys),
+                        _ => None,
+                    };
+                    let mut out = Vec::new();
+                    for (i, item) in items.iter().enumerate() {
+                        out.push(self.value(item, wants.map(|w| &w[i]))?);
+                    }
+                    (Ty::Tuple(out.iter().map(|x| x.ty.clone()).collect()), ir::ExprKind::Tuple(out))
+                }
+            },
+            ExprKind::Block(b) => {
+                let block = self.block(b, want)?;
+                (block.ty.clone(), ir::ExprKind::Block(block))
+            }
+            ExprKind::If { cond, then, else_ } => {
+                let cond_ir = self.value(cond, Some(&Ty::Bool))?;
+                if cond_ir.ty != Ty::Bool {
+                    let d = Diag::new(cond.span, format!("if 的条件要的是 Bool，这里是 {}", cond_ir.ty));
+                    return Err(match &cond_ir.ty {
+                        Ty::Int => d.hint("数字不能直接当条件，写成比较：x != 0 或 x > 0"),
+                        Ty::Option(_) | Ty::Result(..) => d.hint("要看它有没有值，用 match 或 let … else"),
+                        Ty::Str => d.hint("要看文字是不是空的，写 !x.is_empty()"),
+                        _ => d,
+                    });
+                }
+                let then_ir = self.block(then, want)?;
+                match else_ {
+                    None => {
+                        if !matches!(then_ir.ty, Ty::Unit | Ty::Never) {
+                            let span = then.tail.as_ref().map_or(then.span, |t| value_span(t));
+                            let hint = if then_ir.ty == Ty::Finding { "要用它结束检查，就写 return …;；否则补上 else { … }" } else { "补上 else { … }，让两边都有值；用不上这个值就删掉它" };
+                            return Err(Diag::new(span, format!("这个 if 没有 else，可是它里面留下了一个 {}", then_ir.ty)).hint(hint));
+                        }
+                        (Ty::Unit, ir::ExprKind::If(Box::new(cond_ir), then_ir, None))
+                    }
+                    Some(other) => {
+                        let hint = if then_ir.ty == Ty::Never { want.cloned() } else { Some(then_ir.ty.clone()) };
+                        let other_ir = self.expr(other, hint.as_ref())?;
+                        let Some(ty) = merge(&then_ir.ty, &other_ir.ty) else {
+                            return Err(Diag::new(value_span(other), format!("if 的两个分支要给出同一种值：前一个是 {}，这一个是 {}", then_ir.ty, other_ir.ty)));
+                        };
+                        (ty, ir::ExprKind::If(Box::new(cond_ir), then_ir, Some(Box::new(other_ir))))
+                    }
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let subject = self.value(scrutinee, None)?;
+                let mut out = Vec::new();
+                let mut ty = Ty::Never;
+                for arm in arms {
+                    self.scopes.push(Vec::new());
+                    let pat = self.pattern(&arm.pat, &subject.ty, false, false, &mut Vec::new())?;
+                    let guard = match &arm.guard {
+                        Some(g) => {
+                            let guard = self.value(g, Some(&Ty::Bool))?;
+                            same(&guard.ty, &Ty::Bool, g.span, "这一支的条件")?;
+                            Some(guard)
+                        }
+                        None => None,
+                    };
+                    let hint = if ty == Ty::Never { want.cloned() } else { Some(ty.clone()) };
+                    let body = self.expr(&arm.body, hint.as_ref())?;
+                    self.scopes.pop();
+                    let Some(merged) = merge(&ty, &body.ty) else {
+                        return Err(Diag::new(value_span(&arm.body), format!("match 的每一支要给出同一种值：前面是 {ty}，这一支是 {}", body.ty)));
+                    };
+                    ty = merged;
+                    out.push(ir::Arm { pat, guard, body });
+                }
+                // 带条件的那几支不算数：条件可能不成立。
+                let sure: Vec<&ir::Pat> = out.iter().filter(|a| a.guard.is_none()).map(|a| &a.pat).collect();
+                let keyword = Span { start: e.span.start, end: (e.span.start + 5).min(e.span.end) };
+                if let Some(gap) = self.missing(&sure, &subject.ty, keyword)? {
+                    let d = if gap == "_" { Diag::new(keyword, "match 没有写全：还有别的值没有管") } else { Diag::new(keyword, format!("match 没有写全：漏了 `{gap}`")) };
+                    let guarded = out.iter().any(|a| a.guard.is_some());
+                    return Err(d.hint(if guarded { "带 if 条件的那几支不算数（条件可能不成立）。在最后加一支 `_ => …` 兜底" } else { "把漏掉的情况补上；其余情况都一样处理的话，在最后加一支 `_ => …`" }));
+                }
+                (ty, ir::ExprKind::Match(Box::new(subject), out))
+            }
+            ExprKind::Return(value) => {
+                let Some(value) = value else { 
+                    return Err(if self.ret == Ty::Finding {
+                        Diag::new(e.span, "return 后面要写结论").hint("比如 return Finding::pass();")
+                    } else {
+                        Diag::new(e.span, format!("return 后面要写一个 {}", self.ret))
+                    });
+                };
+                let want = self.ret.clone();
+                let result = self.value(value, Some(&want))?;
+                same(&result.ty, &want, value_span(value), "return 后面")?;
+                (Ty::Never, ir::ExprKind::Return(Box::new(result)))
+            }
+            ExprKind::Break | ExprKind::Continue => {
+                let (word, kind) = if e.kind == ExprKind::Break { ("break", ir::ExprKind::Break) } else { ("continue", ir::ExprKind::Continue) };
+                if self.loops == 0 {
+                    return Err(Diag::new(e.span, format!("{word} 只能写在 for 循环里")).hint("要结束整项检查，用 return 加上结论"));
+                }
+                (Ty::Never, kind)
+            }
+        };
+        // 类型只有在这两处会越包越大。
+        if matches!(kind, ir::ExprKind::Tuple(_) | ir::ExprKind::Make(..)) && !ty.fits() {
+            return Err(too_big(e.span));
+        }
+        Ok(ir::Expr { ty, kind, at: at(e.span) })
+    }
+
+    /// 一个没带括号的名字：变量，或者不带成员的变体。
+    fn path(&mut self, segs: &[ast::Ident], span: Span, want: Option<&Ty>) -> R<(Ty, ir::ExprKind)> {
+        let Some(last) = segs.last() else { return Err(Diag::new(span, "这里少了一个名字")) };
+        if let ([only], false) = (segs, upper(&last.name)) {
+            let Some(id) = self.lookup(&only.name) else { return Err(self.no_such_var(only)) };
+            self.vars[id as usize].uses += 1;
+            return Ok((self.locals[id as usize].ty.clone(), ir::ExprKind::Local(id)));
+        }
+        let name = join(segs);
+        if !upper(&last.name) {
+            return Err(match stdlib::function(&name) {
+                Some(f) => Diag::new(span, format!("`{name}` 是函数，要带括号调用")).hint(format!("写法：{}", f.usage())),
+                None => self.no_such_fn(segs, span),
+            });
+        }
+        let Some(v) = Variant::lookup(&name) else { return Err(no_such_variant(&name, span)) };
+        self.make(v, &[], span, want)
+    }
+
+    /// 造一个变体的值。
+    fn make(&mut self, v: Variant, args: &[ast::Arg], span: Span, want: Option<&Ty>) -> R<(Ty, ir::ExprKind)> {
+        if let Some(name) = args.iter().find_map(|a| a.name.as_ref()) {
+            return Err(Diag::new(name.span, format!("`{}` 里面直接写值，不写名字", v.name())));
+        }
+        if args.len() != v.arity() {
+            return Err(match v.arity() {
+                0 => Diag::new(span, format!("`{}` 不带成员，后面不用括号", v.name())),
+                _ => Diag::new(span, format!("`{0}` 要带一个值：{0}(…)", v.name())),
+            });
+        }
+        let (ty, items) = match (v, args) {
+            (Variant::None, _) => match want {
+                Some(ty @ Ty::Option(_)) => (ty.clone(), Vec::new()),
+                _ => return Err(Diag::new(span, "看不出这个 None 是哪一种 Option").hint("写明类型，比如 let mut best: Option<Int> = None;")),
+            },
+            (Variant::Some, [arg]) => {
+                let inner = match want {
+                    Some(Ty::Option(inner)) => Some(&**inner),
+                    _ => None,
+                };
+                let x = self.value(&arg.value, inner)?;
+                (Ty::option(x.ty.clone()), vec![x])
+            }
+            (Variant::Ok | Variant::Err, [arg]) => {
+                let Some(Ty::Result(ok, err)) = want else {
+                    return Err(Diag::new(span, format!("看不出这个 {}(…) 的另一半是什么类型", v.name())).hint("写明类型，比如 let r: Result<Int, FsError> = …;"));
+                };
+                let side = if v == Variant::Ok { ok } else { err };
+                let x = self.value(&arg.value, Some(side))?;
+                same(&x.ty, side, value_span(&arg.value), &format!("`{}` 里面", v.name()))?;
+                (Ty::Result(ok.clone(), err.clone()), vec![x])
+            }
+            _ => (Ty::FsError, Vec::new()),
+        };
+        Ok((ty, ir::ExprKind::Make(v, items)))
+    }
+
+    /// 把实际参数对到函数的参数上，按函数声明的顺序排好。
+    fn args(&mut self, f: Func, args: &[ast::Arg], call: Span) -> R<Vec<ir::Expr>> {
+        let params = f.params();
+        let usage = format!("写法：{}", f.usage());
+        let mut slots: Vec<Option<ir::Expr>> = params.iter().map(|_| None).collect();
+        for arg in args {
+            let i = match &arg.name {
+                Some(name) => match params.iter().position(|p| p.name == name.name) {
+                    Some(i) if !params[i].named => return Err(Diag::new(name.span, format!("`{}` 这个参数直接写值，不用写名字", name.name)).hint(usage)),
+                    Some(i) if slots[i].is_some() => return Err(Diag::new(name.span, format!("参数 `{}` 写了两次", name.name))),
+                    Some(i) => i,
+                    None => return Err(Diag::new(name.span, format!("`{}` 没有叫 `{}` 的参数", f.title(), name.name)).hint(usage)),
+                },
+                None => match (0..params.len()).find(|i| !params[*i].named && slots[*i].is_none()) {
+                    Some(i) => i,
+                    None => {
+                        return Err(match (0..params.len()).find(|i| params[*i].named && slots[*i].is_none()) {
+                            Some(i) => Diag::new(arg.value.span, format!("这个参数要写上名字：{}: …", params[i].name)).hint(usage),
+                            None => Diag::new(arg.value.span, format!("`{}` 用不着这个参数", f.title())).hint(usage),
+                        })
+                    }
+                },
+            };
+            let value = self.value(&arg.value, Some(&params[i].ty))?;
+            same(&value.ty, &params[i].ty, value_span(&arg.value), &format!("`{}` 的参数 `{}` ", f.title(), params[i].name))?;
+            slots[i] = Some(value);
+        }
+        if let Some(i) = slots.iter().position(Option::is_none) {
+            return Err(Diag::new(call, format!("`{}` 少了参数 `{}`", f.title(), params[i].name)).hint(usage));
+        }
+        Ok(slots.into_iter().flatten().collect())
+    }
+
+    fn binary(&mut self, op: BinOp, lhs: &ast::Expr, rhs: &ast::Expr, span: Span) -> R<(Ty, ir::ExprKind)> {
+        let l = self.value(lhs, None)?;
+        let r = self.value(rhs, Some(&l.ty))?;
+        let symbol = op.symbol();
+        let (operand, result, core) = match op {
+            BinOp::Or => (Some(Ty::Bool), Ty::Bool, ir::BinOp::Or),
+            BinOp::And => (Some(Ty::Bool), Ty::Bool, ir::BinOp::And),
+            BinOp::Eq => (None, Ty::Bool, ir::BinOp::Eq),
+            BinOp::Ne => (None, Ty::Bool, ir::BinOp::Ne),
+            BinOp::Lt => (Some(Ty::Int), Ty::Bool, ir::BinOp::Lt),
+            BinOp::Le => (Some(Ty::Int), Ty::Bool, ir::BinOp::Le),
+            BinOp::Gt => (Some(Ty::Int), Ty::Bool, ir::BinOp::Gt),
+            BinOp::Ge => (Some(Ty::Int), Ty::Bool, ir::BinOp::Ge),
+            BinOp::BitOr => (Some(Ty::Int), Ty::Int, ir::BinOp::BitOr),
+            BinOp::BitAnd => (Some(Ty::Int), Ty::Int, ir::BinOp::BitAnd),
+            BinOp::Add => (Some(Ty::Int), Ty::Int, ir::BinOp::Add),
+            BinOp::Sub => (Some(Ty::Int), Ty::Int, ir::BinOp::Sub),
+            BinOp::Mul => (Some(Ty::Int), Ty::Int, ir::BinOp::Mul),
+            BinOp::Div => (Some(Ty::Int), Ty::Int, ir::BinOp::Div),
+            BinOp::Rem => (Some(Ty::Int), Ty::Int, ir::BinOp::Rem),
+        };
+        match operand {
+            Some(want) => {
+                for (side, got, src) in [("左边", &l.ty, lhs), ("右边", &r.ty, rhs)] {
+                    if *got == want {
+                        continue;
+                    }
+                    let d = Diag::new(src.span, format!("`{symbol}` {side}要的是 {want}，这里是 {got}"));
+                    return Err(match (op, got) {
+                        (BinOp::Add, Ty::Str) => d.hint("阶段一不能拼字符串。结论里的说明只能是一句写死的话"),
+                        (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, Ty::Str) => d.hint("文字不能比大小。要当数字比，先 .parse_int()"),
+                        (BinOp::Or | BinOp::And, Ty::Int) => d.hint("数字不能直接当条件，写成比较：x != 0"),
+                        (BinOp::BitOr | BinOp::BitAnd, Ty::Bool) => d.hint("布尔值用 && 和 ||"),
+                        (_, Ty::Str) => d.hint("文字要先变成数字：.parse_int() 给出 Option<Int>"),
+                        (_, Ty::Option(_)) => d.hint("这个值可能没有，先拆开：let Some(x) = … else { … };"),
+                        (_, Ty::Result(..)) => d.hint("这一步可能失败，先拆开：let Ok(x) = … else { … };"),
+                        _ => d,
+                    });
+                }
+            }
+            None => {
+                if l.ty != r.ty {
+                    let d = Diag::new(span, format!("`{symbol}` 两边要是同一种值，这里左边是 {}，右边是 {}", l.ty, r.ty));
+                    return Err(match (&l.ty, &r.ty) {
+                        (Ty::Str, Ty::Int) | (Ty::Int, Ty::Str) => d.hint("文字和数字不能直接比。把数字写成字符串（\"0\"），或者先把文字 .parse_int()"),
+                        (Ty::Option(_), _) | (_, Ty::Option(_)) => d.hint("Option 要先拆开：let Some(x) = … else { … };"),
+                        _ => d,
+                    });
+                }
+                if !matches!(l.ty, Ty::Int | Ty::Str | Ty::Bool) {
+                    return Err(Diag::new(span, format!("`{symbol}` 只能比 Int、Str、Bool，这里是 {}", l.ty)).hint("Option、Result、FsError 这些用 match 或 let … else 来分情况"));
+                }
+            }
+        }
+        Ok((result, ir::ExprKind::Binary(core, Box::new(l), Box::new(r))))
+    }
+
+    // ── 模式 ────────────────────────────────────────────────
+
+    /// 查一个模式能不能对上类型是 `ty` 的值，并声明它取出来的变量。
+    /// `names` 记着这个模式里已经取过的名字；`in_or` 表示在“多选一”里面。
+    fn pattern(&mut self, p: &ast::Pat, ty: &Ty, mutable: bool, in_or: bool, names: &mut Vec<String>) -> R<ir::Pat> {
+        Ok(match &p.kind {
+            PatKind::Wild => ir::Pat::Wild,
+            PatKind::Bind(id) => {
+                if let Some(v) = ["none", "some", "ok", "err"].iter().position(|n| *n == id.name) {
+                    let right = ["None", "Some(x)", "Ok(x)", "Err(e)"][v];
+                    return Err(Diag::new(id.span, format!("模式里的 `{}` 是小写开头，会被当成变量名，什么值都能对上", id.name)).hint(format!("变体要大写开头：{right}")));
+                }
+                if in_or {
+                    return Err(Diag::new(id.span, "用 `|` 连起来的模式里不能取变量").hint("每个选项只能是固定的值，比如 3306 | 5432；要取值就分成几支写"));
+                }
+                if names.contains(&id.name) {
+                    return Err(Diag::new(id.span, format!("同一个模式里 `{}` 出现了两次", id.name)).hint("换一个名字；用不上的那个写 `_`"));
+                }
+                names.push(id.name.clone());
+                ir::Pat::Bind(self.declare(id, ty, mutable))
+            }
+            PatKind::Int { value, negative } => {
+                if *ty != Ty::Int {
+                    return Err(pat_mismatch(p.span, ty, "一个数字"));
+                }
+                ir::Pat::Int(int(*value, *negative, p.span)?)
+            }
+            PatKind::Str(s) => {
+                if *ty != Ty::Str {
+                    return Err(pat_mismatch(p.span, ty, "一段文字"));
+                }
+                ir::Pat::Str(s.clone())
+            }
+            PatKind::Bool(b) => {
+                if *ty != Ty::Bool {
+                    return Err(pat_mismatch(p.span, ty, " true / false"));
+                }
+                ir::Pat::Bool(*b)
+            }
+            PatKind::Variant { path, args } => {
+                let name = join(path);
+                let Some(v) = Variant::lookup(&name) else { return Err(no_such_variant(&name, span_of(path, p.span))) };
+                let Some(fields) = v.fields(ty) else { return Err(pat_mismatch(p.span, ty, &format!(" {} 的变体 `{}`", v.owner(), v.name()))) };
+                if args.len() != fields.len() {
+                    return Err(match fields.len() {
+                        0 => Diag::new(p.span, format!("`{}` 不带成员，后面不用括号", v.name())),
+                        _ => Diag::new(p.span, format!("`{0}` 带一个成员，要写成 {0}(…)", v.name())).hint("用不上里面的值就写 `_`"),
+                    });
+                }
+                let mut subs = Vec::new();
+                for (arg, field) in args.iter().zip(&fields) {
+                    subs.push(self.pattern(arg, field, false, in_or, names)?);
+                }
+                ir::Pat::Variant(v, subs)
+            }
+            PatKind::Tuple(items) => {
+                let fields: &[Ty] = match ty {
+                    Ty::Tuple(fields) => fields,
+                    Ty::Unit => &[],
+                    _ => return Err(pat_mismatch(p.span, ty, "一个元组")),
+                };
+                if items.len() != fields.len() {
+                    return Err(Diag::new(p.span, format!("这里的值是 {ty}，有 {} 个成员，模式里却写了 {} 个", fields.len(), items.len())).hint("每个成员都要写出来，用不上的写 `_`"));
+                }
+                let mut subs = Vec::new();
+                for (item, field) in items.iter().zip(fields) {
+                    subs.push(self.pattern(item, field, false, in_or, names)?);
+                }
+                ir::Pat::Tuple(subs)
+            }
+            PatKind::Or(alts) => {
+                let mut subs = Vec::new();
+                for alt in alts {
+                    subs.push(self.pattern(alt, ty, false, true, names)?);
+                }
+                ir::Pat::Or(subs)
+            }
+        })
+    }
+
+    fn missing(&mut self, rows: &[&ir::Pat], ty: &Ty, span: Span) -> R<Option<String>> {
+        exhaust::missing(rows, ty, &mut self.fuel).map_err(|_| Diag::new(span, "这里的模式太复杂，查不完有没有漏掉的情况").hint("拆成几层 match，每层只分一件事"))
+    }
+}
+
+fn no_such_method(ty: &Ty, name: &ast::Ident) -> Diag {
+    let method = name.name.as_str();
+    if stdlib::field(ty, method).is_some() {
+        return Diag::new(name.span, format!("`{method}` 是字段，不是方法")).hint(format!("去掉括号：.{method}"));
+    }
+    if matches!(method, "unwrap" | "expect" | "unwrap_or" | "unwrap_or_default" | "unwrap_or_else") {
+        return Diag::new(name.span, format!("阶段一没有 `.{method}()`")).hint("没有值的时候它会崩，而检查不许崩。用 let Some(x) = … else { … }; 或 let Ok(x) = … else { … };");
+    }
+    let d = Diag::new(name.span, format!("{ty} 没有 `.{method}()` 这个方法"));
+    let methods = stdlib::methods_of(ty);
+    match ty {
+        _ if !methods.is_empty() => d.hint(format!("{} 能用的方法：{}", ty.head(), methods.join("、"))),
+        Ty::Option(_) | Ty::Result(..) => d.hint("Option 和 Result 没有方法。用 match 或 let … else 把它拆开，再用里面的值"),
+        Ty::Int => d.hint("Int 没有方法，只能做运算和比较"),
+        _ => d.hint(format!("{} 没有方法", ty.head())),
+    }
+}
+
+fn no_such_field(ty: &Ty, name: &ast::Ident) -> Diag {
+    let field = name.name.as_str();
+    if stdlib::method(ty, field).is_some() {
+        return Diag::new(name.span, format!("`{field}` 是方法，要带括号")).hint(format!("写成 .{field}()"));
+    }
+    let d = Diag::new(name.span, format!("{ty} 没有 `.{field}` 这个字段"));
+    let fields = stdlib::fields_of(ty);
+    if fields.is_empty() {
+        d.hint("只有 host::listeners() 和 host::procs() 给出的每一项才有字段")
+    } else {
+        d.hint(format!("{} 的字段：{}", ty.head(), fields.join("、")))
+    }
+}

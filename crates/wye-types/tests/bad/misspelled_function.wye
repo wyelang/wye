@@ -1,0 +1,12 @@
+// 期望 5:20 fs 里有
+check t() -> Finding
+    total
+{
+    let Ok(text) = fs::raed("/etc/passwd", max: 1K) else {
+        return Finding::pass();
+    };
+    if text.is_empty() {
+        return Finding::pass();
+    }
+    Finding::pass()
+}

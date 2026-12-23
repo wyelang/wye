@@ -1,0 +1,5 @@
+// 期望 3:9 英文字母
+check f() -> Finding total {
+    let 行数 = 0;
+    Finding::pass()
+}

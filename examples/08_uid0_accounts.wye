@@ -1,0 +1,26 @@
+// 旧格式做不了：要数数。
+// /etc/passwd 里 UID 为 0 的账户应该只有 root 一个，多出来的等于多了一个 root。
+check extra_uid0_account() -> Finding
+    reads  "/etc/passwd"
+    budget steps 7_000_000, bytes 256K
+    total
+{
+    let Ok(text) = fs::read("/etc/passwd", max: 256K) else {
+        return Finding::skipped("读不到 /etc/passwd");
+    };
+    let mut count = 0;
+    for line in text.lines() {
+        // 名字:密码占位:UID:GID:…
+        let Some(uid) = line.split(":").nth(2) else {
+            continue;
+        };
+        if uid == "0" {
+            count += 1;
+        }
+    }
+    if count > 1 {
+        Finding::hit("UID 为 0 的账户不止一个")
+    } else {
+        Finding::pass()
+    }
+}

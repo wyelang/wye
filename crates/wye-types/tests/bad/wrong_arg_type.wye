@@ -1,0 +1,9 @@
+// 期望 5:26 要的是 Str
+check t() -> Finding
+    total
+{
+    if "abc".starts_with(1) {
+        return Finding::pass();
+    }
+    Finding::pass()
+}

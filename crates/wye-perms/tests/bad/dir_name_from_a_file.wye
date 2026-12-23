@@ -1,0 +1,10 @@
+// 期望 6:64 直接写
+check t() -> Finding
+    reads "/etc/cron.d/"
+{
+    match fs::read_dir("/etc/cron.d/", max: 1K) {
+        Ok(files) => { for (name, _) in files { match fs::read(name, max: 1K) { _ => {} } } }
+        Err(_) => {}
+    }
+    Finding::pass()
+}

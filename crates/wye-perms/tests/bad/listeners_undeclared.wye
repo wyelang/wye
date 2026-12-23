@@ -1,0 +1,10 @@
+// 期望 4:14 加上 sees ports
+check t() -> Finding
+{
+    for l in host::listeners() {
+        if l.port == 23 {
+            return Finding::hit("有");
+        }
+    }
+    Finding::pass()
+}

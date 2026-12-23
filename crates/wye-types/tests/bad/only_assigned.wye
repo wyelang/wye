@@ -1,0 +1,8 @@
+// 期望 5:13 只被赋值
+check t() -> Finding
+    total
+{
+    let mut n = 0;
+    n += 1;
+    Finding::pass()
+}

@@ -1,0 +1,4 @@
+// 期望 3:13 没有对应的
+check f() -> Finding total {
+    if true {
+        return Finding::pass();

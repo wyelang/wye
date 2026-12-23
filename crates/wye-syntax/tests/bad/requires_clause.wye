@@ -1,0 +1,4 @@
+// 期望 3:5 还没有 `requires`
+check f() -> Finding
+    requires true
+{ Finding::pass() }

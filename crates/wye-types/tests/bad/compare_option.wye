@@ -1,0 +1,9 @@
+// 期望 5:8 Option 要先拆开
+check t() -> Finding
+    total
+{
+    if "7".parse_int() == 7 {
+        return Finding::pass();
+    }
+    Finding::pass()
+}

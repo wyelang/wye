@@ -1,0 +1,13 @@
+// 期望 5:16 漏了 `Err(FsError::Denied)`
+check t() -> Finding
+    total
+{
+    let mode = match fs::mode("/etc/shadow") {
+        Ok(mode) => mode,
+        Err(FsError::NotFound) => return Finding::pass(),
+    };
+    if mode > 0 {
+        return Finding::pass();
+    }
+    Finding::pass()
+}

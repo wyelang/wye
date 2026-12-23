@@ -1,0 +1,9 @@
+// 期望 6:38 结论的说明只能直接写成字符串
+check t() -> Finding
+    reads "/etc/shadow"
+{
+    match fs::read("/etc/shadow", max: 1K) {
+        Ok(text) => Finding::skipped(text),
+        Err(_) => Finding::pass(),
+    }
+}

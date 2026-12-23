@@ -1,0 +1,400 @@
+//! 照着语法随机造程序。解释器的差分测试造检查，`wye-rust` 的造探针。
+
+pub struct Rng(pub u64);
+
+impl Rng {
+    pub fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        ((self.0 >> 11) % n as u64) as usize
+    }
+    pub fn chance(&mut self, percent: usize) -> bool {
+        self.below(100) < percent
+    }
+    fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+        items[self.below(items.len())]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum T {
+    Int,
+    Bool,
+    Str,
+    OptInt,
+    OptStr,
+    OptPair,
+    Pair,
+    Lines,
+    Ports,
+    Procs,
+    Listener,
+    Proc,
+    /// 一个目录下的文件；其中一个；它的内容。
+    Files,
+    File,
+    Content,
+}
+
+struct Var {
+    name: String,
+    ty: T,
+    mutable: bool,
+    used: bool,
+    /// 从文件里解析出来的数，什么都可能：直接拿来算会被拒，所以少用。
+    wild: bool,
+}
+
+pub const FILES: [&str; 3] = ["/etc/a", "/etc/b", "/etc/c"];
+pub const DIR: &str = "/etc/d/";
+
+/// 造一个程序。保证语法、类型、权限都对；预算那一层可能会拒（算术可能溢出、圈数没有上界）。
+pub struct Gen {
+    rng: Rng,
+    /// 造的是探针的话，它交出来的是什么。
+    probe: Option<T>,
+    vars: Vec<Var>,
+    count: usize,
+    loops: u32,
+    reads: [bool; 3],
+    stats: [bool; 3],
+    dir: bool,
+    ports: bool,
+    procs: bool,
+}
+
+impl Gen {
+    fn fresh(&mut self) -> String {
+        self.count += 1;
+        format!("v{}", self.count)
+    }
+
+    fn declare(&mut self, name: &str, ty: T, mutable: bool, wild: bool) {
+        self.vars.push(Var { name: name.into(), ty, mutable, used: false, wild });
+    }
+
+    fn var(&mut self, ty: T) -> Option<String> {
+        let tame = !self.rng.chance(5);
+        let found: Vec<usize> = (0..self.vars.len()).filter(|i| self.vars[*i].ty == ty && !(tame && self.vars[*i].wild)).collect();
+        if found.is_empty() {
+            return None;
+        }
+        // 偏向刚声明的。
+        let back = self.rng.below(found.len()).min(self.rng.below(found.len()));
+        let v = &mut self.vars[found[found.len() - 1 - back]];
+        v.used = true;
+        Some(v.name.clone())
+    }
+
+    fn has(&self, ty: T) -> bool {
+        self.vars.iter().any(|v| v.ty == ty)
+    }
+
+    fn text(&mut self) -> String {
+        let t = self.rng.pick(&["", ":", " ", ",", "a", "ab", "::", "\\n", "yes", "PermitRootLogin", "0", "17", "x:y:z", "a a a", "一二", "=", "a,b,,c", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]);
+        format!("\"{t}\"")
+    }
+
+    /// 一个给出 `ty` 的表达式。
+    fn expr(&mut self, ty: T, depth: u32) -> String {
+        if depth == 0 || self.rng.chance(35) {
+            if let Some(v) = self.var(ty) {
+                return v;
+            }
+        }
+        let d = depth.saturating_sub(1);
+        // 任何类型都可以套一层 if 或者块。
+        if depth > 0 && self.rng.chance(6) {
+            return match self.rng.below(3) {
+                0 => format!("if {} {{ {} }} else {{ {} }}", self.expr(T::Bool, d), self.expr(ty, d), self.expr(ty, d)),
+                1 => format!("{{ {} }}", self.expr(ty, d)),
+                _ => format!("match {} {{ {} => {}, _ => {} }}", self.expr(T::Str, d), self.text(), self.expr(ty, d), self.expr(ty, d)),
+            };
+        }
+        match ty {
+            T::Int => match self.rng.below(if depth == 0 { 1 } else { 9 }) {
+                1 => format!("({} {} {})", self.expr(T::Int, d), self.rng.pick(&["+", "-", "&", "|"]), self.expr(T::Int, d)),
+                2 => format!("({} {} {})", self.expr(T::Int, d), self.rng.pick(&["/", "%", "*"]), self.rng.pick(&["2", "3", "10", "-7"])),
+                3 => format!("(-{})", self.expr(T::Int, d)),
+                4 if self.has(T::Listener) => format!("{}.port", self.expr(T::Listener, 0)),
+                5 if self.has(T::Proc) => format!("{}.pid", self.expr(T::Proc, 0)),
+                6 => {
+                    let v = self.fresh();
+                    format!("match {} {{ Some({v}) if {v} >= 0 && {v} <= 40 => {v}, Some(3 | -4) => 1, _ => 2 }}", self.expr(T::OptInt, d))
+                }
+                7 if self.probe.is_none() => {
+                    let (f, v) = (self.file(true), self.fresh());
+                    format!("match fs::mode(\"{f}\") {{ Ok({v}) => {v} & 0o777, Err(FsError::NotFound) => 0, Err(_) => 1 }}")
+                }
+                _ => self.rng.pick(&["0", "1", "2", "7", "13", "100", "0o644"]).to_string(),
+            },
+            T::Bool => match self.rng.below(if depth == 0 { 1 } else { 12 }) {
+                1 => format!("({} {} {})", self.expr(T::Int, d), self.rng.pick(&["<", "<=", ">", ">=", "==", "!="]), self.expr(T::Int, d)),
+                2 => format!("({} {} {})", self.expr(T::Bool, d), self.rng.pick(&["&&", "||", "==", "!="]), self.expr(T::Bool, d)),
+                3 => format!("(!{})", self.expr(T::Bool, d)),
+                4 | 5 => format!("({}).{}({})", self.expr(T::Str, d), self.rng.pick(&["starts_with", "ends_with", "contains", "eq_ignore_case"]), self.expr(T::Str, d)),
+                6 => format!("({}).is_empty()", self.expr(T::Str, d)),
+                7 => format!("({} {} {})", self.expr(T::Str, d), self.rng.pick(&["==", "!="]), self.expr(T::Str, d)),
+                8 if self.probe.is_none() => format!("fs::exists(\"{}\")", self.file(true)),
+                9 if self.has(T::Listener) => format!("{}.loopback()", self.expr(T::Listener, 0)),
+                _ => self.rng.pick(&["true", "false"]).to_string(),
+            },
+            T::Str => match self.rng.below(if depth == 0 { 1 } else { 6 }) {
+                1 | 2 => format!("({}).trim()", self.expr(T::Str, d)),
+                3 if self.has(T::Listener) => format!("{}.process", self.expr(T::Listener, 0)),
+                4 if self.has(T::Proc) => format!("{}.name", self.expr(T::Proc, 0)),
+                _ => self.text(),
+            },
+            T::OptInt => format!("({}).parse_int()", self.expr(T::Str, d)),
+            T::OptStr => match self.rng.below(2) {
+                0 => format!("({}).nth({})", self.expr(T::Lines, d), self.expr(T::Int, d.min(1))),
+                _ => format!("({}).strip_prefix({})", self.expr(T::Str, d), self.expr(T::Str, d.min(1))),
+            },
+            T::OptPair => format!("({}).split_once({})", self.expr(T::Str, d), self.expr(T::Str, d.min(1))),
+            T::Pair => format!("({}, {})", self.expr(T::Str, d), self.expr(T::Int, d)),
+            T::Lines => match self.rng.below(2) {
+                0 => format!("({}).lines()", self.expr(T::Str, d)),
+                _ => format!("({}).split({})", self.expr(T::Str, d), self.expr(T::Str, d.min(1))),
+            },
+            T::Ports => {
+                self.ports = true;
+                "host::listeners()".into()
+            }
+            T::Procs => {
+                self.procs = true;
+                "host::procs()".into()
+            }
+            // 只能从表里来；没有的话由调用方避开。
+            T::Listener | T::Proc | T::Files | T::File | T::Content => self.var(ty).unwrap_or_default(),
+        }
+    }
+
+    fn file(&mut self, stat: bool) -> &'static str {
+        let i = self.rng.below(FILES.len());
+        *(if stat { &mut self.stats[i] } else { &mut self.reads[i] }) = true;
+        FILES[i]
+    }
+
+    fn leave(&mut self) -> String {
+        match self.rng.below(if self.loops > 0 { 6 } else { 2 }) {
+            2 | 3 => "continue;".into(),
+            4 => "break;".into(),
+            _ => format!("return {};", self.finding()),
+        }
+    }
+
+    /// 最后要交出来的东西。
+    fn finding(&mut self) -> String {
+        if let Some(ty) = self.probe {
+            return self.expr(ty, 2);
+        }
+        self.rng.pick(&["Finding::pass()", "Finding::hit(\"甲\")", "Finding::hit(\"乙\")", "Finding::skipped(\"丙\")"]).into()
+    }
+
+    /// 一对花括号里的几句话。里面声明的变量，出去之前保证都用过。
+    fn block(&mut self, depth: u32) -> String {
+        let mark = self.vars.len();
+        let mut out = String::from("{ ");
+        for _ in 0..self.rng.below(4) {
+            out += &self.stmt(depth);
+        }
+        out += &self.close(mark);
+        if self.rng.chance(15) {
+            out += &self.leave();
+        }
+        out + " }"
+    }
+
+    fn close(&mut self, mark: usize) -> String {
+        let mut out = String::new();
+        for v in self.vars.split_off(mark).into_iter().filter(|v| !v.used) {
+            let n = &v.name;
+            out += &match v.ty {
+                T::Int => format!("if {n} == 5 {{ }} "),
+                T::Bool => format!("if {n} {{ }} "),
+                T::Str => format!("if {n}.is_empty() {{ }} "),
+                T::OptInt | T::OptStr | T::OptPair => format!("match {n} {{ Some(_) => {{}}, None => {{}} }} "),
+                T::Pair => format!("let (_, _) = {n}; "),
+                T::File => format!("let (_, _) = {n}; "),
+                T::Content => format!("match {n} {{ Ok(_) => {{}}, Err(_) => {{}} }} "),
+                T::Lines | T::Ports | T::Procs | T::Files => format!("for _ in {n} {{ }} "),
+                T::Listener => format!("if {n}.loopback() {{ }} "),
+                T::Proc => format!("if {n}.pid > 1 {{ }} "),
+            };
+        }
+        out
+    }
+
+    fn stmt(&mut self, depth: u32) -> String {
+        const TYPES: [T; 10] = [T::Int, T::Int, T::Bool, T::Str, T::Str, T::Lines, T::OptStr, T::Pair, T::OptPair, T::OptInt];
+        let d = depth.saturating_sub(1);
+        match self.rng.below(if depth == 0 { 4 } else { 19 }) {
+            0 | 1 => {
+                let ty = TYPES[self.rng.below(TYPES.len())];
+                let (e, v) = (self.expr(ty, 3), self.fresh());
+                self.declare(&v, ty, false, false);
+                format!("let {v} = {e}; ")
+            }
+            2 => {
+                let ty = [T::Int, T::Str, T::Bool, T::Lines][self.rng.below(4)];
+                let (e, v) = (self.expr(ty, 2), self.fresh());
+                self.declare(&v, ty, true, false);
+                format!("let mut {v} = {e}; ")
+            }
+            3 | 4 => {
+                let all: Vec<(String, T)> = self.vars.iter().filter(|v| v.mutable).map(|v| (v.name.clone(), v.ty)).collect();
+                if all.is_empty() {
+                    return String::new();
+                }
+                let (v, ty) = all[self.rng.below(all.len())].clone();
+                if ty == T::Int && self.rng.chance(80) {
+                    format!("{v} {} {}; ", self.rng.pick(&["+=", "+=", "-="]), self.expr(T::Int, 1))
+                } else {
+                    format!("{v} = {}; ", self.expr(ty, 2))
+                }
+            }
+            5 | 6 => {
+                let (e, v) = (self.expr(T::Bool, 3), self.block(d));
+                if self.rng.chance(40) { format!("if {e} {v} else {} ", self.block(d)) } else { format!("if {e} {v} ") }
+            }
+            7 => {
+                // 从文字里来的数：先限住再用。
+                let (e, v, bail) = (self.expr(T::OptInt, 2), self.fresh(), self.leave());
+                let (lo, hi) = (self.rng.pick(&["0", "1", "-3"]), self.rng.pick(&["9", "20", "64"]));
+                let guarded = self.rng.chance(85);
+                self.declare(&v, T::Int, false, !guarded);
+                let guard = if guarded { format!("if {v} < {lo} || {hi} < {v} {{ {} }} ", self.leave()) } else { String::new() };
+                format!("let Some({v}) = {e} else {{ {bail} }}; {guard}")
+            }
+            8 => {
+                let (e, bail) = (self.expr(T::OptPair, 2), self.leave());
+                let (a, b) = (self.fresh(), self.fresh());
+                self.declare(&a, T::Str, false, false);
+                self.declare(&b, T::Str, false, false);
+                format!("let Some(({a}, {b})) = {e} else {{ {bail} }}; ")
+            }
+            9 if self.probe.is_none() => {
+                let (f, v, bail) = (self.file(false), self.fresh(), self.leave());
+                let max = self.rng.pick(&["1", "63", "64", "65", "200", "1K", "2000"]);
+                self.declare(&v, T::Str, false, false);
+                format!("let Ok({v}) = fs::read(\"{f}\", max: {max}) else {{ {bail} }}; ")
+            }
+            14 if self.probe.is_none() => {
+                self.dir = true;
+                let (v, bail) = (self.fresh(), self.leave());
+                let max = self.rng.pick(&["1", "64", "200", "1K", "2000", "4K"]);
+                self.declare(&v, T::Files, false, false);
+                format!("let Ok({v}) = fs::read_dir(\"{DIR}\", max: {max}) else {{ {bail} }}; ")
+            }
+            15 | 16 if self.has(T::Files) => {
+                let (e, v) = (self.expr(T::Files, 1), self.fresh());
+                match self.rng.below(4) {
+                    0 => self.looped(&v, T::File, &e, d),
+                    1 => {
+                        let (n, bail) = (self.expr(T::Int, 1), self.leave());
+                        self.declare(&v, T::File, false, false);
+                        format!("let Some({v}) = ({e}).nth({n}) else {{ {bail} }}; ")
+                    }
+                    2 => {
+                        let mutable = self.rng.chance(50);
+                        self.declare(&v, T::Files, mutable, false);
+                        format!("let {}{v} = {e}; ", if mutable { "mut " } else { "" })
+                    }
+                    _ => {
+                        let c = self.fresh();
+                        self.looped_over(&[(&v, T::Str), (&c, T::Content)], &e, d)
+                    }
+                }
+            }
+            17 if self.has(T::File) => {
+                let (e, a, b) = (self.expr(T::File, 1), self.fresh(), self.fresh());
+                self.declare(&a, T::Str, false, false);
+                self.declare(&b, T::Content, false, false);
+                format!("let ({a}, {b}) = {e}; ")
+            }
+            17 | 18 if self.has(T::Content) => {
+                let (e, v, bail) = (self.expr(T::Content, 1), self.fresh(), self.leave());
+                self.declare(&v, T::Str, false, false);
+                format!("let Ok({v}) = {e} else {{ {bail} }}; ")
+            }
+            10 => {
+                let (v, hi) = (self.fresh(), self.expr(T::Int, 1));
+                let lo = self.rng.pick(&["0", "0", "-2", "3"]);
+                self.looped(&v, T::Int, &format!("{lo}..{hi}"), d)
+            }
+            _ => {
+                let (ty, item) = [(T::Lines, T::Str), (T::Lines, T::Str), (T::Lines, T::Str), (T::Ports, T::Listener), (T::Procs, T::Proc)][self.rng.below(if self.probe.is_none() { 5 } else { 3 })];
+                let (e, v) = (self.expr(ty, 2), self.fresh());
+                self.looped(&v, item, &e, d)
+            }
+        }
+    }
+
+    fn looped(&mut self, v: &str, item: T, over: &str, depth: u32) -> String {
+        self.looped_over(&[(v, item)], over, depth)
+    }
+
+    fn looped_over(&mut self, vars: &[(&str, T)], over: &str, depth: u32) -> String {
+        let mark = self.vars.len();
+        vars.iter().for_each(|(v, item)| self.declare(v, *item, false, false));
+        let names: Vec<&str> = vars.iter().map(|(v, _)| *v).collect();
+        let v = if let [one] = names[..] { one.to_string() } else { format!("({})", names.join(", ")) };
+        self.loops += 1;
+        let body = self.block(depth);
+        self.loops -= 1;
+        let rest = self.close(mark);
+        // 没用过的循环变量，在循环体的最前面用一下。
+        format!("for {v} in {over} {{ {rest}{} ", &body[2..])
+    }
+
+    fn new(seed: u64) -> Gen {
+        let mut g = Gen { probe: None, rng: Rng(seed | 1), vars: Vec::new(), count: 0, loops: 0, reads: [false; 3], stats: [false; 3], dir: false, ports: false, procs: false };
+        (0..20).for_each(|_| _ = g.rng.below(2));
+        g
+    }
+
+    /// 一个探针：两段文字进去，`name` 当名字。各最长多少字节也给出来。
+    #[allow(dead_code)]
+    pub fn probe(seed: u64, name: &str) -> (String, [usize; 2]) {
+        const TYPES: [(T, &str); 7] = [(T::Int, "Int"), (T::Bool, "Bool"), (T::Str, "Str"), (T::OptInt, "Option<Int>"), (T::OptStr, "Option<Str>"), (T::OptPair, "Option<(Str, Str)>"), (T::Pair, "(Str, Int)")];
+        let mut g = Gen::new(seed);
+        let (ty, ret) = TYPES[g.rng.below(TYPES.len())];
+        let max = [0; 2].map(|_| [1, 3, 64, 65, 200][g.rng.below(5)]);
+        g.probe = Some(ty);
+        g.declare("p", T::Str, false, false);
+        g.declare("q", T::Str, false, false);
+        let mut body = String::new();
+        for _ in 0..2 + g.rng.below(5) {
+            body += &g.stmt(3);
+        }
+        let last = g.finding();
+        body += &g.close(0);
+        (format!("probe {name}(p: Str max {}, q: Str max {}) -> {ret} budget steps 1 total {{ {body}{last} }}", max[0], max[1]), max)
+    }
+
+    #[allow(dead_code)]
+    pub fn program(seed: u64) -> String {
+        let mut g = Gen::new(seed);
+        let mut body = String::new();
+        for _ in 0..2 + g.rng.below(5) {
+            body += &g.stmt(3);
+        }
+        body += &g.close(0);
+        body += &g.finding();
+        let mut contract = String::new();
+        for (i, f) in FILES.iter().enumerate() {
+            match (g.reads[i], g.stats[i]) {
+                (true, _) => contract += &format!("reads \"{f}\" "),
+                (false, true) => contract += &format!("stats \"{f}\" "),
+                _ => {}
+            }
+        }
+        if g.dir {
+            contract += &format!("reads \"{DIR}\" ");
+        }
+        contract += if g.ports { "sees ports " } else { "" };
+        contract += if g.procs { "sees procs " } else { "" };
+        format!("check t() -> Finding {contract}budget steps 1 total {{ {body} }}")
+    }
+}

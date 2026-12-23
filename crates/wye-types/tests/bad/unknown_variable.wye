@@ -1,0 +1,9 @@
+// 期望 5:8 没有 `count` 这个变量
+check t() -> Finding
+    total
+{
+    if count > 1 {
+        return Finding::pass();
+    }
+    Finding::pass()
+}

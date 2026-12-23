@@ -1,0 +1,7 @@
+// 期望 5:18 左边写明要的是 Int
+check t() -> Finding
+    total
+{
+    let n: Int = "x";
+    Finding::pass()
+}

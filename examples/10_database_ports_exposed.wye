@@ -1,0 +1,18 @@
+// 旧格式做不了：一件工具只能看一个端口。
+// 常见的数据库端口，只要有一个在非回环地址上监听就算。
+check database_port_exposed() -> Finding
+    sees   ports
+    budget steps 25_000
+    total
+{
+    for l in host::listeners() {
+        if l.loopback() {
+            continue;
+        }
+        match l.port {
+            3306 | 5432 | 6379 | 27017 => return Finding::hit("数据库端口在非回环地址上监听"),
+            _ => {}
+        }
+    }
+    Finding::pass()
+}

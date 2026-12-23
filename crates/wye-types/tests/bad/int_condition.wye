@@ -1,0 +1,10 @@
+// 期望 6:8 数字不能直接当条件
+check t() -> Finding
+    total
+{
+    let n = 1;
+    if n {
+        return Finding::pass();
+    }
+    Finding::pass()
+}

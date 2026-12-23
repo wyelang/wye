@@ -1,0 +1,10 @@
+// 期望 5:50 必须离开
+check t() -> Finding
+    total
+{
+    let Some(rest) = "ab".strip_prefix("a") else { };
+    if rest.is_empty() {
+        return Finding::pass();
+    }
+    Finding::pass()
+}

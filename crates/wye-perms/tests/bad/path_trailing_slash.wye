@@ -1,0 +1,9 @@
+// 期望 3:11 不能以 / 结尾
+check t() -> Finding
+    stats "/etc/ssh/"
+{
+    if fs::exists("/etc/ssh/") {
+        return Finding::hit("有");
+    }
+    Finding::pass()
+}

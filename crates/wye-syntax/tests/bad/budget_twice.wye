@@ -1,0 +1,6 @@
+// 期望 4:5 budget 写了两次
+check f() -> Finding
+    budget steps 10
+    budget bytes 1K
+    total
+{ Finding::pass() }

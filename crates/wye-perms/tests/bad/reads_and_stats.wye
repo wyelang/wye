@@ -1,0 +1,13 @@
+// 期望 4:11 已经写在 reads 里了
+check t() -> Finding
+    reads "/etc/passwd"
+    stats "/etc/passwd"
+{
+    let Ok(text) = fs::read("/etc/passwd", max: 1K) else {
+        return Finding::skipped("读不了");
+    };
+    if fs::exists("/etc/passwd") && text.is_empty() {
+        return Finding::hit("空的");
+    }
+    Finding::pass()
+}

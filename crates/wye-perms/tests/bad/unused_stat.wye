@@ -1,0 +1,6 @@
+// 期望 3:11 程序却没有看它
+check t() -> Finding
+    stats "/etc/ld.so.preload"
+{
+    Finding::pass()
+}

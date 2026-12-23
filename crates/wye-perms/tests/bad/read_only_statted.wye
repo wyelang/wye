@@ -1,0 +1,9 @@
+// 期望 3:11 把它从 reads 挪到 stats
+check t() -> Finding
+    reads "/etc/shadow"
+{
+    if fs::exists("/etc/shadow") {
+        return Finding::hit("有");
+    }
+    Finding::pass()
+}

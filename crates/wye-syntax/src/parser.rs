@@ -1,0 +1,850 @@
+//! 语法：把记号读成语法树。手写的递归下降，遇到第一个错误就停。
+//!
+//! 只报一个错，是因为读报错的多半是模型：给它一个准确的错，比给它一串连带出来的错有用。
+
+use crate::ast::*;
+use crate::diag::Diag;
+use crate::lexer::{lex, Tok, Token};
+use crate::span::Span;
+
+/// 源文件的大小上限。一项检查用不着更长；也免得有人喂一个巨大的文件进来。
+pub const MAX_SOURCE: usize = 64 * 1024;
+/// 语法树的深度上限：括号、块、模式、类型每套一层算一层，一连串的运算符或方法调用每接一个也算一层
+/// （`a + b + c + …` 和 `x.f().g().…` 读出来是一层套一层的）。
+/// 解析器和后面几层都是递归的，不设上限的话一长串 `(((((` 或 `1+1+1+…` 就能把栈撑爆。
+pub const MAX_DEPTH: u32 = 64;
+
+/// 探针的一个参数最长这么多字节。和 `wye_core::cost::MAX_INPUT` 一样（测试卡着）。
+pub const MAX_INPUT: u64 = 1 << 20;
+
+/// 契约里现在能写的词。
+const CONTRACT_WORDS: &str = "reads、stats、sees、budget、total";
+
+/// 解析一个源文件。在自己开的栈上跑（见 [`crate::stack`]），调用方的栈有多大都不会崩。
+pub fn parse(text: &str) -> Result<File, Diag> {
+    crate::stack::on_own_stack(|| parse_on_this_stack(text))
+}
+
+/// 就在当前线程的栈上解析。嵌套到上限要用掉一两 MB 的栈，只有确定栈够大时才直接用它。
+pub fn parse_on_this_stack(text: &str) -> Result<File, Diag> {
+    if text.len() > MAX_SOURCE {
+        return Err(Diag::new(Span::new(0, 0), format!("源文件有 {} 字节，超过了 {} KB 的上限", text.len(), MAX_SOURCE / 1024)));
+    }
+    let mut p = Parser { toks: lex(text)?, i: 0, depth: 0 };
+    p.file()
+}
+
+struct Parser {
+    toks: Vec<Token>,
+    i: usize,
+    depth: u32,
+}
+
+type R<T> = Result<T, Diag>;
+
+fn starts_upper(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_uppercase())
+}
+
+impl Parser {
+    // ── 基础 ────────────────────────────────────────────────
+
+    fn peek(&self) -> &Tok {
+        &self.toks[self.i].tok
+    }
+
+    fn peek2(&self) -> &Tok {
+        &self.toks[(self.i + 1).min(self.toks.len() - 1)].tok
+    }
+
+    fn span(&self) -> Span {
+        self.toks[self.i].span
+    }
+
+    /// 上一个记号的结尾：报“这里少了什么”时指在这里，而不是指到下一行去。
+    fn prev_end(&self) -> Span {
+        if self.i == 0 {
+            Span::new(0, 0)
+        } else {
+            self.toks[self.i - 1].span.after()
+        }
+    }
+
+    fn bump(&mut self) -> Token {
+        let t = self.toks[self.i].clone();
+        if self.i + 1 < self.toks.len() {
+            self.i += 1;
+        }
+        t
+    }
+
+    fn at(&self, tok: &Tok) -> bool {
+        self.peek() == tok
+    }
+
+    fn eat(&mut self, tok: &Tok) -> bool {
+        let hit = self.at(tok);
+        if hit {
+            self.bump();
+        }
+        hit
+    }
+
+    /// “这里应该是 X，却是 Y”。保留字有各自的说法。
+    fn unexpected(&self, want: &str) -> Diag {
+        match self.peek() {
+            Tok::Reserved(word) => reserved(word, self.span()),
+            Tok::Eof => Diag::new(self.prev_end(), format!("文件到这里就结束了，还缺{want}")),
+            Tok::LBracket => Diag::new(self.span(), "阶段一不支持用下标取元素").hint("下标可能越界。用 .nth(n) 或 .get(n)，它们返回 Option，再用 let … else 或 match 取出来"),
+            _ => Diag::new(self.span(), format!("这里应该是{want}，却是{}", self.got())),
+        }
+    }
+
+    /// 当前记号的叫法，前面带好空格，可以直接接在一句话后面。
+    fn got(&self) -> String {
+        let name = self.peek().describe();
+        if name.starts_with('`') {
+            format!(" {name}")
+        } else {
+            name
+        }
+    }
+
+    /// 在该写名字的地方写了保留字。
+    fn reserved_name(&self, word: &str) -> Diag {
+        Diag::new(self.span(), format!("`{word}` 是保留字，不能当名字用")).hint(format!("这个词留给以后的版本。换一个名字，比如 {word}_"))
+    }
+
+    fn expect(&mut self, tok: Tok, want: &str) -> R<Span> {
+        if self.at(&tok) {
+            Ok(self.bump().span)
+        } else {
+            Err(self.unexpected(want))
+        }
+    }
+
+    fn ident(&mut self, want: &str) -> R<Ident> {
+        match self.peek() {
+            Tok::Ident(_) => {
+                let t = self.bump();
+                let Tok::Ident(name) = t.tok else { unreachable!() };
+                Ok(Ident { name, span: t.span })
+            }
+            Tok::Reserved(word) => Err(self.reserved_name(word)),
+            _ => Err(self.unexpected(want)),
+        }
+    }
+
+    fn enter(&mut self) -> R<()> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(Diag::new(self.span(), format!("这里太深了：嵌套和连写加起来超过了 {MAX_DEPTH} 层")).hint("把里面的部分拆出来，先用 let 起个名字"));
+        }
+        Ok(())
+    }
+
+    /// 一连串运算符或方法调用里又接了一个。
+    fn chain(&mut self, links: &mut u32) -> R<()> {
+        *links += 1;
+        self.enter()
+    }
+
+    /// 逗号分隔的一串，直到 `close`（允许末尾多一个逗号）。`close` 本身也吃掉。
+    fn list<T>(&mut self, close: Tok, close_name: &str, mut item: impl FnMut(&mut Self) -> R<T>) -> R<Vec<T>> {
+        let mut out = Vec::new();
+        loop {
+            if self.eat(&close) {
+                return Ok(out);
+            }
+            out.push(item(self)?);
+            if !self.eat(&Tok::Comma) {
+                self.expect(close.clone(), &format!(" `,` 或者{close_name}"))?;
+                return Ok(out);
+            }
+        }
+    }
+
+    // ── 文件和 check ────────────────────────────────────────
+
+    fn file(&mut self) -> R<File> {
+        if self.at(&Tok::Eof) {
+            return Err(Diag::new(self.span(), "文件里没有 check").hint("一个 .wye 文件写一项检查：check 名字() -> Finding … { … }"));
+        }
+        // `probe` 不是保留字，只在文件开头有这个意思。
+        let probe = matches!(self.peek(), Tok::Ident(word) if word == "probe");
+        if !probe && !self.at(&Tok::Check) {
+            return Err(match self.peek() {
+                Tok::Reserved(word) => reserved(word, self.span()),
+                _ => Diag::new(self.span(), format!("文件要以 check 开头，却是{}", self.got())).hint("阶段一的文件里只能有一项 check，不能有别的定义"),
+            });
+        }
+        let check = if probe { self.probe()? } else { self.check()? };
+        match self.peek() {
+            Tok::Eof => Ok(File { check }),
+            Tok::Check if !probe => Err(Diag::new(self.span(), "一个文件只能有一项 check").hint("一件工具只做一项检查；另一项放到另一个文件里")),
+            Tok::Reserved(word) => Err(reserved(word, self.span())),
+            _ if probe => Err(Diag::new(self.span(), format!("probe 已经在上面结束了，后面却还有{}", self.got())).hint("一个文件只写一个探针；也检查一下花括号是不是多了一个 `}`")),
+            _ => Err(Diag::new(self.span(), format!("check 已经在上面结束了，后面却还有{}", self.got())).hint("检查一下花括号是不是多了一个 `}`")),
+        }
+    }
+
+    fn check(&mut self) -> R<Check> {
+        let start = self.expect(Tok::Check, " `check`")?;
+        let name = self.ident("这项检查的名字")?;
+        if starts_upper(&name.name) {
+            return Err(Diag::new(name.span, format!("检查的名字 `{}` 要用小写字母开头", name.name)).hint("大写开头留给类型和变体"));
+        }
+        self.expect(Tok::LParen, " `(`")?;
+        if !self.at(&Tok::RParen) {
+            return Err(Diag::new(self.span(), "阶段一的 check 不带参数").hint("写成 check 名字() -> Finding；要用的路径、端口直接写在程序里"));
+        }
+        self.bump();
+        if !self.at(&Tok::Arrow) {
+            return Err(Diag::new(self.prev_end(), "check 要写明返回类型").hint("写成 check 名字() -> Finding"));
+        }
+        self.bump();
+        let ret = self.ty()?;
+        let contract = self.contract()?;
+        let body = self.block()?;
+        Ok(Check { probe: false, params: Vec::new(), span: start.to(body.span), name, ret, contract, body })
+    }
+
+    /// `probe 名字(参数: Str max 8K) -> 类型 契约 { … }`
+    fn probe(&mut self) -> R<Check> {
+        const SHAPE: &str = "写成 probe 名字(line: Str max 8K) -> 类型 budget steps N total { … }";
+        let start = self.bump().span;
+        let name = self.ident("这个探针的名字")?;
+        if starts_upper(&name.name) {
+            return Err(Diag::new(name.span, format!("探针的名字 `{}` 要用小写字母开头", name.name)).hint("大写开头留给类型和变体"));
+        }
+        let open = self.expect(Tok::LParen, " `(`")?;
+        let params = self.list(Tok::RParen, " `)`", Self::param)?;
+        if params.is_empty() {
+            return Err(Diag::new(open.to(self.prev_end()), "探针至少要有一个参数").hint(SHAPE));
+        }
+        if !self.at(&Tok::Arrow) {
+            return Err(Diag::new(self.prev_end(), "probe 要写明返回类型").hint(SHAPE));
+        }
+        self.bump();
+        let ret = self.ty()?;
+        let contract = self.contract()?;
+        let body = self.block()?;
+        Ok(Check { probe: true, params, span: start.to(body.span), name, ret, contract, body })
+    }
+
+    fn param(&mut self) -> R<Param> {
+        const SHAPE: &str = "参数写成 line: Str max 8K：最长多少字节是契约的一部分，更长的输入不会交给探针";
+        let name = self.ident("参数的名字")?;
+        if starts_upper(&name.name) {
+            return Err(Diag::new(name.span, format!("参数的名字 `{}` 要用小写字母开头", name.name)).hint(SHAPE));
+        }
+        self.expect(Tok::Colon, " `:`")?;
+        let ty = self.ty()?;
+        if !matches!(&ty.kind, TypeKind::Named { name, args } if name.name == "Str" && args.is_empty()) {
+            return Err(Diag::new(ty.span, "探针的参数只能是 Str").hint(SHAPE));
+        }
+        if !matches!(self.peek(), Tok::Ident(word) if word == "max") {
+            return Err(Diag::new(self.prev_end(), "这个参数没有写最长多少字节").hint(SHAPE));
+        }
+        self.bump();
+        let at = self.span();
+        let Tok::Int(max) = *self.peek() else { return Err(self.unexpected(" max 后面的上限，一个整数")) };
+        self.bump();
+        if max == 0 || max > MAX_INPUT {
+            return Err(Diag::new(at, format!("参数的上限要在 1 字节到 {}M 之间", MAX_INPUT >> 20)).hint(SHAPE));
+        }
+        Ok(Param { name, max })
+    }
+
+    // ── 契约 ────────────────────────────────────────────────
+
+    fn contract(&mut self) -> R<Vec<Clause>> {
+        let mut out: Vec<Clause> = Vec::new();
+        loop {
+            let start = self.span();
+            let word = match self.peek() {
+                Tok::LBrace => return Ok(out),
+                Tok::Ident(word) => word.clone(),
+                Tok::Reserved(word @ ("requires" | "ensures")) => {
+                    return Err(Diag::new(start, format!("阶段一的契约还没有 `{word}`")).hint(format!("现在能写的契约只有 {CONTRACT_WORDS}")));
+                }
+                _ => return Err(self.unexpected(&format!("契约（{CONTRACT_WORDS}）或者程序体的 `{{`"))),
+            };
+            let kind = match word.as_str() {
+                "reads" | "stats" => {
+                    self.bump();
+                    let mut paths: Vec<StrLit> = Vec::new();
+                    loop {
+                        let path = self.path_lit(&word)?;
+                        let earlier = out.iter().filter_map(|c| match &c.kind {
+                            ClauseKind::Reads(ps) if word == "reads" => Some(ps),
+                            ClauseKind::Stats(ps) if word == "stats" => Some(ps),
+                            _ => None,
+                        });
+                        if earlier.flatten().chain(&paths).any(|p| p.value == path.value) {
+                            return Err(Diag::new(path.span, format!("{word} 里 \"{}\" 写了两次", path.value)).hint("同一个路径只写一次"));
+                        }
+                        paths.push(path);
+                        if !self.eat(&Tok::Comma) {
+                            break;
+                        }
+                    }
+                    if word == "reads" {
+                        ClauseKind::Reads(paths)
+                    } else {
+                        ClauseKind::Stats(paths)
+                    }
+                }
+                "sees" => {
+                    self.bump();
+                    let mut facts: Vec<Ident> = Vec::new();
+                    loop {
+                        let fact = self.fact()?;
+                        let earlier = out.iter().filter_map(|c| match &c.kind {
+                            ClauseKind::Sees(fs) => Some(fs),
+                            _ => None,
+                        });
+                        if earlier.flatten().chain(&facts).any(|f| f.name == fact.name) {
+                            return Err(Diag::new(fact.span, format!("sees 里 `{}` 写了两次", fact.name)).hint("同一种事实来源只写一次"));
+                        }
+                        facts.push(fact);
+                        if !self.eat(&Tok::Comma) {
+                            break;
+                        }
+                    }
+                    ClauseKind::Sees(facts)
+                }
+                "budget" => {
+                    self.bump();
+                    if out.iter().any(|c| matches!(c.kind, ClauseKind::Budget(_))) {
+                        return Err(Diag::new(start, "budget 写了两次").hint("合成一行：budget steps 20_000, bytes 256K"));
+                    }
+                    let mut items: Vec<BudgetItem> = Vec::new();
+                    loop {
+                        let item = self.budget_item()?;
+                        if items.iter().any(|i| i.kind == item.kind) {
+                            return Err(Diag::new(item.span, "同一项预算写了两次"));
+                        }
+                        items.push(item);
+                        if !self.eat(&Tok::Comma) {
+                            break;
+                        }
+                    }
+                    ClauseKind::Budget(items)
+                }
+                "total" => {
+                    self.bump();
+                    if out.iter().any(|c| c.kind == ClauseKind::Total) {
+                        return Err(Diag::new(start, "total 写了两次"));
+                    }
+                    ClauseKind::Total
+                }
+                "writes" | "deletes" | "net" | "connects" | "sends" | "exec" | "execs" | "runs" | "spawns" => {
+                    return Err(Diag::new(start, format!("阶段一的检查不能声明 `{word}`")).hint("检查是只读的：不能写文件、不能联网、不能执行命令。契约只有 reads、stats、sees、budget、total"));
+                }
+                _ => return Err(Diag::new(start, format!("不认识的契约 `{word}`")).hint(format!("契约只有 {CONTRACT_WORDS}；程序体要用 `{{` 开头"))),
+            };
+            out.push(Clause { kind, span: start.to(self.prev_end()) });
+        }
+    }
+
+    fn path_lit(&mut self, word: &str) -> R<StrLit> {
+        match self.peek() {
+            Tok::Str(_) => {
+                let t = self.bump();
+                let Tok::Str(value) = t.tok else { unreachable!() };
+                Ok(StrLit { value, span: t.span })
+            }
+            _ => Err(self.unexpected(&format!(" {word} 后面的路径，写成字符串，比如 \"/etc/ssh/sshd_config\""))),
+        }
+    }
+
+    fn fact(&mut self) -> R<Ident> {
+        let id = self.ident(" sees 后面的事实来源：ports 或 procs")?;
+        if !matches!(id.name.as_str(), "ports" | "procs") {
+            return Err(Diag::new(id.span, format!("sees 后面不认识 `{}`", id.name)).hint("节点采集好的事实只有两种：ports（监听端口）和 procs（进程）"));
+        }
+        Ok(id)
+    }
+
+    fn budget_item(&mut self) -> R<BudgetItem> {
+        let word = self.ident(" steps 或 bytes")?;
+        let kind = match word.name.as_str() {
+            "steps" => BudgetKind::Steps,
+            "bytes" => BudgetKind::Bytes,
+            other => return Err(Diag::new(word.span, format!("预算里不认识 `{other}`")).hint("写成 budget steps 20_000, bytes 256K")),
+        };
+        match *self.peek() {
+            Tok::Int(value) => {
+                let end = self.bump().span;
+                Ok(BudgetItem { kind, value, span: word.span.to(end) })
+            }
+            _ => Err(self.unexpected(&format!(" {} 的上限，一个整数", word.name))),
+        }
+    }
+
+    /// 刚读完一对括号里的 `count` 项。`(x,)` 这种只有一个成员、却带着逗号的写法不收：
+    /// 它在 Rust 里是单成员元组，在这里没有这种东西，悄悄当成 `x` 会让人误会。
+    fn no_one_tuple(&self, count: usize, start: Span) -> R<()> {
+        if count == 1 && self.i >= 2 && self.toks[self.i - 2].tok == Tok::Comma {
+            return Err(Diag::new(start.to(self.prev_end()), "只有一个成员的元组没有用处").hint("去掉括号里的逗号"));
+        }
+        Ok(())
+    }
+
+    // ── 类型 ────────────────────────────────────────────────
+
+    fn ty(&mut self) -> R<Type> {
+        self.enter()?;
+        let start = self.span();
+        let kind = if self.eat(&Tok::LParen) {
+            let items = self.list(Tok::RParen, " `)`", Self::ty)?;
+            self.no_one_tuple(items.len(), start)?;
+            TypeKind::Tuple(items)
+        } else {
+            let name = self.ident("一个类型")?;
+            if !starts_upper(&name.name) {
+                return Err(Diag::new(name.span, format!("类型名 `{}` 要用大写字母开头", name.name)));
+            }
+            let args = if self.eat(&Tok::Lt) { self.list(Tok::Gt, " `>`", Self::ty)? } else { Vec::new() };
+            TypeKind::Named { name, args }
+        };
+        self.depth -= 1;
+        Ok(Type { kind, span: start.to(self.prev_end()) })
+    }
+
+    // ── 块和语句 ────────────────────────────────────────────
+
+    fn block(&mut self) -> R<Block> {
+        self.enter()?;
+        let open = self.expect(Tok::LBrace, " `{`")?;
+        let mut stmts = Vec::new();
+        let mut tail = None;
+        loop {
+            let start = self.span();
+            match self.peek() {
+                Tok::RBrace => break,
+                Tok::Eof => return Err(Diag::new(open, "这个 `{` 没有对应的 `}`")),
+                Tok::Semi => {
+                    self.bump();
+                }
+                Tok::Let => stmts.push(self.let_stmt()?),
+                Tok::For => stmts.push(self.for_stmt()?),
+                // if、match、块出现在语句开头时自成一句，后面不用分号。
+                Tok::If | Tok::Match | Tok::LBrace => {
+                    let expr = self.primary()?;
+                    if self.at(&Tok::RBrace) {
+                        tail = Some(Box::new(expr));
+                    } else {
+                        self.eat(&Tok::Semi);
+                        stmts.push(Stmt { span: expr.span, kind: StmtKind::Expr(expr) });
+                    }
+                }
+                _ => {
+                    let expr = self.expr()?;
+                    let op = match self.peek() {
+                        Tok::Eq => Some(AssignOp::Set),
+                        Tok::PlusEq => Some(AssignOp::Add),
+                        Tok::MinusEq => Some(AssignOp::Sub),
+                        Tok::StarEq => Some(AssignOp::Mul),
+                        _ => None,
+                    };
+                    if let Some(op) = op {
+                        let target = match expr.kind {
+                            ExprKind::Path(mut segs) if segs.len() == 1 && !starts_upper(&segs[0].name) => segs.remove(0),
+                            _ => return Err(Diag::new(expr.span, "赋值的左边只能是一个变量").hint("先用 let mut 声明变量，再给它赋值")),
+                        };
+                        self.bump();
+                        let value = self.expr()?;
+                        self.semi()?;
+                        stmts.push(Stmt { span: start.to(self.prev_end()), kind: StmtKind::Assign { target, op, value } });
+                    } else if self.at(&Tok::RBrace) {
+                        tail = Some(Box::new(expr));
+                    } else {
+                        self.semi()?;
+                        stmts.push(Stmt { span: start.to(self.prev_end()), kind: StmtKind::Expr(expr) });
+                    }
+                }
+            }
+        }
+        let close = self.bump().span;
+        self.depth -= 1;
+        Ok(Block { stmts, tail, span: open.to(close) })
+    }
+
+    fn semi(&mut self) -> R<()> {
+        if self.eat(&Tok::Semi) {
+            return Ok(());
+        }
+        let diag = Diag::new(self.prev_end(), "这一句后面少了分号 `;`");
+        Err(match self.peek() {
+            Tok::LBracket => self.unexpected(""),
+            Tok::Reserved(word) => reserved(word, self.span()),
+            Tok::Ident(_) | Tok::Int(_) | Tok::Str(_) => diag.hint(format!("分号后面才是下一句；如果这两部分本来是一个表达式，中间少了运算符（后面是{}）", self.got().trim_start())),
+            _ => diag,
+        })
+    }
+
+    fn let_stmt(&mut self) -> R<Stmt> {
+        let start = self.bump().span;
+        let mutable = self.eat(&Tok::Mut);
+        let pat = self.pattern()?;
+        if mutable && !matches!(pat.kind, PatKind::Bind(_)) {
+            return Err(Diag::new(pat.span, "let mut 后面只能是一个变量名"));
+        }
+        let ty = if self.eat(&Tok::Colon) { Some(self.ty()?) } else { None };
+        if !self.at(&Tok::Eq) {
+            return Err(match self.peek() {
+                Tok::Semi => Diag::new(self.prev_end(), "let 要同时给出初值").hint("写成 let 名字 = 初值;"),
+                _ => self.unexpected(" `=`"),
+            });
+        }
+        self.bump();
+        let init = self.expr()?;
+        let else_ = if self.eat(&Tok::Else) { Some(self.block()?) } else { None };
+        self.semi()?;
+        Ok(Stmt { span: start.to(self.prev_end()), kind: StmtKind::Let { mutable, pat, ty, init, else_ } })
+    }
+
+    fn for_stmt(&mut self) -> R<Stmt> {
+        let start = self.bump().span;
+        let pat = self.pattern()?;
+        self.expect(Tok::In, " `in`")?;
+        let first = self.expr()?;
+        let iter = if self.eat(&Tok::DotDot) { Iter::Range { lo: first, hi: self.expr()? } } else { Iter::Expr(first) };
+        let body = self.block()?;
+        self.eat(&Tok::Semi);
+        Ok(Stmt { span: start.to(body.span), kind: StmtKind::For { pat, iter, body } })
+    }
+
+    // ── 表达式 ──────────────────────────────────────────────
+    // 优先级从低到高：|| ，&& ，比较，| ，& ，+ - ，* / % ，一元，后缀。
+    // 和 Rust 一样，`mode & 0o002 != 0` 是 `(mode & 0o002) != 0`。
+
+    fn expr(&mut self) -> R<Expr> {
+        self.enter()?;
+        let e = self.binary(0)?;
+        self.depth -= 1;
+        Ok(e)
+    }
+
+    fn binary(&mut self, level: usize) -> R<Expr> {
+        const COMPARE: usize = 2;
+        if level == BINARY_LEVELS {
+            return self.unary();
+        }
+        let mut lhs = self.binary(level + 1)?;
+        let mut compared = false;
+        let mut links = 0;
+        while let Some(op) = binop(level, self.peek()) {
+            self.chain(&mut links)?;
+            if level == COMPARE && compared {
+                return Err(Diag::new(self.span(), "比较不能连着写").hint("拆成两个比较，用 && 连起来：a < b && b < c"));
+            }
+            compared = true;
+            self.bump();
+            let rhs = self.binary(level + 1)?;
+            lhs = Expr { span: lhs.span.to(rhs.span), kind: ExprKind::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs) } };
+        }
+        self.depth -= links;
+        Ok(lhs)
+    }
+
+    fn unary(&mut self) -> R<Expr> {
+        let op = match self.peek() {
+            Tok::Bang => UnOp::Not,
+            Tok::Minus => UnOp::Neg,
+            _ => return self.postfix(),
+        };
+        self.enter()?;
+        let start = self.bump().span;
+        let expr = self.unary()?;
+        self.depth -= 1;
+        Ok(Expr { span: start.to(expr.span), kind: ExprKind::Unary { op, expr: Box::new(expr) } })
+    }
+
+    fn postfix(&mut self) -> R<Expr> {
+        let mut e = self.primary()?;
+        let mut links = 0;
+        loop {
+            match self.peek() {
+                Tok::Dot => {
+                    self.chain(&mut links)?;
+                    self.bump();
+                    if let Tok::Int(_) = self.peek() {
+                        return Err(Diag::new(self.span(), "阶段一不支持 .0 这种取元组成员的写法").hint("用模式把元组拆开：let (a, b) = …;"));
+                    }
+                    let name = self.ident(" `.` 后面的方法名或字段名")?;
+                    e = if self.eat(&Tok::LParen) {
+                        let args = self.list(Tok::RParen, " `)`", Self::arg)?;
+                        Expr { span: e.span.to(self.prev_end()), kind: ExprKind::MethodCall { recv: Box::new(e), name, args } }
+                    } else {
+                        Expr { span: e.span.to(name.span), kind: ExprKind::Field { recv: Box::new(e), name } }
+                    };
+                }
+                Tok::LParen => {
+                    // 只认“名字(参数)”。`(f)(x)` 里的名字被括号包着（表达式比名字本身起得早），不算。
+                    let callee = match e.kind {
+                        ExprKind::Path(path) if path[0].span.start == e.span.start => path,
+                        _ => return Err(Diag::new(self.span(), "只能调用有名字的函数").hint("阶段一没有闭包和函数值；写成 名字(参数)")),
+                    };
+                    self.bump();
+                    let args = self.list(Tok::RParen, " `)`", Self::arg)?;
+                    e = Expr { span: e.span.to(self.prev_end()), kind: ExprKind::Call { callee, args } };
+                }
+                _ => {
+                    self.depth -= links;
+                    return Ok(e);
+                }
+            }
+        }
+    }
+
+    fn arg(&mut self) -> R<Arg> {
+        let name = if matches!(self.peek(), Tok::Ident(_)) && *self.peek2() == Tok::Colon { Some(self.ident("参数名")?) } else { None };
+        if name.is_some() {
+            self.bump();
+        }
+        Ok(Arg { name, value: self.expr()? })
+    }
+
+    fn primary(&mut self) -> R<Expr> {
+        let start = self.span();
+        let kind = match self.peek().clone() {
+            Tok::Int(n) => {
+                self.bump();
+                ExprKind::Int(n)
+            }
+            Tok::Str(s) => {
+                self.bump();
+                ExprKind::Str(s)
+            }
+            Tok::True | Tok::False => ExprKind::Bool(self.bump().tok == Tok::True),
+            Tok::Ident(_) => ExprKind::Path(self.path()?),
+            Tok::LParen => {
+                self.bump();
+                let mut items = Vec::new();
+                let mut trailing_comma = false;
+                while !self.eat(&Tok::RParen) {
+                    items.push(self.expr()?);
+                    trailing_comma = self.eat(&Tok::Comma);
+                    if !trailing_comma {
+                        self.expect(Tok::RParen, " `,` 或者 `)`")?;
+                        break;
+                    }
+                }
+                // (e) 只是加括号；(a, b) 和 () 才是元组。
+                if items.len() == 1 && !trailing_comma {
+                    let inner = items.remove(0);
+                    return Ok(Expr { span: start.to(self.prev_end()), kind: inner.kind });
+                }
+                ExprKind::Tuple(items)
+            }
+            Tok::LBrace => ExprKind::Block(self.block()?),
+            Tok::If => return self.if_expr(),
+            Tok::Match => return self.match_expr(),
+            Tok::Return => {
+                self.bump();
+                let value = if matches!(self.peek(), Tok::Semi | Tok::RBrace | Tok::Comma | Tok::Eof) { None } else { Some(Box::new(self.expr()?)) };
+                ExprKind::Return(value)
+            }
+            Tok::Break => {
+                self.bump();
+                ExprKind::Break
+            }
+            Tok::Continue => {
+                self.bump();
+                ExprKind::Continue
+            }
+            Tok::For => return Err(Diag::new(start, "for 只能单独成句，不能当作一个值来用")),
+            Tok::Let => return Err(Diag::new(start, "let 只能单独成句").hint("条件里要取值的话，先在上面写 let … else { … };")),
+            Tok::Eq => return Err(Diag::new(start, "这里不能用 `=`").hint("比较是否相等用 `==`")),
+            _ => return Err(self.unexpected("一个表达式")),
+        };
+        Ok(Expr { span: start.to(self.prev_end()), kind })
+    }
+
+    fn path(&mut self) -> R<Vec<Ident>> {
+        let mut segs = vec![self.ident("一个名字")?];
+        while self.eat(&Tok::ColonColon) {
+            segs.push(self.ident(" `::` 后面的名字")?);
+        }
+        Ok(segs)
+    }
+
+    fn if_expr(&mut self) -> R<Expr> {
+        self.enter()?;
+        let start = self.bump().span;
+        let cond = self.expr()?;
+        if self.at(&Tok::Eq) {
+            return Err(Diag::new(self.span(), "条件里不能赋值").hint("比较是否相等用 `==`"));
+        }
+        let then = self.block()?;
+        let else_ = if self.eat(&Tok::Else) {
+            Some(Box::new(match self.peek() {
+                Tok::If => self.if_expr()?,
+                Tok::LBrace => {
+                    let block = self.block()?;
+                    Expr { span: block.span, kind: ExprKind::Block(block) }
+                }
+                _ => return Err(self.unexpected(" else 后面的 `{` 或者 `if`")),
+            }))
+        } else {
+            None
+        };
+        self.depth -= 1;
+        Ok(Expr { span: start.to(self.prev_end()), kind: ExprKind::If { cond: Box::new(cond), then, else_ } })
+    }
+
+    fn match_expr(&mut self) -> R<Expr> {
+        self.enter()?;
+        let start = self.bump().span;
+        let scrutinee = self.expr()?;
+        let open = self.expect(Tok::LBrace, " `{`")?;
+        let mut arms = Vec::new();
+        loop {
+            match self.peek() {
+                Tok::RBrace => break,
+                Tok::Eof => return Err(Diag::new(open, "这个 `{` 没有对应的 `}`")),
+                _ => {}
+            }
+            let pat = self.pattern()?;
+            let guard = if self.eat(&Tok::If) { Some(self.expr()?) } else { None };
+            self.expect(Tok::FatArrow, " `=>`")?;
+            // 以花括号、if、match 开头的一支，到它自己的 `}` 就完了，和语句一样：
+            // 不然下一支要是以 `(` 或 `-` 开头，会被当成接着这一支往下写。
+            let body = if matches!(self.peek(), Tok::LBrace | Tok::If | Tok::Match) {
+                self.enter()?;
+                let e = self.primary()?;
+                self.depth -= 1;
+                e
+            } else {
+                self.expr()?
+            };
+            let block_like = matches!(body.kind, ExprKind::Block(_) | ExprKind::If { .. } | ExprKind::Match { .. });
+            arms.push(Arm { span: pat.span.to(body.span), pat, guard, body });
+            if !self.eat(&Tok::Comma) && !block_like && !self.at(&Tok::RBrace) {
+                return Err(Diag::new(self.prev_end(), "match 的这一支后面少了逗号 `,`"));
+            }
+        }
+        if arms.is_empty() {
+            return Err(Diag::new(open, "match 里一支都没有"));
+        }
+        self.bump();
+        self.depth -= 1;
+        Ok(Expr { span: start.to(self.prev_end()), kind: ExprKind::Match { scrutinee: Box::new(scrutinee), arms } })
+    }
+
+    // ── 模式 ────────────────────────────────────────────────
+
+    fn pattern(&mut self) -> R<Pat> {
+        self.enter()?;
+        let first = self.pattern_one()?;
+        let pat = if self.at(&Tok::Pipe) {
+            let mut alts = vec![first];
+            while self.eat(&Tok::Pipe) {
+                alts.push(self.pattern_one()?);
+            }
+            Pat { span: alts[0].span.to(self.prev_end()), kind: PatKind::Or(alts) }
+        } else {
+            first
+        };
+        self.depth -= 1;
+        Ok(pat)
+    }
+
+    fn pattern_one(&mut self) -> R<Pat> {
+        let start = self.span();
+        let kind = match self.peek().clone() {
+            Tok::Underscore => {
+                self.bump();
+                PatKind::Wild
+            }
+            Tok::Int(value) => {
+                self.bump();
+                PatKind::Int { value, negative: false }
+            }
+            Tok::Minus => {
+                self.bump();
+                match *self.peek() {
+                    Tok::Int(value) => {
+                        self.bump();
+                        PatKind::Int { value, negative: true }
+                    }
+                    _ => return Err(self.unexpected(" `-` 后面的数字")),
+                }
+            }
+            Tok::Str(s) => {
+                self.bump();
+                PatKind::Str(s)
+            }
+            Tok::True | Tok::False => PatKind::Bool(self.bump().tok == Tok::True),
+            Tok::LParen => {
+                self.bump();
+                let mut items = self.list(Tok::RParen, " `)`", Self::pattern)?;
+                self.no_one_tuple(items.len(), start)?;
+                if items.len() == 1 {
+                    return Ok(Pat { span: start.to(self.prev_end()), kind: items.remove(0).kind });
+                }
+                PatKind::Tuple(items)
+            }
+            Tok::Ident(name) => {
+                if starts_upper(&name) {
+                    // 大写开头：变体，后面可以带括号里的子模式。
+                    let path = self.path()?;
+                    let args = if self.eat(&Tok::LParen) { self.list(Tok::RParen, " `)`", Self::pattern)? } else { Vec::new() };
+                    PatKind::Variant { path, args }
+                } else {
+                    let id = self.ident("一个名字")?;
+                    match self.peek() {
+                        Tok::LParen | Tok::ColonColon => {
+                            return Err(Diag::new(id.span, format!("模式里的 `{}` 是小写开头，会被当成变量名", id.name)).hint("变体要大写开头，比如 Ok(x)、Some(x)、None"));
+                        }
+                        _ => PatKind::Bind(id),
+                    }
+                }
+            }
+            Tok::Reserved(word) => return Err(self.reserved_name(word)),
+            Tok::Mut => return Err(Diag::new(start, "这里不能写 mut").hint("只有 let mut 名字 = … 这一种写法")),
+            _ => return Err(self.unexpected("一个模式")),
+        };
+        Ok(Pat { span: start.to(self.prev_end()), kind })
+    }
+}
+
+const BINARY_LEVELS: usize = 7;
+
+/// 第 `level` 级（0 最低）上，这个记号是不是一个二元运算符。
+fn binop(level: usize, tok: &Tok) -> Option<BinOp> {
+    Some(match (level, tok) {
+        (0, Tok::OrOr) => BinOp::Or,
+        (1, Tok::AndAnd) => BinOp::And,
+        (2, Tok::EqEq) => BinOp::Eq,
+        (2, Tok::Ne) => BinOp::Ne,
+        (2, Tok::Lt) => BinOp::Lt,
+        (2, Tok::Le) => BinOp::Le,
+        (2, Tok::Gt) => BinOp::Gt,
+        (2, Tok::Ge) => BinOp::Ge,
+        (3, Tok::Pipe) => BinOp::BitOr,
+        (4, Tok::Amp) => BinOp::BitAnd,
+        (5, Tok::Plus) => BinOp::Add,
+        (5, Tok::Minus) => BinOp::Sub,
+        (6, Tok::Star) => BinOp::Mul,
+        (6, Tok::Slash) => BinOp::Div,
+        (6, Tok::Percent) => BinOp::Rem,
+        _ => return None,
+    })
+}
+
+/// 用到了保留字：说清楚为什么现在不能用、该换成什么。
+fn reserved(word: &str, span: Span) -> Diag {
+    let (msg, hint) = match word {
+        "while" | "loop" => (format!("阶段一没有 `{word}` 循环"), "每个循环都要有上界，几丁才能算出它一定会停。用 for：for line in text.lines() { … } 或 for i in 0..10 { … }"),
+        "fn" => ("阶段一不能自己定义函数".to_string(), "把逻辑直接写在 check 的程序体里"),
+        "unsafe" | "extern" => (format!("Wye 没有 `{word}`"), "不留后门：不能绕过检查，也不能内嵌别的语言"),
+        "struct" | "enum" | "impl" | "trait" | "type" | "mod" | "use" | "pub" | "const" | "static" => (format!("阶段一不支持 `{word}`"), "阶段一的文件里只有一项 check；这个词留给以后的版本"),
+        "as" => ("阶段一没有 `as` 类型转换".to_string(), "数字只有一种整数类型，不需要转换"),
+        _ => (format!("`{word}` 是保留字，不能用"), "这个词留给以后的版本；如果是想当变量名，换一个名字"),
+    };
+    Diag::new(span, msg).hint(hint)
+}

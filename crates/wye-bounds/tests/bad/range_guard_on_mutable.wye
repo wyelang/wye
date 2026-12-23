@@ -1,0 +1,25 @@
+// 期望 18:17 不知道它到多大的数为止
+check t() -> Finding
+    reads "/etc/x"
+    budget steps 10_000, bytes 1K
+    total
+{
+    let Ok(text) = fs::read("/etc/x", max: 1K) else {
+        return Finding::skipped("读不了");
+    };
+    let mut n = 10;
+    match text.trim().parse_int() {
+        Some(v) => {
+            n = v;
+        }
+        None => {}
+    }
+    if n > 0 && n < 100 {
+    for i in 0..n {
+        if i > 5 {
+            return Finding::hit("有");
+        }
+    }
+    }
+    Finding::pass()
+}

@@ -1,0 +1,13 @@
+// 期望 7:17 每一支要给出同一种值
+check t() -> Finding
+    total
+{
+    let n = match "7".parse_int() {
+        Some(n) => n,
+        None => "none",
+    };
+    if n > 0 {
+        return Finding::pass();
+    }
+    Finding::pass()
+}

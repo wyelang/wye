@@ -1,0 +1,9 @@
+// 期望 5:14 有 2 个成员
+check t() -> Finding
+    total
+{
+    let Some((a, b, c)) = "a:b".split_once(":") else {
+        return Finding::pass();
+    };
+    Finding::pass()
+}

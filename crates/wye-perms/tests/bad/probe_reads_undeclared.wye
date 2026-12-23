@@ -1,0 +1,2 @@
+// 期望 2:72 探针里不能调用 fs::exists
+probe p(a: Str max 9) -> Bool budget steps 999 total { a.is_empty() || fs::exists("/etc/passwd") }

@@ -1,0 +1,7 @@
+// 期望 4:15 `=>`
+check f() -> Finding total {
+    match 1 {
+        1 | 2 : Finding::pass(),
+        _ => Finding::pass(),
+    }
+}

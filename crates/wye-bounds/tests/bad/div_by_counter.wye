@@ -1,0 +1,16 @@
+// 期望 12:14 除数可能是 0
+check t() -> Finding
+    budget steps 10_000
+    total
+{
+    let mut d = 0;
+    for i in 0..3 {
+        if i > 0 {
+            d += 1;
+        }
+    }
+    if 100 / d > 3 {
+        return Finding::hit("有");
+    }
+    Finding::pass()
+}

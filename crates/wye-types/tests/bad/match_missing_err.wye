@@ -1,0 +1,12 @@
+// 期望 5:16 漏了 `Err(_)`
+check t() -> Finding
+    total
+{
+    let text = match fs::read("/etc/passwd", max: 1K) {
+        Ok(text) => text,
+    };
+    if text.is_empty() {
+        return Finding::pass();
+    }
+    Finding::pass()
+}

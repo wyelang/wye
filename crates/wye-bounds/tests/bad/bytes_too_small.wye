@@ -1,0 +1,14 @@
+// 期望 4:26 最多要读进 2 KB 文件内容，契约只给了 1 KB
+check t() -> Finding
+    reads "/etc/x"
+    budget steps 10_000, bytes 1K
+    total
+{
+    let Ok(text) = fs::read("/etc/x", max: 2K) else {
+        return Finding::skipped("读不了");
+    };
+    if text.is_empty() {
+        return Finding::hit("有");
+    }
+    Finding::pass()
+}

@@ -1,0 +1,11 @@
+// 期望 6:14 要带括号
+check t() -> Finding
+    total
+{
+    for l in host::listeners() {
+        if l.loopback {
+            return Finding::pass();
+        }
+    }
+    Finding::pass()
+}

@@ -1,0 +1,9 @@
+// 期望 5:19 路径只能直接写成字符串
+check t() -> Finding
+    stats "/etc/shadow"
+{
+    if fs::exists({ "/etc/shadow" }) {
+        return Finding::hit("有");
+    }
+    Finding::pass()
+}

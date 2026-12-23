@@ -1,0 +1,14 @@
+// 期望 3:11 不允许读 "/proc/1/environ"
+check t() -> Finding
+    reads "/proc/1/environ"
+    budget steps 200, bytes 1K
+    total
+{
+    let Ok(text) = fs::read("/proc/1/environ", max: 1K) else {
+        return Finding::skipped("读不了");
+    };
+    if text.is_empty() {
+        return Finding::hit("空的");
+    }
+    Finding::pass()
+}

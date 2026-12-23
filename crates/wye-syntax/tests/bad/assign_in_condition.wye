@@ -1,0 +1,5 @@
+// 期望 4:10 条件里不能赋值
+check f() -> Finding total {
+    let n = 1;
+    if n = 1 { Finding::hit("x") } else { Finding::pass() }
+}

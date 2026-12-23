@@ -1,0 +1,3 @@
+# `cargo wye check examples` = 在工作区里跑命令行 wye（工作区里还有节点上用的 chitin，直接 `cargo run` 分不清要哪个）。
+[alias]
+wye = "run -q -p wye-cli --"

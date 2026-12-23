@@ -1,0 +1,6 @@
+// 期望 3:5 没有 `while` 循环
+check f() -> Finding total {
+    while true {
+    }
+    Finding::pass()
+}

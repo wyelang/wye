@@ -1,0 +1,5 @@
+// 期望 4:15 0o44
+check f() -> Finding stats "/etc/shadow" total {
+    let Ok(mode) = fs::mode("/etc/shadow") else { return Finding::pass(); };
+    if mode & 0044 != 0 { Finding::hit("x") } else { Finding::pass() }
+}

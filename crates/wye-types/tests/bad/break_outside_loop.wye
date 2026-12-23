@@ -1,0 +1,9 @@
+// 期望 6:9 只能写在 for 循环里
+check t() -> Finding
+    total
+{
+    if fs::exists("/etc/x") {
+        break;
+    }
+    Finding::pass()
+}

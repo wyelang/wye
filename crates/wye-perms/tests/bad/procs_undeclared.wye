@@ -1,0 +1,13 @@
+// 期望 6:18 加上 sees procs
+check t() -> Finding
+    sees ports
+{
+    for l in host::listeners() {
+        for p in host::procs() {
+            if l.process == p.name {
+                return Finding::hit("有");
+            }
+        }
+    }
+    Finding::pass()
+}

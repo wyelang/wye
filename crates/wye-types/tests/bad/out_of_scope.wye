@@ -1,0 +1,15 @@
+// 期望 11:8 别的花括号
+check t() -> Finding
+    total
+{
+    for i in 0..3 {
+        let seen = i;
+        if seen > 5 {
+            return Finding::pass();
+        }
+    }
+    if seen > 1 {
+        return Finding::pass();
+    }
+    Finding::pass()
+}

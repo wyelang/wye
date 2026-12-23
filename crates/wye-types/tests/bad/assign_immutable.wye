@@ -1,0 +1,11 @@
+// 期望 6:5 不能再赋值
+check t() -> Finding
+    total
+{
+    let n = 0;
+    n = 1;
+    if n > 0 {
+        return Finding::pass();
+    }
+    Finding::pass()
+}

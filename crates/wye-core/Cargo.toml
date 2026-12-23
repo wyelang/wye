@@ -1,0 +1,15 @@
+[package]
+name = "wye-core"
+description = "Wye 的核心表示：类型、标准库的签名，以及名字和类型都已经写明的程序。前端生成它，几丁将来核对它。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# 不带第三方依赖，也不依赖前端：几丁将来只认这一个 crate 里定义的东西。
+[dependencies]
+
+# 几丁的可信基：一行 unsafe 都不许有。
+[lints.rust]
+unsafe_code = "forbid"

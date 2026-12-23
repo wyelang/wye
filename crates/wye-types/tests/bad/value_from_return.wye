@@ -1,0 +1,7 @@
+// 期望 5:13 不会留下值
+check t() -> Finding
+    total
+{
+    let n = return Finding::pass();
+    Finding::pass()
+}

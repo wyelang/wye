@@ -1,0 +1,4 @@
+// 期望 3:20 不认识的转义
+check f() -> Finding total {
+    Finding::hit("a\qb")
+}

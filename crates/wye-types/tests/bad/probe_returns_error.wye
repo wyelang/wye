@@ -1,0 +1,2 @@
+// 期望 2:26 探针交不出 Result<Str, FsError>
+probe p(a: Str max 9) -> Result<Str, FsError> budget steps 9 total { Ok(a) }

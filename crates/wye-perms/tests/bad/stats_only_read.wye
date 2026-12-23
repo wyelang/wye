@@ -1,0 +1,12 @@
+// 期望 5:29 只声明了看
+check t() -> Finding
+    stats "/etc/shadow"
+{
+    let Ok(text) = fs::read("/etc/shadow", max: 1K) else {
+        return Finding::skipped("读不了");
+    };
+    if text.is_empty() {
+        return Finding::hit("空的");
+    }
+    Finding::pass()
+}

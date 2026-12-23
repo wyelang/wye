@@ -1,0 +1,5 @@
+// 期望 3:35 中文标点
+check f() -> Finding reads "/etc/passwd" total {
+    let r = fs::read("/etc/passwd"， max: 1K);
+    Finding::pass()
+}

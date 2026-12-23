@@ -1,0 +1,189 @@
+//! 命令行本身：退出码、哪一层拒的、给程序读的 JSON，以及真的用主线程那点栈跑最深的程序。
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// 跑一次 `wye`，返回（退出码，标准输出，标准错误）。
+fn wye(args: &[&str]) -> (i32, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_wye")).args(args).current_dir(root()).output().unwrap();
+    // 崩掉的进程没有正常的退出码（Windows 上栈溢出是 0xC00000FD）：这里一律算 -1。
+    let code = out.status.code().filter(|c| (0..=2).contains(c)).unwrap_or(-1);
+    (code, String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+}
+
+fn scratch(name: &str, text: &[u8]) -> String {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::write(&path, text).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn the_examples_pass_all_four_layers() {
+    let (code, out, err) = wye(&["check", "examples"]);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    assert_eq!(out.matches("通过（语法、类型、权限、预算）").count(), 13, "{out}");
+    assert!(out.contains("check ssh_password_login　读 /etc/ssh/sshd_config；3 种结论；最坏 5,615,718 步（预算 6,000,000）；读进 256 KB（预算 256 KB）；一定终止"), "{out}");
+
+    let (code, out, _) = wye(&["check", "--policy", "examples/sample.policy", "examples"]);
+    assert_eq!(code, 0);
+    assert_eq!(out.matches("通过（语法、类型、权限、预算、示例的政策）").count(), 13, "{out}");
+
+    let (code, out, _) = wye(&["check", "--card", "examples/07_ssh_password_login.wye"]);
+    assert_eq!(code, 0);
+    for line in ["  能碰的东西（已核对：程序用到的就是这些，不多不少）", "    读内容：/etc/ssh/sshd_config", "    命中：sshd 允许密码登录", "  上限（已核对：最坏情况也不会超过）", "    步数：最坏 5,615,718 步，预算 6,000,000 步", "    内存：最多读进 256 KB 文件内容，预算 256 KB"] {
+        assert!(out.lines().any(|l| l == line), "少了一行「{line}」：\n{out}");
+    }
+
+    let (code, out, _) = wye(&["parse", "examples"]);
+    assert_eq!((code, out.matches("语法通过").count()), (0, 13));
+    assert!(out.contains("只看了语法，没有核对"));
+}
+
+#[test]
+fn a_rejection_names_the_layer() {
+    let cases = [
+        ("crates/wye-syntax/tests/bad/path_twice.wye", None, "syntax"),
+        ("crates/wye-types/tests/bad/net_post.wye", None, "types"),
+        ("crates/wye-perms/tests/bad/undeclared_read.wye", None, "perms"),
+        ("crates/wye-bounds/tests/bad/steps_too_small.wye", None, "bounds"),
+        ("crates/wye-perms/tests/policy/proc_environ.wye", Some("examples/sample.policy"), "policy"),
+    ];
+    for (file, policy, layer) in cases {
+        let mut args = vec!["check", "--json"];
+        if let Some(policy) = policy {
+            args.extend(["--policy", policy]);
+        }
+        args.push(file);
+        let (code, out, err) = wye(&args);
+        assert_eq!((code, err.as_str()), (1, ""), "{file}");
+        assert_eq!(out.lines().count(), 1, "{file}");
+        assert!(out.contains(&format!("\"ok\":false,\"layer\":\"{layer}\",\"error\":{{\"line\":")), "{file}: {out}");
+        // 给人看的时候，报错走标准错误，带着文件名和位置。
+        let (code, out, err) = wye(&args.iter().copied().filter(|a| *a != "--json").collect::<Vec<_>>());
+        assert_eq!((code, out.as_str()), (1, ""), "{file}");
+        assert!(err.starts_with("错误：") && err.contains(&format!("--> {file}:")), "{file}: {err}");
+    }
+    // 政策管的是契约：没给政策时，这个读 /proc 的程序四层都能过——语言不知道哪个文件不该看。
+    let (code, out, _) = wye(&["check", "--json", "crates/wye-perms/tests/policy/proc_environ.wye"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("\"ok\":true") && out.contains("\"passed\":[\"syntax\",\"types\",\"perms\",\"bounds\"],\"worst\":{\"steps\":") && out.contains("\"card\":\"检查 "), "{out}");
+    // 有一个文件没过，整体就是 1；别的文件照样检查完。
+    let (code, out, err) = wye(&["check", "examples/01_file_exists.wye", "crates/wye-perms/tests/bad/undeclared_read.wye", "examples/02_file_contains.wye"]);
+    assert_eq!((code, out.matches("通过").count()), (1, 2), "{out}{err}");
+}
+
+#[test]
+fn bad_usage_is_exit_code_two() {
+    for args in [&[][..], &["check"], &["check", "--nope", "examples"], &["check", "--policy"], &["check", "--policy", "no-such-file", "examples"], &["parse", "--card", "examples"], &["check", "crates"]] {
+        let (code, out, err) = wye(args);
+        assert_eq!((code, out.as_str()), (2, ""), "{args:?}: {err}");
+        assert!(!err.is_empty());
+    }
+    let bad_policy = scratch("bad.policy", "reads /etc/../\n".as_bytes());
+    let (code, _, err) = wye(&["check", "--policy", &bad_policy, "examples"]);
+    assert!(code == 2 && err.contains("政策第 1 行"), "{err}");
+    // 读不了的文件是 1，不是崩。
+    let (code, _, err) = wye(&["check", "no-such-file.wye"]);
+    assert!(code == 1 && err.contains("读不了"), "{err}");
+    let not_text = scratch("not-text.wye", &[0xff, 0xfe, 0x00, 0x41]);
+    let (code, _, err) = wye(&["check", &not_text]);
+    assert!(code == 1 && err.contains("不是 UTF-8"), "{err}");
+    assert_eq!(wye(&["--version"]).0, 0);
+    assert!(wye(&["--help"]).1.contains("wye build"));
+}
+
+/// 真的从主线程进来（Windows 上只有 1 MB 栈）跑嵌套到上限的程序：只能是通过或报错。
+#[test]
+fn the_real_binary_survives_the_deepest_nesting() {
+    let pass = "Finding::pass()";
+    let programs = [
+        ("parens", format!("let a = {}1{}; if a > 0 {{ }} {pass}", "(".repeat(62), ")".repeat(62)), 0),
+        ("some", format!("let a = {0}1{1}; match a {{ {0}_{1} => {pass}, _ => {pass} }}", "Some(".repeat(61), ")".repeat(61)), 0),
+        ("gap", format!("let a = {0}1{1}; match a {{ {0}1{1} => {pass} }}", "Some(".repeat(61), ")".repeat(61)), 1),
+        ("too-deep", format!("let a = {}1{}; if a > 0 {{ }} {pass}", "(".repeat(5000), ")".repeat(5000)), 1),
+        ("unclosed", format!("let a = {}", "(".repeat(60_000)), 1),
+    ];
+    for (name, body, want) in programs {
+        let file = scratch(&format!("deep-{name}.wye"), format!("check t() -> Finding budget steps 1000 total {{ {body} }}").as_bytes());
+        for args in [&["check"][..], &["check", "--core", "--card"], &["check", "--json"], &["parse", "--ast"]] {
+            let (code, _, err) = wye(&[args, &[file.as_str()]].concat());
+            let want = if name == "gap" && args[0] == "parse" { 0 } else { want };
+            assert_eq!(code, want, "{name} {args:?}: {err}");
+        }
+    }
+}
+
+/// Windows 上存 UTF-8 常带一个看不见的文件头。它不是程序的一部分；出现在别处照旧报错。
+#[test]
+fn a_byte_order_mark_at_the_start_of_a_file_is_not_part_of_the_program() {
+    let text = std::fs::read_to_string(root().join("examples/01_file_exists.wye")).unwrap();
+    let with_mark = scratch("bom.wye", format!("\u{feff}{text}").as_bytes());
+    let (code, out, err) = wye(&["check", &with_mark]);
+    assert_eq!(code, 0, "{out}{err}");
+    let in_the_middle = scratch("bom-inside.wye", text.replacen("check ", "check \u{feff}", 1).as_bytes());
+    let (code, _, err) = wye(&["check", &in_the_middle]);
+    assert_eq!(code, 1, "{err}");
+    // 报错的行列不因为去掉了文件头而错位：错的那个词前面有多少个字符，列号就是多少加一。
+    let (before, wrong) = ("check t() -> Finding { ", "Finding::pas()");
+    let broken = scratch("bom-broken.wye", format!("\u{feff}{before}{wrong} }}").as_bytes());
+    let (code, _, err) = wye(&["check", &broken]);
+    assert!(code == 1 && err.contains(&format!(":1:{}\n", before.chars().count() + 1)), "{err}");
+}
+
+/// 打包：四层都过、几丁也放行，才写文件。
+#[test]
+fn build_writes_a_package_only_when_everything_passes() {
+    let out_file = scratch("built.wyep", b"");
+    std::fs::remove_file(&out_file).unwrap();
+    let (code, out, err) = wye(&["build", "crates/wye-perms/tests/bad/undeclared_read.wye", "-o", &out_file]);
+    assert!(code == 1 && out.is_empty() && err.starts_with("错误："), "{out}{err}");
+    assert!(!Path::new(&out_file).exists());
+    let (code, _, err) = wye(&["build", "crates/wye-perms/tests/policy/proc_environ.wye", "--policy", "examples/sample.policy", "-o", &out_file]);
+    assert!(code == 1 && !Path::new(&out_file).exists(), "{err}");
+
+    let (code, out, err) = wye(&["build", "examples/07_ssh_password_login.wye", "--policy", "examples/sample.policy", "-o", &out_file]);
+    assert_eq!(code, 0, "{out}{err}");
+    let package = std::fs::read(&out_file).unwrap();
+    assert_eq!(chitin::admit(&package).unwrap().steps(), 5_615_718);
+    // 同一个程序打出来的包，每次都一样。
+    let again = scratch("built-again.wyep", b"");
+    assert_eq!(wye(&["build", "examples/07_ssh_password_login.wye", "-o", &again]).0, 0);
+    assert_eq!(std::fs::read(&again).unwrap(), package);
+    for args in [&["build"][..], &["build", "examples/07_ssh_password_login.wye"], &["build", "-o", &out_file]] {
+        assert_eq!(wye(args).0, 2, "{args:?}");
+    }
+}
+
+#[test]
+fn a_probe_becomes_rust_and_never_a_package() {
+    let source = "examples/probes/auth_line.wye";
+    let (code, out, err) = wye(&["check", "--card", source]);
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert!(out.contains("probe auth_line　探针，输入最长 4 KB，给出 Option<Result<(Str, Str, Str), Str>>；什么都不碰；最坏 116,446 步（预算 120,000）"), "{out}");
+    assert!(out.contains("什么都不碰：不看文件、端口、进程") && !out.contains("检查 auth_line"), "{out}");
+    let (_, out, _) = wye(&["check", "--json", source]);
+    assert!(out.contains("\"ok\":true,\"probe\":\"auth_line\""), "{out}");
+
+    let made = scratch("made.rs", b"");
+    std::fs::remove_file(&made).unwrap();
+    // 打不成程序包，什么都不写。
+    let (code, _, err) = wye(&["build", source, "-o", &made]);
+    assert!(code == 1 && err.contains("打不成程序包") && !Path::new(&made).exists(), "{err}");
+    // 检查写不成 Rust；没过检查的也不行。
+    for (file, says) in [("examples/07_ssh_password_login.wye", "不是探针"), ("crates/wye-perms/tests/bad/probe_reads_undeclared.wye", "探针里不能调用")] {
+        let (code, _, err) = wye(&["rust", file, "-o", &made]);
+        assert!(code == 1 && err.contains(says) && !Path::new(&made).exists(), "{err}");
+    }
+    let (code, out, err) = wye(&["rust", source, "-o", &made]);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    let code = std::fs::read_to_string(&made).unwrap();
+    // 注释里只有文件名，没有路径：在哪台机器上生成都一样。
+    assert!(code.contains("/// 来自 auth_line.wye。最坏 116446 步") && code.contains("pub fn auth_line<'a>("));
+    for args in [&["rust"][..], &["rust", source], &["rust", "-o", &made], &["rust", source, "--fast", "-o", &made]] {
+        assert_eq!(wye(args).0, 2, "{args:?}");
+    }
+}

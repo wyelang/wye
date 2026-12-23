@@ -1,0 +1,120 @@
+//! 把核心表示印成文字，给 `wye check --core` 和测试用。
+//!
+//! 变量印成 `$编号`，类型见最前面的 `locals`。块、if、match 后面紧跟着的是它的类型。
+//! 只是给人看的。下发给节点的程序包是另一种格式，见 `pack.rs`。
+
+use crate::ir::*;
+use crate::sexp::S;
+use crate::ty::Ty;
+
+pub fn program(p: &Program) -> S {
+    let locals = p.locals.iter().enumerate().map(|(i, l)| {
+        let mut items = vec![S::atom(&l.name), ty(&l.ty)];
+        if l.mutable {
+            items.push(S::atom("mut"));
+        }
+        S::list(&format!("${i}"), items)
+    });
+    let head = if p.is_probe() {
+        S::list("probe", [S::atom(&p.name), S::list("params", p.params.iter().map(|max| S::atom(max.to_string()))), ty(&p.ret)])
+    } else {
+        S::list("check", [S::atom(&p.name)])
+    };
+    S::list("core", [S::atom(VERSION.to_string()), head, contract(&p.contract), S::list("locals", locals), block(&p.body)])
+}
+
+fn contract(c: &Contract) -> S {
+    let mut items = Vec::new();
+    if !c.reads.is_empty() {
+        items.push(S::list("reads", c.reads.iter().map(|g| S::quoted(&g.path))));
+    }
+    if !c.stats.is_empty() {
+        items.push(S::list("stats", c.stats.iter().map(|g| S::quoted(&g.path))));
+    }
+    if c.ports.is_some() || c.procs.is_some() {
+        items.push(S::list("sees", c.ports.map(|_| S::atom("ports")).into_iter().chain(c.procs.map(|_| S::atom("procs")))));
+    }
+    if c.steps.is_some() || c.bytes.is_some() {
+        let steps = c.steps.map(|n| S::list("steps", [S::atom(n.value.to_string())]));
+        let bytes = c.bytes.map(|n| S::list("bytes", [S::atom(n.value.to_string())]));
+        items.push(S::list("budget", steps.into_iter().chain(bytes)));
+    }
+    if c.total {
+        items.push(S::list("total", []));
+    }
+    S::list("contract", items)
+}
+
+pub fn ty(t: &Ty) -> S {
+    match t {
+        Ty::Option(inner) => S::list("Option", [ty(inner)]),
+        Ty::Result(ok, err) => S::list("Result", [ty(ok), ty(err)]),
+        Ty::Seq(item) => S::list("Seq", [ty(item)]),
+        Ty::Tuple(items) => S::list("Tuple", items.iter().map(ty)),
+        Ty::Unit => S::atom("Unit"),
+        plain => S::atom(plain.head()),
+    }
+}
+
+pub fn block(b: &Block) -> S {
+    S::list("block", [ty(&b.ty)].into_iter().chain(b.stmts.iter().map(stmt)).chain(b.tail.iter().map(|e| S::list("value", [expr(e)]))))
+}
+
+fn local(id: LocalId) -> S {
+    S::atom(format!("${id}"))
+}
+
+fn stmt(s: &Stmt) -> S {
+    match s {
+        Stmt::Let { pat: p, init, else_: None } => S::list("let", [pat(p), expr(init)]),
+        Stmt::Let { pat: p, init, else_: Some(other) } => S::list("let-else", [pat(p), expr(init), block(other)]),
+        Stmt::For { pat: p, iter, body, .. } => {
+            let it = match iter {
+                Iter::Range(lo, hi) => S::list("range", [expr(lo), expr(hi)]),
+                Iter::Each(e) => S::list("each", [expr(e)]),
+            };
+            S::list("for", [pat(p), it, block(body)])
+        }
+        Stmt::Assign { local: id, value } => S::list("set", [local(*id), expr(value)]),
+        Stmt::Expr(e) => expr(e),
+    }
+}
+
+pub fn expr(e: &Expr) -> S {
+    match &e.kind {
+        ExprKind::Int(n) => S::atom(n.to_string()),
+        ExprKind::Str(s) => S::quoted(s),
+        ExprKind::Bool(b) => S::atom(b.to_string()),
+        ExprKind::Local(id) => local(*id),
+        ExprKind::Call(f, args) => S::list("call", [S::atom(f.name())].into_iter().chain(args.iter().map(expr))),
+        // 变体的值总是写明类型：单看 `None` 看不出是哪一种 Option。
+        ExprKind::Make(v, args) => S::list("make", [S::atom(v.name()), ty(&e.ty)].into_iter().chain(args.iter().map(expr))),
+        ExprKind::Field(recv, field) => S::list("field", [S::atom(field.name()), expr(recv)]),
+        ExprKind::Unary(op, inner) => S::list(if *op == UnOp::Not { "!" } else { "neg" }, [expr(inner)]),
+        ExprKind::Binary(op, lhs, rhs) => S::list(op.symbol(), [expr(lhs), expr(rhs)]),
+        ExprKind::Tuple(items) => S::list("tuple", items.iter().map(expr)),
+        ExprKind::Block(b) => block(b),
+        ExprKind::If(cond, then, other) => S::list("if", [ty(&e.ty), expr(cond), block(then)].into_iter().chain(other.iter().map(|o| expr(o)))),
+        ExprKind::Match(scrutinee, arms) => S::list(
+            "match",
+            [ty(&e.ty), expr(scrutinee)].into_iter().chain(arms.iter().map(|a| S::list("arm", [pat(&a.pat)].into_iter().chain(a.guard.iter().map(|g| S::list("if", [expr(g)]))).chain([expr(&a.body)])))),
+        ),
+        ExprKind::Return(value) => S::list("return", [expr(value)]),
+        ExprKind::Break => S::atom("break"),
+        ExprKind::Continue => S::atom("continue"),
+    }
+}
+
+pub fn pat(p: &Pat) -> S {
+    match p {
+        Pat::Wild => S::atom("_"),
+        Pat::Bind(id) => local(*id),
+        Pat::Int(n) => S::atom(n.to_string()),
+        Pat::Str(s) => S::quoted(s),
+        Pat::Bool(b) => S::atom(b.to_string()),
+        Pat::Variant(v, args) if args.is_empty() => S::atom(v.name()),
+        Pat::Variant(v, args) => S::list(v.name(), args.iter().map(pat)),
+        Pat::Tuple(items) => S::list("tuple", items.iter().map(pat)),
+        Pat::Or(alts) => S::list("|", alts.iter().map(pat)),
+    }
+}

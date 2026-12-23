@@ -1,0 +1,17 @@
+// 期望 3:26 不允许读
+check t() -> Finding
+    reads "/etc/passwd", "/run/secrets/key"
+    budget steps 400, bytes 2K
+    total
+{
+    let Ok(text) = fs::read("/etc/passwd", max: 1K) else {
+        return Finding::skipped("读不了");
+    };
+    let Ok(key) = fs::read("/run/secrets/key", max: 1K) else {
+        return Finding::skipped("读不了第二个");
+    };
+    if text.is_empty() && key.is_empty() {
+        return Finding::hit("空的");
+    }
+    Finding::pass()
+}

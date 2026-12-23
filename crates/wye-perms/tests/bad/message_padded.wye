@@ -1,0 +1,5 @@
+// 期望 4:22 两头不要留空格
+check t() -> Finding
+{
+    Finding::skipped(" 查不了")
+}

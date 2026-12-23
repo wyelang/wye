@@ -1,0 +1,4 @@
+// 期望 3:28 后缀要大写
+check f() -> Finding
+    budget steps 10, bytes 256k
+{ Finding::pass() }

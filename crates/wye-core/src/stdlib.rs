@@ -1,0 +1,433 @@
+//! 标准库的签名：程序能调用的全部函数、方法、变体、字段都在这里，没有别的。
+//!
+//! 这张表就是“不留后门”的落点：表里没有联网、执行命令、写文件的函数，程序也不能自己定义函数，
+//! 所以写不出这些事。碰系统的函数只有六个，每个都写明了要什么权限（[`Func::needs`]）；
+//! 其余的只做计算。要扫文字的函数另外按字节收费（[`Func::scans`]，价目表在 [`crate::cost`]）。
+//! 以后每加一个函数，都要同时写明它要什么权限、扫不扫文字。
+//!
+//! 这里只有签名；实现在解释器里（`chitin-run` 的 `eval.rs` 和 `system.rs`）。
+
+use crate::ty::Ty;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Func {
+    FsRead,
+    FsReadDir,
+    FsExists,
+    FsMode,
+    HostListeners,
+    HostProcs,
+    FindingPass,
+    FindingHit,
+    FindingSkipped,
+    StrLines,
+    StrTrim,
+    StrStartsWith,
+    StrEndsWith,
+    StrContains,
+    StrSplit,
+    StrSplitOnce,
+    StrStripPrefix,
+    StrParseInt,
+    StrIsEmpty,
+    StrEqIgnoreCase,
+    SeqNth,
+    ListenerLoopback,
+}
+
+pub struct Param {
+    pub name: &'static str,
+    pub ty: Ty,
+    /// 调用时必须写上名字，比如 `max: 256K`。
+    pub named: bool,
+    /// 只能直接写字符串字面量，不能是算出来的值。
+    /// 路径是这样（要看哪个文件，读程序就知道）；结论的说明也是这样（读到的内容不会出现在结论里）。
+    pub literal: bool,
+}
+
+/// 一个函数要用到的权限。契约里没有声明，就不能调用。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Need {
+    /// 读第一个参数指的那个文件的内容：契约里要有 `reads "路径"`。
+    Read,
+    /// 读第一个参数指的那个目录下每个文件的内容，不进子目录：契约里要有 `reads "路径/"`，结尾的 `/` 表示目录。
+    Dir,
+    /// 看第一个参数指的那个文件在不在、权限位是什么：`stats "路径"`，或者 `reads "路径"`。
+    Stat,
+    /// 看节点采集好的监听端口表：`sees ports`。
+    Ports,
+    /// 看节点采集好的进程表：`sees procs`。
+    Procs,
+}
+
+impl Func {
+    pub const ALL: [Func; 22] = [
+        Func::FsRead,
+        Func::FsReadDir,
+        Func::FsExists,
+        Func::FsMode,
+        Func::HostListeners,
+        Func::HostProcs,
+        Func::FindingPass,
+        Func::FindingHit,
+        Func::FindingSkipped,
+        Func::StrLines,
+        Func::StrTrim,
+        Func::StrStartsWith,
+        Func::StrEndsWith,
+        Func::StrContains,
+        Func::StrSplit,
+        Func::StrSplitOnce,
+        Func::StrStripPrefix,
+        Func::StrParseInt,
+        Func::StrIsEmpty,
+        Func::StrEqIgnoreCase,
+        Func::SeqNth,
+        Func::ListenerLoopback,
+    ];
+
+    /// 核心表示里的名字。函数是 `fs::read`；方法是 `类型.方法`，比如 `Str.trim`。
+    pub fn name(self) -> &'static str {
+        match self {
+            Func::FsRead => "fs::read",
+            Func::FsReadDir => "fs::read_dir",
+            Func::FsExists => "fs::exists",
+            Func::FsMode => "fs::mode",
+            Func::HostListeners => "host::listeners",
+            Func::HostProcs => "host::procs",
+            Func::FindingPass => "Finding::pass",
+            Func::FindingHit => "Finding::hit",
+            Func::FindingSkipped => "Finding::skipped",
+            Func::StrLines => "Str.lines",
+            Func::StrTrim => "Str.trim",
+            Func::StrStartsWith => "Str.starts_with",
+            Func::StrEndsWith => "Str.ends_with",
+            Func::StrContains => "Str.contains",
+            Func::StrSplit => "Str.split",
+            Func::StrSplitOnce => "Str.split_once",
+            Func::StrStripPrefix => "Str.strip_prefix",
+            Func::StrParseInt => "Str.parse_int",
+            Func::StrIsEmpty => "Str.is_empty",
+            Func::StrEqIgnoreCase => "Str.eq_ignore_case",
+            Func::SeqNth => "Seq.nth",
+            Func::ListenerLoopback => "Listener.loopback",
+        }
+    }
+
+    /// 方法的话，给出（挂在哪种类型上，方法名）；函数是 `None`。
+    pub fn method(self) -> Option<(&'static str, &'static str)> {
+        self.name().split_once('.')
+    }
+
+    /// 报错里怎么称呼它：函数是 `fs::read`，方法是 `.trim()`。
+    pub fn title(self) -> String {
+        match self.method() {
+            Some((_, name)) => format!(".{name}()"),
+            None => self.name().to_string(),
+        }
+    }
+
+    /// 一个写对了的例子。
+    pub fn usage(self) -> &'static str {
+        match self {
+            Func::FsRead => "fs::read(\"/路径\", max: 256K)",
+            Func::FsReadDir => "fs::read_dir(\"/目录/\", max: 64K)",
+            Func::FsExists => "fs::exists(\"/路径\")",
+            Func::FsMode => "fs::mode(\"/路径\")",
+            Func::HostListeners => "host::listeners()",
+            Func::HostProcs => "host::procs()",
+            Func::FindingPass => "Finding::pass()",
+            Func::FindingHit => "Finding::hit(\"说明\")",
+            Func::FindingSkipped => "Finding::skipped(\"说明\")",
+            Func::StrLines => "text.lines()",
+            Func::StrTrim => "text.trim()",
+            Func::StrStartsWith => "text.starts_with(\"…\")",
+            Func::StrEndsWith => "text.ends_with(\"…\")",
+            Func::StrContains => "text.contains(\"…\")",
+            Func::StrSplit => "text.split(\":\")",
+            Func::StrSplitOnce => "text.split_once(\":\")",
+            Func::StrStripPrefix => "text.strip_prefix(\"…\")",
+            Func::StrParseInt => "text.parse_int()",
+            Func::StrIsEmpty => "text.is_empty()",
+            Func::StrEqIgnoreCase => "text.eq_ignore_case(\"…\")",
+            Func::SeqNth => "text.split(\":\").nth(2)",
+            Func::ListenerLoopback => "listener.loopback()",
+        }
+    }
+
+    /// 它给出的是不是结论。
+    pub fn concludes(self) -> bool {
+        matches!(self, Func::FindingPass | Func::FindingHit | Func::FindingSkipped)
+    }
+
+    /// 它要什么权限。`None` 是只做计算、碰不到系统的函数。
+    pub fn needs(self) -> Option<Need> {
+        match self {
+            Func::FsRead => Some(Need::Read),
+            Func::FsReadDir => Some(Need::Dir),
+            Func::FsExists | Func::FsMode => Some(Need::Stat),
+            Func::HostListeners => Some(Need::Ports),
+            Func::HostProcs => Some(Need::Procs),
+            _ => None,
+        }
+    }
+
+    /// 它扫不扫文字。扫的话，每次调用除了本身的一步，还要按扫过的字节数另外收费（见 [`crate::cost`]）：
+    /// `Str` 的方法按接收者和参数里各段文字的长度加起来算；`Seq.nth` 按这串值背后那段文字的长度算
+    /// （一串值是边走边切出来的，取第 n 个要从头切起；端口表、进程表不是切出来的，不收）。
+    ///
+    /// 给解释器的约定：这些函数的实现必须是线性的；`split("")` 不切，整段文字当一项；
+    /// 所以一段 n 字节的文字切出来最多 n + 1 项，各项的长度加起来不超过 n。
+    pub fn scans(self) -> bool {
+        match self {
+            Func::StrLines | Func::StrTrim | Func::StrStartsWith | Func::StrEndsWith | Func::StrContains | Func::StrSplit | Func::StrSplitOnce | Func::StrStripPrefix | Func::StrParseInt | Func::StrEqIgnoreCase | Func::SeqNth => true,
+            // `is_empty` 只看长度，不扫。
+            Func::StrIsEmpty | Func::ListenerLoopback => false,
+            Func::FsRead | Func::FsReadDir | Func::FsExists | Func::FsMode | Func::HostListeners | Func::HostProcs => false,
+            Func::FindingPass | Func::FindingHit | Func::FindingSkipped => false,
+        }
+    }
+
+    /// 参数，不含方法的接收者。
+    pub fn params(self) -> Vec<Param> {
+        let p = |name: &'static str, ty: Ty| Param { name, ty, named: false, literal: false };
+        let lit = |name: &'static str| Param { name, ty: Ty::Str, named: false, literal: true };
+        match self {
+            Func::FsRead | Func::FsReadDir => vec![lit("path"), Param { name: "max", ty: Ty::Int, named: true, literal: false }],
+            Func::FsExists | Func::FsMode => vec![lit("path")],
+            Func::FindingHit | Func::FindingSkipped => vec![lit("message")],
+            Func::StrStartsWith | Func::StrStripPrefix => vec![p("prefix", Ty::Str)],
+            Func::StrEndsWith => vec![p("suffix", Ty::Str)],
+            Func::StrContains | Func::StrEqIgnoreCase => vec![p("text", Ty::Str)],
+            Func::StrSplit | Func::StrSplitOnce => vec![p("sep", Ty::Str)],
+            Func::SeqNth => vec![p("index", Ty::Int)],
+            Func::HostListeners | Func::HostProcs | Func::FindingPass | Func::StrLines | Func::StrTrim | Func::StrParseInt | Func::StrIsEmpty | Func::ListenerLoopback => Vec::new(),
+        }
+    }
+
+    /// 返回类型。`Seq<T>.nth` 的返回类型跟着接收者走，所以要把接收者的类型给进来。
+    pub fn ret(self, recv: Option<&Ty>) -> Ty {
+        match self {
+            Func::FsRead => Ty::result(Ty::Str, Ty::FsError),
+            // 每个文件一项：（文件名，内容）。读不了的那一个，它自己是 `Err`，不影响别的，也不会悄悄少一项。
+            Func::FsReadDir => Ty::result(Ty::seq(Ty::Tuple(vec![Ty::Str, Ty::result(Ty::Str, Ty::FsError)])), Ty::FsError),
+            Func::FsMode => Ty::result(Ty::Int, Ty::FsError),
+            Func::FsExists | Func::StrStartsWith | Func::StrEndsWith | Func::StrContains | Func::StrIsEmpty | Func::StrEqIgnoreCase | Func::ListenerLoopback => Ty::Bool,
+            Func::HostListeners => Ty::seq(Ty::Listener),
+            Func::HostProcs => Ty::seq(Ty::Proc),
+            Func::FindingPass | Func::FindingHit | Func::FindingSkipped => Ty::Finding,
+            Func::StrLines | Func::StrSplit => Ty::seq(Ty::Str),
+            Func::StrTrim => Ty::Str,
+            Func::StrSplitOnce => Ty::option(Ty::Tuple(vec![Ty::Str, Ty::Str])),
+            Func::StrStripPrefix => Ty::option(Ty::Str),
+            Func::StrParseInt => Ty::option(Ty::Int),
+            Func::SeqNth => match recv {
+                Some(Ty::Seq(item)) => Ty::option((**item).clone()),
+                _ => Ty::Never,
+            },
+        }
+    }
+}
+
+/// 按 `fs::read` 这样的名字找函数。
+pub fn function(path: &str) -> Option<Func> {
+    Func::ALL.into_iter().find(|f| f.method().is_none() && f.name() == path)
+}
+
+/// 全部函数的名字（不含方法）。
+pub fn functions() -> Vec<&'static str> {
+    Func::ALL.into_iter().filter(|f| f.method().is_none()).map(Func::name).collect()
+}
+
+/// `recv` 这种值有没有叫 `name` 的方法。
+pub fn method(recv: &Ty, name: &str) -> Option<Func> {
+    Func::ALL.into_iter().find(|f| f.method() == Some((recv.head(), name)))
+}
+
+/// `recv` 这种值的全部方法名。
+pub fn methods_of(recv: &Ty) -> Vec<&'static str> {
+    Func::ALL.into_iter().filter_map(Func::method).filter(|(owner, _)| *owner == recv.head()).map(|(_, name)| name).collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Variant {
+    Some,
+    None,
+    Ok,
+    Err,
+    FsNotFound,
+    FsDenied,
+    FsTooBig,
+    FsNotFile,
+    FsOther,
+}
+
+impl Variant {
+    pub const ALL: [Variant; 9] = [Variant::Some, Variant::None, Variant::Ok, Variant::Err, Variant::FsNotFound, Variant::FsDenied, Variant::FsTooBig, Variant::FsNotFile, Variant::FsOther];
+
+    /// 源程序里的写法。
+    pub fn name(self) -> &'static str {
+        match self {
+            Variant::Some => "Some",
+            Variant::None => "None",
+            Variant::Ok => "Ok",
+            Variant::Err => "Err",
+            Variant::FsNotFound => "FsError::NotFound",
+            Variant::FsDenied => "FsError::Denied",
+            Variant::FsTooBig => "FsError::TooBig",
+            Variant::FsNotFile => "FsError::NotFile",
+            Variant::FsOther => "FsError::Other",
+        }
+    }
+
+    /// 它是哪种类型的变体。
+    pub fn owner(self) -> &'static str {
+        match self {
+            Variant::Some | Variant::None => "Option",
+            Variant::Ok | Variant::Err => "Result",
+            _ => "FsError",
+        }
+    }
+
+    /// 带几个成员。
+    pub fn arity(self) -> usize {
+        match self {
+            Variant::Some | Variant::Ok | Variant::Err => 1,
+            _ => 0,
+        }
+    }
+
+    pub fn lookup(path: &str) -> Option<Variant> {
+        Variant::ALL.into_iter().find(|v| v.name() == path)
+    }
+
+    /// 它是 `ty` 的变体的话，给出各个成员的类型；不是就是 `None`。
+    pub fn fields(self, ty: &Ty) -> Option<Vec<Ty>> {
+        match (self, ty) {
+            (Variant::Some, Ty::Option(t)) => Some(vec![(**t).clone()]),
+            (Variant::None, Ty::Option(_)) => Some(Vec::new()),
+            (Variant::Ok, Ty::Result(t, _)) => Some(vec![(**t).clone()]),
+            (Variant::Err, Ty::Result(_, e)) => Some(vec![(**e).clone()]),
+            (v, Ty::FsError) if v.owner() == "FsError" => Some(Vec::new()),
+            _ => None,
+        }
+    }
+
+    /// `ty` 的全部变体；`ty` 不是枚举就是空的。
+    pub fn of(ty: &Ty) -> Vec<Variant> {
+        Variant::ALL.into_iter().filter(|v| v.fields(ty).is_some()).collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field {
+    ListenerPort,
+    ListenerProcess,
+    ProcName,
+    ProcPid,
+}
+
+impl Field {
+    pub const ALL: [Field; 4] = [Field::ListenerPort, Field::ListenerProcess, Field::ProcName, Field::ProcPid];
+
+    /// 核心表示里的名字：`Listener.port`。
+    pub fn name(self) -> &'static str {
+        match self {
+            Field::ListenerPort => "Listener.port",
+            Field::ListenerProcess => "Listener.process",
+            Field::ProcName => "Proc.name",
+            Field::ProcPid => "Proc.pid",
+        }
+    }
+
+    pub fn ty(self) -> Ty {
+        match self {
+            Field::ListenerPort | Field::ProcPid => Ty::Int,
+            Field::ListenerProcess | Field::ProcName => Ty::Str,
+        }
+    }
+
+    fn parts(self) -> (&'static str, &'static str) {
+        self.name().split_once('.').unwrap_or((self.name(), ""))
+    }
+}
+
+/// `recv` 这种值有没有叫 `name` 的字段。
+pub fn field(recv: &Ty, name: &str) -> Option<Field> {
+    Field::ALL.into_iter().find(|f| f.parts() == (recv.head(), name))
+}
+
+/// `recv` 这种值的全部字段名。
+pub fn fields_of(recv: &Ty) -> Vec<&'static str> {
+    Field::ALL.into_iter().map(Field::parts).filter(|(owner, _)| *owner == recv.head()).map(|(_, name)| name).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_name_is_unique_and_finds_itself() {
+        for (i, f) in Func::ALL.into_iter().enumerate() {
+            assert!(Func::ALL.into_iter().skip(i + 1).all(|g| g.name() != f.name()), "{}", f.name());
+            assert!(f.usage().contains(f.method().map_or(f.name(), |(_, m)| m)), "{}: the usage example should show the call", f.name());
+            if f.method().is_none() {
+                assert_eq!(function(f.name()), Some(f));
+            }
+        }
+        for v in Variant::ALL {
+            assert_eq!(Variant::lookup(v.name()), Some(v));
+        }
+        assert_eq!(method(&Ty::Str, "trim"), Some(Func::StrTrim));
+        assert_eq!(method(&Ty::seq(Ty::Int), "nth").map(|f| f.ret(Some(&Ty::seq(Ty::Int)))), Some(Ty::option(Ty::Int)));
+        assert_eq!(method(&Ty::Int, "trim"), None);
+        assert_eq!(field(&Ty::Listener, "port"), Some(Field::ListenerPort));
+        assert_eq!(field(&Ty::Proc, "port"), None);
+        assert_eq!(Variant::of(&Ty::option(Ty::Int)), [Variant::Some, Variant::None]);
+        assert_eq!(Variant::of(&Ty::FsError).len(), 5);
+        assert!(Variant::of(&Ty::Int).is_empty());
+    }
+
+    /// 这张表是后门的反面：里面不该有能改东西、能联网、能执行命令的名字。
+    #[test]
+    fn nothing_in_the_library_can_change_or_reach_out() {
+        for f in Func::ALL {
+            let name = f.name().to_ascii_lowercase();
+            for bad in ["write", "remove", "delete", "create", "exec", "spawn", "run", "net", "http", "connect", "send", "env", "open"] {
+                assert!(!name.contains(bad), "{name}");
+            }
+        }
+        assert_eq!(functions(), ["fs::read", "fs::read_dir", "fs::exists", "fs::mode", "host::listeners", "host::procs", "Finding::pass", "Finding::hit", "Finding::skipped"]);
+    }
+
+    /// 碰系统的函数就这六个，每个都要权限；别的函数一个都不要，因为它们碰不到系统。
+    #[test]
+    fn every_function_that_touches_the_system_needs_a_permission() {
+        let needy: Vec<_> = Func::ALL.into_iter().filter_map(|f| f.needs().map(|n| (f.name(), n))).collect();
+        assert_eq!(needy, [("fs::read", Need::Read), ("fs::read_dir", Need::Dir), ("fs::exists", Need::Stat), ("fs::mode", Need::Stat), ("host::listeners", Need::Ports), ("host::procs", Need::Procs)]);
+        for f in Func::ALL {
+            let params = f.params();
+            let literal: Vec<_> = params.iter().filter(|p| p.literal).map(|p| p.name).collect();
+            match f.needs() {
+                // 要文件权限的函数：第一个参数就是路径，而且只能是字面量。
+                Some(Need::Read | Need::Dir | Need::Stat) => assert!(params[0].name == "path" && params[0].ty == Ty::Str && literal == ["path"], "{}", f.name()),
+                Some(Need::Ports | Need::Procs) => assert!(params.is_empty(), "{}", f.name()),
+                // 结论的说明只能是字面量；别的函数没有这种参数。
+                None if matches!(f, Func::FindingHit | Func::FindingSkipped) => assert_eq!(literal, ["message"]),
+                None => assert!(literal.is_empty(), "{}", f.name()),
+            }
+            // 方法都不碰系统：只有 `fs::`、`host::` 开头的函数才碰。
+            assert_eq!(f.needs().is_some(), f.name().starts_with("fs::") || f.name().starts_with("host::"), "{}", f.name());
+        }
+    }
+
+    /// 拿到一段文字的方法都要按字节收费，只有 `is_empty` 例外（它只看长度）；碰系统的函数另有收法。
+    #[test]
+    fn every_method_that_walks_a_text_is_charged_for_it() {
+        let free: Vec<_> = Func::ALL.into_iter().filter(|f| f.name().starts_with("Str.") && !f.scans()).map(Func::name).collect();
+        assert_eq!(free, ["Str.is_empty"]);
+        let others: Vec<_> = Func::ALL.into_iter().filter(|f| !f.name().starts_with("Str.") && f.scans()).map(Func::name).collect();
+        assert_eq!(others, ["Seq.nth"]);
+        assert!(Func::ALL.into_iter().all(|f| !(f.scans() && f.needs().is_some())));
+    }
+}

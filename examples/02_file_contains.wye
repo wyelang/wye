@@ -1,0 +1,18 @@
+// 旧格式能做：{"kind":"file_contains","path":"/etc/ssh/sshd_config","needle":"PermitRootLogin yes"}
+// 和旧格式一样按原样找这段文字。文件不存在不算问题，读不了算查不了。
+check root_login_text() -> Finding
+    reads  "/etc/ssh/sshd_config"
+    budget steps 10_000, bytes 256K
+    total
+{
+    let text = match fs::read("/etc/ssh/sshd_config", max: 256K) {
+        Ok(text) => text,
+        Err(FsError::NotFound) => return Finding::pass(),
+        Err(_) => return Finding::skipped("读不了 sshd_config"),
+    };
+    if text.contains("PermitRootLogin yes") {
+        Finding::hit("sshd_config 里有 PermitRootLogin yes")
+    } else {
+        Finding::pass()
+    }
+}

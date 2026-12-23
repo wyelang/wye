@@ -1,0 +1,154 @@
+//! 类型。阶段一的类型是一个封闭的集合，程序里不能自己定义。
+//!
+//! 这些都是“纯数据”：可以随便复制，没有哪一种需要“恰好用一次”。
+//! 句柄、凭据这类只能用一次的东西阶段一没有，线性类型和它们一起在阶段二加进来。
+
+use std::fmt;
+
+/// 元组最多这么多个成员。
+pub const MAX_TUPLE: usize = 8;
+
+/// 一个类型最多由这么多个部分组成（`Option<(Str, Int)>` 是 4 个），最多套这么多层。
+///
+/// 不设上限的话，`let b = (a, a, a, a, a, a, a, a);` 每写一行类型就大八倍，十行就能把检查器的内存吃光。
+/// 层数的上限和语法的嵌套上限一样：所有顺着类型往里走的递归，深度都不会超过语法那边已经量过的深度。
+pub const MAX_TY_NODES: usize = 256;
+pub const MAX_TY_DEPTH: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ty {
+    /// 64 位有符号整数。只有这一种整数。
+    Int,
+    Bool,
+    /// 一段文字。它是读进来的内容里的一段，活到这项检查结束。
+    Str,
+    /// `()`：没有值。
+    Unit,
+    /// `return`、`break`、`continue` 的类型：走到这里就离开了，不会留下值。
+    Never,
+    /// 检查的结论。
+    Finding,
+    /// 读文件、看文件属性时可能出的错。
+    FsError,
+    /// 监听端口表里的一项。
+    Listener,
+    /// 进程表里的一项。
+    Proc,
+    Option(Box<Ty>),
+    Result(Box<Ty>, Box<Ty>),
+    /// 一串值，只能用 `for` 遍历或者用 `.nth()` 取其中一个。
+    Seq(Box<Ty>),
+    /// 两个以上成员的元组。
+    Tuple(Vec<Ty>),
+}
+
+impl Ty {
+    pub fn option(inner: Ty) -> Ty {
+        Ty::Option(Box::new(inner))
+    }
+
+    pub fn result(ok: Ty, err: Ty) -> Ty {
+        Ty::Result(Box::new(ok), Box::new(err))
+    }
+
+    pub fn seq(item: Ty) -> Ty {
+        Ty::Seq(Box::new(item))
+    }
+
+    /// 这个类型在不在上限以内（[`MAX_TY_NODES`]、[`MAX_TY_DEPTH`]）。数到超了就停，不会把一个巨大的类型走完。
+    pub fn fits(&self) -> bool {
+        fn walk(ty: &Ty, depth: usize, left: &mut usize) -> bool {
+            if depth > MAX_TY_DEPTH || *left == 0 {
+                return false;
+            }
+            *left -= 1;
+            match ty {
+                Ty::Option(t) | Ty::Seq(t) => walk(t, depth + 1, left),
+                Ty::Result(t, e) => walk(t, depth + 1, left) && walk(e, depth + 1, left),
+                Ty::Tuple(items) => items.iter().all(|t| walk(t, depth + 1, left)),
+                Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::FsError | Ty::Listener | Ty::Proc => true,
+            }
+        }
+        let mut left = MAX_TY_NODES;
+        walk(self, 1, &mut left)
+    }
+
+    /// 探针能交出去的值：数字、布尔、文字，和由它们拼成的 Option、Result、元组。
+    /// 一串值（`Seq`）、结论、系统里的东西都不行。
+    pub fn is_data(&self) -> bool {
+        match self {
+            Ty::Int | Ty::Bool | Ty::Str => true,
+            Ty::Option(t) => t.is_data(),
+            Ty::Result(t, e) => t.is_data() && e.is_data(),
+            Ty::Tuple(items) => items.iter().all(Ty::is_data),
+            Ty::Unit | Ty::Never | Ty::Finding | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Seq(_) => false,
+        }
+    }
+
+    /// 不带参数的名字：`Option<Str>` 是 `Option`。
+    pub fn head(&self) -> &'static str {
+        match self {
+            Ty::Int => "Int",
+            Ty::Bool => "Bool",
+            Ty::Str => "Str",
+            Ty::Unit => "()",
+            Ty::Never => "Never",
+            Ty::Finding => "Finding",
+            Ty::FsError => "FsError",
+            Ty::Listener => "Listener",
+            Ty::Proc => "Proc",
+            Ty::Option(_) => "Option",
+            Ty::Result(..) => "Result",
+            Ty::Seq(_) => "Seq",
+            Ty::Tuple(_) => "元组",
+        }
+    }
+}
+
+/// 源程序里的写法：`Option<(Str, Str)>`。
+impl fmt::Display for Ty {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Ty::Option(t) => write!(f, "Option<{t}>"),
+            Ty::Result(t, e) => write!(f, "Result<{t}, {e}>"),
+            Ty::Seq(t) => write!(f, "Seq<{t}>"),
+            Ty::Tuple(items) => {
+                f.write_str("(")?;
+                for (i, t) in items.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{t}")?;
+                }
+                f.write_str(")")
+            }
+            plain => f.write_str(plain.head()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn types_print_the_way_they_are_written() {
+        assert_eq!(Ty::option(Ty::Tuple(vec![Ty::Str, Ty::Int])).to_string(), "Option<(Str, Int)>");
+        assert_eq!(Ty::result(Ty::seq(Ty::Str), Ty::FsError).to_string(), "Result<Seq<Str>, FsError>");
+        assert_eq!(Ty::Unit.to_string(), "()");
+    }
+
+    #[test]
+    fn a_type_has_a_size_limit() {
+        let wrap = |n: usize| (0..n).fold(Ty::Int, |t, _| Ty::option(t));
+        // 套 63 层 Option 再加最里面的 Int，正好 64 层。
+        assert!(wrap(MAX_TY_DEPTH - 1).fits() && !wrap(MAX_TY_DEPTH).fits());
+        // 8 个成员的元组套三层：1 + 8 + 64 + 512 个部分，超了；套两层是 73 个。
+        let pack = |n: usize| (0..n).fold(Ty::Int, |t, _| Ty::Tuple(vec![t; MAX_TUPLE]));
+        assert!(pack(2).fits() && !pack(3).fits());
+        // 正好 256 个部分可以，257 个不行：一个元组带 8 个成员，其中 k 个是 Option<Int>。
+        let flat = |extra: usize| Ty::Tuple((0..MAX_TUPLE).map(|_| Ty::Tuple((0..MAX_TUPLE).map(|_| Ty::Tuple(vec![Ty::Int; 2])).collect())).chain((0..extra).map(|_| Ty::Int)).collect());
+        // 1 + 8 × (1 + 8 × 3) = 201 个，再加 extra 个。
+        assert!(flat(55).fits() && !flat(56).fits());
+    }
+}

@@ -1,0 +1,7 @@
+// 期望 3:11 契约里不能有这一项
+probe p(a: Str max 9) -> Bool
+    reads "/etc/passwd"
+    budget steps 999, bytes 9 total
+{
+    match fs::read("/etc/passwd", max: 9) { Ok(t) => t == a, Err(_) => false }
+}

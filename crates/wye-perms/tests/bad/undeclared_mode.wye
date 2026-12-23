@@ -1,0 +1,8 @@
+// 期望 4:20 加上 stats "/etc/shadow"
+check t() -> Finding
+{
+    match fs::mode("/etc/shadow") {
+        Ok(0) => Finding::hit("零"),
+        _ => Finding::pass(),
+    }
+}

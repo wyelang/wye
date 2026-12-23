@@ -1,0 +1,165 @@
+//! 语法树的形状：优先级、结合方向、各种写法读出来是什么。
+
+use wye_syntax::parser::{MAX_DEPTH, MAX_SOURCE};
+use wye_syntax::{dump, parse, Diag};
+
+/// 把一段语句包进一个 check 里，返回程序体印出来的样子（去掉最外层的 `(block …)`）。
+fn body(stmts: &str) -> String {
+    let text = format!("check t() -> Finding {{ {stmts} }}");
+    let file = parse(&text).unwrap_or_else(|d| panic!("{stmts}: {} {:?}", d.msg, d.span));
+    let all = dump::block(&file.check.body).compact();
+    all.strip_prefix("(block ").and_then(|s| s.strip_suffix(')')).unwrap_or("").to_string()
+}
+
+/// 一个表达式印出来的样子。
+fn expr(e: &str) -> String {
+    let got = body(e);
+    got.strip_prefix("(value ").and_then(|s| s.strip_suffix(')')).unwrap_or_else(|| panic!("{e} is not a tail expression: {got}")).to_string()
+}
+
+fn err(stmts: &str) -> Diag {
+    parse(&format!("check t() -> Finding {{ {stmts} }}")).expect_err(stmts)
+}
+
+#[test]
+fn operators_bind_the_way_rust_does() {
+    assert_eq!(expr("a || b && c == d | e & f + g * h"), "(|| a (&& b (== c (| d (& e (+ f (* g h)))))))");
+    assert_eq!(expr("a * b + c & d | e == f && g || h"), "(|| (&& (== (| (& (+ (* a b) c) d) e) f) g) h)");
+    assert_eq!(expr("a - b - c"), "(- (- a b) c)", "left associative");
+    assert_eq!(expr("a / b % c * d"), "(* (% (/ a b) c) d)");
+    assert_eq!(expr("a || b || c"), "(|| (|| a b) c)");
+    // C 语言里这一句是 mode & (0o002 != 0)，是个老坑；这里和 Rust 一样。
+    assert_eq!(expr("mode & 0o002 != 0"), "(!= (& mode 2) 0)");
+    assert_eq!(expr("!a && -b < 3"), "(&& (! a) (< (neg b) 3))");
+    assert_eq!(expr("!!a"), "(! (! a))");
+    assert_eq!(expr("a - -b"), "(- a (neg b))");
+    assert_eq!(expr("(a + b) * c"), "(* (+ a b) c)");
+    assert_eq!(expr("!line.is_empty()"), "(! (.is_empty line))", "postfix binds tighter than unary");
+    assert!(err("a < b < c").msg.contains("比较不能连着写"));
+    assert!(err("a == b != c").msg.contains("比较不能连着写"));
+    assert_eq!(expr("a < b && b < c"), "(&& (< a b) (< b c))");
+}
+
+#[test]
+fn an_arm_that_ends_with_a_brace_is_over() {
+    // 下一支以 `(` 或者 `-` 开头：不是在调用上一支，也不是在减。
+    assert_eq!(expr("match a { (x, _) => { f(x); } (_, y) => { g(y); } }"), expr("match a { (x, _) => { f(x); }, (_, y) => { g(y); }, }"));
+    assert_eq!(expr("match a { 1 => { b } -1 => if c { d } else { e } -2 => match f { _ => g } _ => h }"), expr("match a { 1 => { b }, -1 => if c { d } else { e }, -2 => match f { _ => g }, _ => h }"));
+    // 所以花括号后面不能接着写运算符。
+    assert!(err("match a { _ => { b } + 1 }").msg.contains("应该是一个模式"));
+}
+
+#[test]
+fn a_probe_has_parameters_and_a_return_type() {
+    let show = |text: &str| dump::file(&parse(text).unwrap()).compact();
+    assert_eq!(show("probe p(a: Str max 8K, b: Str max 1,) -> Option<Int> total { None }"), "(probe p (params (a 8192) (b 1)) (-> (Option Int)) (total) (block (value None)))");
+    // `probe` 和 `max` 只在那两个地方有特别的意思，别处照样能当名字。
+    assert_eq!(expr("probe + max"), "(+ probe max)");
+    assert_eq!(show("probe probe(max: Str max 1) -> Int { 1 }"), "(probe probe (params (max 1)) (-> Int) (block (value 1)))");
+    assert!(parse("probe p(a: Str max 1M) -> Int { 1 }").is_ok());
+}
+
+#[test]
+fn calls_methods_fields_and_tuples() {
+    assert_eq!(expr("rest.trim().parse_int()"), "(.parse_int (.trim rest))");
+    assert_eq!(expr("l.process.starts_with(\"spine\")"), "(.starts_with (field l process) \"spine\")");
+    assert_eq!(expr("fs::read(\"/etc/passwd\", max: 256K,)"), "(call fs::read \"/etc/passwd\" (max: 262144))", "trailing comma is fine");
+    assert_eq!(expr("Finding::pass()"), "(call Finding::pass)");
+    assert_eq!(expr("None"), "None");
+    assert_eq!(expr("()"), "(tuple)");
+    assert_eq!(expr("(a)"), "a", "parentheses alone do not make a tuple");
+    assert_eq!(expr("(a,)"), "(tuple a)");
+    assert_eq!(expr("(a, b + 1)"), "(tuple a (+ b 1))");
+    assert_eq!(expr("\"a\\n\\\"b\\\"\""), "\"a\\n\\\"b\\\"\"");
+    assert_eq!(expr("true"), "true");
+    assert!(err("(a)(b)").msg.contains("只能调用有名字的函数"));
+    assert!(err("f(a)(b)").msg.contains("只能调用有名字的函数"));
+    assert!(err("x.f()(b)").msg.contains("只能调用有名字的函数"));
+    assert!(err("x.lines()[0]").msg.contains("下标"));
+}
+
+#[test]
+fn statements() {
+    assert_eq!(body("let x = 1;"), "(let x 1)");
+    assert_eq!(body("let mut n = 0; n += 1; n = n * 2; n -= 1; n *= 3;"), "(let-mut n 0) (+= n 1) (= n (* n 2)) (-= n 1) (*= n 3)");
+    assert_eq!(body("let n: Option<(Int, Str)> = None;"), "(let n (: (Option (tuple Int Str))) None)");
+    assert_eq!(body("let n: Result<Option<Int>, FsError> = x;"), "(let n (: (Result (Option Int) FsError)) x)", "`>>` closes two levels");
+    assert_eq!(body("let (a, b) = pair;"), "(let (tuple a b) pair)");
+    assert_eq!(body("let Some((k, _)) = line.split_once(\"=\") else { continue; };"), "(let-else (Some (tuple k _)) (.split_once line \"=\") (block continue))");
+    assert_eq!(body("for i in 0..10 { n += i; }"), "(for i (range 0 10) (block (+= n i)))");
+    assert_eq!(body("for i in lo + 1..hi * 2 { }"), "(for i (range (+ lo 1) (* hi 2)) (block))");
+    assert_eq!(body("for (k, v) in pairs { }"), "(for (tuple k v) pairs (block))");
+    assert_eq!(body("return;"), "(return)");
+    assert_eq!(body("return Finding::pass();"), "(return (call Finding::pass))");
+    assert_eq!(body(";;"), "", "stray semicolons are ignored");
+    // if、match、块出现在语句开头时自成一句，后面不用分号；最后一个表达式是块的值。
+    assert_eq!(body("if a { b; } c"), "(if a (block b)) (value c)");
+    assert_eq!(body("{ a; } { b }"), "(block a) (value (block (value b)))");
+    assert_eq!(body("match a { _ => {} } x;"), "(match a (arm _ (block))) x");
+    assert!(err("let mut (a, b) = p;").msg.contains("let mut 后面只能是一个变量名"));
+    assert!(err("Foo = 1;").msg.contains("左边只能是一个变量"));
+    assert!(err("a::b = 1;").msg.contains("左边只能是一个变量"));
+    assert!(err("let x = for i in 0..3 { };").msg.contains("for 只能单独成句"));
+}
+
+#[test]
+fn if_and_match() {
+    assert_eq!(expr("if a { 1 } else if b { 2 } else { 3 }"), "(if a (block (value 1)) (if b (block (value 2)) (block (value 3))))");
+    assert_eq!(expr("if a == b { 1 }"), "(if (== a b) (block (value 1)))");
+    assert_eq!(
+        expr("match fs::mode(p) { Ok(m) if m & 2 != 0 => 1, Ok(_) => { 2 } Err(FsError::NotFound) => 3, Err(_) => 4 }"),
+        "(match (call fs::mode p) (arm (Ok m) (if (!= (& m 2) 0)) 1) (arm (Ok _) (block (value 2))) (arm (Err FsError::NotFound) 3) (arm (Err _) 4))"
+    );
+    assert_eq!(expr("match n { -1 | 0 => a, \"x\" => b, true => c, (1, _) => d, other => e }"), "(match n (arm (| -1 0) a) (arm \"x\" b) (arm true c) (arm (tuple 1 _) d) (arm other e))");
+    assert!(err("match x { }").msg.contains("一支都没有"));
+    assert!(err("match x { a b }").msg.contains("`=>`"));
+    assert!(err("if a { 1 } else 2").msg.contains("else 后面"));
+    assert!(err("if let Some(x) = y { }").msg.contains("let 只能单独成句"));
+}
+
+#[test]
+fn contracts() {
+    let shape = |src: &str| dump::file(&parse(src).unwrap()).compact();
+    assert_eq!(
+        shape("check c() -> Finding reads \"/etc/a\", \"/etc/b\" stats \"/etc/c\" sees ports, procs budget bytes 1M, steps 5 total { x }"),
+        "(check c (-> Finding) (reads \"/etc/a\" \"/etc/b\") (stats \"/etc/c\") (sees ports procs) (budget (bytes 1048576) (steps 5)) (total) (block (value x)))"
+    );
+    // 契约的词只在契约的位置上是关键字，程序里照样能当变量名：`let total = 0` 太常见了。
+    assert_eq!(shape("check c() -> Finding total { let total = 0; let reads = total; budget }"), "(check c (-> Finding) (total) (block (let total 0) (let reads total) (value budget)))");
+    assert_eq!(shape("check c() -> Finding { x }"), "(check c (-> Finding) (block (value x)))", "no contract at all is still valid syntax; later stages reject it");
+    let e = |src: &str| parse(src).unwrap_err();
+    assert!(e("check c() -> Finding total total { x }").msg.contains("total 写了两次"));
+    assert!(e("check c() -> Finding budget steps 1, steps 2 { x }").msg.contains("同一项预算写了两次"));
+    assert!(e("check c() -> Finding budget time 5 { x }").msg.contains("预算里不认识"));
+    assert!(e("check c() -> Finding reads /etc/passwd { x }").msg.contains("写成字符串"));
+    assert!(e("check c() -> Finding net \"1.2.3.4\" { x }").msg.contains("不能声明 `net`"));
+    assert!(e("check c() -> Finding exec \"id\" { x }").msg.contains("不能声明 `exec`"));
+    assert!(e("check C() -> Finding { x }").msg.contains("小写字母开头"));
+    assert!(e("check c() -> finding { x }").msg.contains("大写字母开头"));
+    assert!(e("check c() -> Finding total").msg.contains("文件到这里就结束了"));
+    assert!(e("").msg.contains("没有 check"));
+    assert!(e("let x = 1;").msg.contains("文件要以 check 开头"));
+}
+
+#[test]
+fn deep_nesting_and_huge_files_are_refused_without_blowing_the_stack() {
+    let nest = |open: &str, close: &str, n: usize| format!("check t() -> Finding {{ {}x{} }}", open.repeat(n), close.repeat(n));
+    assert!(parse(&nest("(", ")", 40)).is_ok(), "reasonable nesting is fine");
+    for (open, close) in [("(", ")"), ("!", ""), ("-", ""), ("{", "}"), ("if a {", "}"), ("match a { _ => ", "}"), ("f(", ")"), ("a.b(", ")")] {
+        let e = parse(&nest(open, close, 2_000)).unwrap_err();
+        assert!(e.msg.contains(&format!("超过了 {MAX_DEPTH} 层")), "{open}: {}", e.msg);
+    }
+    let deep_pat = format!("check t() -> Finding {{ let {}x{} = y; }}", "Some(".repeat(5_000), ")".repeat(5_000));
+    assert!(parse(&deep_pat).unwrap_err().msg.contains("太深了"));
+    let deep_ty = format!("check t() -> {}Int{} {{ x }}", "Option<".repeat(5_000), ">".repeat(5_000));
+    assert!(parse(&deep_ty).unwrap_err().msg.contains("太深了"));
+    // 一长串运算符、一长串方法调用读出来也是一层套一层的，同样要拦住。
+    assert!(parse(&format!("check t() -> Finding {{ {}1 }}", "1 + ".repeat(40))).is_ok());
+    assert!(parse(&format!("check t() -> Finding {{ {}1 }}", "1 + ".repeat(5_000))).unwrap_err().msg.contains("太深了"));
+    assert!(parse(&format!("check t() -> Finding {{ x{} }}", ".trim()".repeat(5_000))).unwrap_err().msg.contains("太深了"));
+    assert!(parse(&format!("check t() -> Finding {{ a{} }}", " || a && a == a | a & a + a * a".repeat(1_000))).unwrap_err().msg.contains("太深了"));
+    // 很长但不深的程序没问题：五千条语句是平铺的。
+    assert!(parse(&format!("check t() -> Finding {{ {} x }}", "n += 1;".repeat(5_000))).is_ok());
+    let huge = format!("check t() -> Finding {{ {} x }}", "// 填充\n".repeat(MAX_SOURCE / 8));
+    assert!(parse(&huge).unwrap_err().msg.contains("上限"));
+}

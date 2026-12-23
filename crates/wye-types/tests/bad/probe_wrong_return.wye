@@ -1,0 +1,2 @@
+// 期望 2:78 要的是 Str
+probe p(a: Str max 9) -> Str budget steps 9 total { if a.is_empty() { return 7; } a }

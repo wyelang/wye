@@ -1,0 +1,8 @@
+// 期望 6:5 永远走不到
+check t() -> Finding
+    total
+{
+    return Finding::pass();
+    let n = 1;
+    Finding::pass()
+}

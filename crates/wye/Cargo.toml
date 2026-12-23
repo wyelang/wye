@@ -1,0 +1,22 @@
+[package]
+name = "wye-cli"
+description = "Wye 命令行。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "wye"
+path = "src/main.rs"
+
+[dependencies]
+wye-syntax = { path = "../wye-syntax" }
+wye-core = { path = "../wye-core" }
+wye-types = { path = "../wye-types" }
+wye-perms = { path = "../wye-perms" }
+wye-bounds = { path = "../wye-bounds" }
+# 打包之前自己先过一遍几丁：两边对不上的话，在这里就知道，不用等到节点上。
+chitin = { path = "../chitin" }
+wye-rust = { path = "../wye-rust" }

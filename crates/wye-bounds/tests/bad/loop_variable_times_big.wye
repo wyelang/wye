@@ -1,0 +1,12 @@
+// 期望 7:12 超出 Int 范围
+check t() -> Finding
+    budget steps 10_000
+    total
+{
+    for i in 0..10 {
+        if i * 4_000_000_000_000_000_000 > 0 {
+            return Finding::hit("有");
+        }
+    }
+    Finding::pass()
+}

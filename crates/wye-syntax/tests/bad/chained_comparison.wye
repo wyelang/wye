@@ -1,0 +1,5 @@
+// 期望 4:14 比较不能连着写
+check f() -> Finding total {
+    let n = 5;
+    if 1 < n < 10 { Finding::hit("x") } else { Finding::pass() }
+}

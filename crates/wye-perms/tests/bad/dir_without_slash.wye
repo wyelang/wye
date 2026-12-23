@@ -1,0 +1,6 @@
+// 期望 5:24 要以 / 结尾
+check t() -> Finding
+    reads "/etc/cron.d/"
+{
+    match fs::read_dir("/etc/cron.d", max: 1K) { _ => Finding::pass() }
+}

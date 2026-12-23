@@ -1,0 +1,2 @@
+// 期望 2:121 最多 8 个参数
+probe p(a: Str max 9, b: Str max 9, c: Str max 9, d: Str max 9, e: Str max 9, f: Str max 9, g: Str max 9, h: Str max 9, i: Str max 9) -> Bool budget steps 9 total { a.is_empty() }

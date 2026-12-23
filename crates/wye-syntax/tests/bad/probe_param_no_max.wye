@@ -1,0 +1,2 @@
+// 期望 2:15 没有写最长多少字节
+probe p(a: Str) -> Bool budget steps 9 total { a.is_empty() }

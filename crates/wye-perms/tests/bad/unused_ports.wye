@@ -1,0 +1,11 @@
+// 期望 3:10 程序却没有看监听端口表
+check t() -> Finding
+    sees ports, procs
+{
+    for p in host::procs() {
+        if p.pid == 1 {
+            return Finding::hit("有");
+        }
+    }
+    Finding::pass()
+}

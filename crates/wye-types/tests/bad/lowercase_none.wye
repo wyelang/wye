@@ -1,0 +1,8 @@
+// 期望 6:9 小写开头
+check t() -> Finding
+    total
+{
+    match "7".parse_int() {
+        none => return Finding::pass(),
+    }
+}

@@ -1,0 +1,5 @@
+// 期望 3:9 小写开头
+check f() -> Finding reads "/etc/passwd" total {
+    let ok(text) = fs::read("/etc/passwd", max: 1K) else { return Finding::pass(); };
+    Finding::pass()
+}

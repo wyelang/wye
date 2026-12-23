@@ -1,0 +1,15 @@
+// 期望 8:44 `max:` 后面只能直接写一个数字
+check t() -> Finding
+    reads "/etc/x"
+    budget steps 10_000, bytes 1K
+    total
+{
+    let size = 1K;
+    let Ok(text) = fs::read("/etc/x", max: size) else {
+        return Finding::skipped("读不了");
+    };
+    if text.is_empty() {
+        return Finding::hit("有");
+    }
+    Finding::pass()
+}

@@ -1,0 +1,5 @@
+// 期望 3:10 sees 后面不认识 `network`
+check f() -> Finding
+    sees network
+    total
+{ Finding::pass() }

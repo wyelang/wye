@@ -1,0 +1,6 @@
+// 期望 3:11 不能是根目录
+check t() -> Finding
+    reads "/"
+{
+    match fs::read_dir("/", max: 1K) { _ => Finding::pass() }
+}

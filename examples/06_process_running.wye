@@ -1,0 +1,13 @@
+// 旧格式能做：{"kind":"process_running","name":"telnetd"}
+check telnetd_running() -> Finding
+    sees   procs
+    budget steps 60_000
+    total
+{
+    for p in host::procs() {
+        if p.name.eq_ignore_case("telnetd") {
+            return Finding::hit("telnetd 在运行");
+        }
+    }
+    Finding::pass()
+}

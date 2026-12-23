@@ -1,0 +1,11 @@
+// 期望 3:11 不允许看 "/dev/sda"
+check t() -> Finding
+    stats "/dev/sda"
+    budget steps 200
+    total
+{
+    if fs::exists("/dev/sda") {
+        return Finding::hit("有");
+    }
+    Finding::pass()
+}

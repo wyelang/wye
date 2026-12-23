@@ -1,0 +1,11 @@
+[package]
+name = "wye-syntax"
+description = "Wye 前端的第一层：把 .wye 源文件读成语法树，写错了指出在哪一行哪一列。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# 不带第三方依赖。前端不在可信基里，但它要解析模型写的东西，越小越好。
+[dependencies]

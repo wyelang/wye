@@ -1,0 +1,11 @@
+// 期望 6:9 还有别的值没有管
+check t() -> Finding
+    total
+{
+    for l in host::listeners() {
+        match l.port {
+            22 => return Finding::pass(),
+        }
+    }
+    Finding::pass()
+}

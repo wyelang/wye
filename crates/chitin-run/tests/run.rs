@@ -1,0 +1,422 @@
+//! 解释器做的事和标准库写的是不是一回事，以及它自己要守的那几条规矩。
+//! 期望的步数是对着 `wye-core/src/cost.rs` 的价目表手算的，不要从输出里抄。
+
+use std::cell::Cell;
+
+use chitin::Admitted;
+use chitin_run::system::Entry;
+use chitin_run::{call, run_on_this_stack, Datum, Finding, FsFail, Listener, Proc, Sandbox, Stop, System};
+use wye_core::ir::Limit;
+use wye_core::pack;
+
+/// 源文本走完整的一条路，预算正好给到最坏情况。
+fn compile(contract: &str, body: &str) -> Admitted {
+    let text = format!("check t() -> Finding {contract} budget steps 1 total {{ {body} }}");
+    let mut program = wye_types::check_source(&text).unwrap_or_else(|d| panic!("{}：{text}", d.msg));
+    wye_perms::check(&program).unwrap_or_else(|d| panic!("{}：{text}", d.msg));
+    let worst = wye_bounds::measure_on_this_stack(&program).unwrap_or_else(|d| panic!("{}：{text}", d.msg));
+    program.contract.steps = Some(Limit { value: worst.steps, at: Default::default() });
+    program.contract.bytes = Some(Limit { value: worst.bytes, at: Default::default() });
+    chitin::admit(&pack::encode(&program).unwrap()).unwrap()
+}
+
+fn with_file(content: &[u8]) -> Sandbox {
+    let mut s = Sandbox::default();
+    s.files.insert("/t".into(), (content.to_vec(), 0o644));
+    s
+}
+
+/// `t` 是文件的内容；`cond` 是真是假。
+fn holds(content: &[u8], cond: &str) -> bool {
+    let body = format!("let Ok(t) = fs::read(\"/t\", max: 4096) else {{ return Finding::skipped(\"x\"); }}; if {cond} {{ Finding::hit(\"y\") }} else {{ Finding::pass() }}");
+    let admitted = compile("reads \"/t\"", &body);
+    match run_on_this_stack(&admitted, &with_file(content)).outcome {
+        Ok(Finding::Hit("y")) => true,
+        Ok(Finding::Pass) => false,
+        other => panic!("{cond}: {other:?}"),
+    }
+}
+
+/// 一串文字正好是这几段。
+fn pieces(content: &[u8], seq: &str, want: &[&str]) {
+    let literal = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r"));
+    for (i, w) in want.iter().enumerate() {
+        assert!(holds(content, &format!("match {seq}.nth({i}) {{ Some({}) => true, _ => false }}", literal(w))), "{seq} 第 {i} 段不是 {w:?}");
+    }
+    assert!(holds(content, &format!("match {seq}.nth({}) {{ None => true, _ => false }}", want.len())), "{seq} 不止 {} 段", want.len());
+}
+
+#[test]
+fn cutting_text() {
+    pieces(b"a\nb", "t.lines()", &["a", "b"]);
+    // 最后一个换行后面不算一行；`\r\n` 两个字符一起去掉，单独的 `\r` 留着。
+    pieces(b"a\r\n\nb\r\n", "t.lines()", &["a", "", "b"]);
+    pieces(b"a\rb", "t.lines()", &["a\rb"]);
+    pieces(b"", "t.lines()", &[]);
+    pieces(b"\n", "t.lines()", &[""]);
+    pieces(b"a:b::c:", "t.split(\":\")", &["a", "b", "", "c", ""]);
+    pieces(b"aaa", "t.split(\"aa\")", &["", "a"]);
+    pieces(b"", "t.split(\":\")", &[""]);
+    // 空的分隔符不切。
+    pieces(b"abc", "t.split(\"\")", &["abc"]);
+    pieces("一，二".as_bytes(), "t.split(\"，\")", &["一", "二"]);
+    assert!(holds(b"a:b", "match t.split(\":\").nth(-1) { None => true, _ => false }"));
+}
+
+#[test]
+fn asking_about_text() {
+    for (content, cond, want) in [
+        (&b"PermitRootLogin yes"[..], "t.starts_with(\"Permit\")", true),
+        (b"PermitRootLogin yes", "t.starts_with(\"permit\")", false),
+        (b"PermitRootLogin yes", "t.ends_with(\"yes\")", true),
+        (b"yes", "t.ends_with(\"yes yes\")", false),
+        (b"yes", "t.contains(\"\")", true),
+        (b"abc", "t.contains(\"bc\")", true),
+        (b"abc", "t.contains(\"cb\")", false),
+        (b"", "t.is_empty()", true),
+        (b" ", "t.is_empty()", false),
+        (b" \t\r\n x y \n", "t.trim() == \"x y\"", true),
+        // 全角空格也是空白。
+        ("\u{3000}x\u{3000}".as_bytes(), "t.trim() == \"x\"", true),
+        (b"TelnetD", "t.eq_ignore_case(\"telnetd\")", true),
+        // 只有英文字母不分大小写。
+        ("É".as_bytes(), "t.eq_ignore_case(\"é\")", false),
+        (b"root:x", "match t.strip_prefix(\"root:\") { Some(\"x\") => true, _ => false }", true),
+        (b"root:x", "match t.strip_prefix(\"x\") { None => true, _ => false }", true),
+        (b"a:b:c", "match t.split_once(\":\") { Some((\"a\", \"b:c\")) => true, _ => false }", true),
+        (b"abc", "match t.split_once(\":\") { None => true, _ => false }", true),
+        (b"abc", "match t.split_once(\"\") { Some((\"\", \"abc\")) => true, _ => false }", true),
+    ] {
+        assert_eq!(holds(content, cond), want, "{cond}");
+    }
+}
+
+#[test]
+fn numbers_in_text() {
+    for (content, want) in [("0", Some(0)), ("007", Some(7)), ("+5", Some(5)), ("-5", Some(-5)), ("9223372036854775807", Some(i64::MAX)), ("9223372036854775808", None), ("", None), (" 1", None), ("1 ", None), ("1_000", None), ("0x10", None), ("-", None), ("１", None)] {
+        let pattern = want.map_or("None".to_string(), |n| format!("Some({n})"));
+        assert!(holds(content.as_bytes(), &format!("match t.parse_int() {{ {pattern} => true, _ => false }}")), "{content:?}");
+    }
+}
+
+/// 目录：按名字的顺序，一项不少；读不了的那一项自己是 `Err`；超了就整个是 `TooBig`。
+#[test]
+fn a_directory_of_files() {
+    let system = Sandbox::parse("file /d/b two\nfile /d/a one\nfile /d/sub/x deep\nfile /dd no\ndir /empty/\nfile /plain x").unwrap();
+    let ask = |dir: &str, max: u32, body: &str| {
+        let admitted = compile(&format!("reads \"{dir}\""), &format!("match fs::read_dir(\"{dir}\", max: {max}) {{ {body} }}"));
+        let ran = run_on_this_stack(&admitted, &system);
+        (ran.outcome == Ok(Finding::Hit("y")), ran.steps, ran.bytes, admitted.steps())
+    };
+    let yes = |dir: &str, max: u32, pattern: &str| ask(dir, max, &format!("{pattern} => Finding::hit(\"y\"), _ => Finding::pass()")).0;
+    for (i, item) in ["(\"a\", Ok(\"one\"))", "(\"b\", Ok(\"two\"))", "(\"sub\", Err(FsError::NotFile))"].iter().enumerate() {
+        assert!(ask("/d/", 6, &format!("Ok(all) => match all.nth({i}) {{ Some({item}) => Finding::hit(\"y\"), _ => Finding::pass() }}, Err(_) => Finding::pass()")).0, "{item}");
+    }
+    assert!(ask("/d/", 6, "Ok(all) => match all.nth(3) { None => Finding::hit(\"y\"), _ => Finding::pass() }, Err(_) => Finding::pass()").0);
+    assert!(yes("/d/", 5, "Err(FsError::TooBig)") && yes("/none/", 9, "Err(FsError::NotFound)") && yes("/plain/", 9, "Err(FsError::NotFile)") && yes("/empty/", 1, "Ok(_)"));
+    // 实际花的：match 1 + 调用 1 + 路径 1 + 数字 1 + 碰系统 64 + 三项各 64 + 扫 6 个字节 1 + 模式 Ok(_) 2 + 调用和文字 2。
+    let (hit, steps, bytes, worst) = ask("/d/", 6, "Ok(_) => Finding::hit(\"y\"), Err(_) => Finding::pass()");
+    assert_eq!((hit, steps, bytes), (true, 4 + 64 + 3 * 64 + 1 + 2 + 2, 6));
+    // 最坏的：256 项，两支的模式都算；6 个字节往上取整最多多收 63 粒。
+    assert_eq!(worst, 4 + 64 + 256 * 64 + 4 + 2 + 2);
+}
+
+/// 系统那一侧没守约：给多了，不能当成一份正常的结果。
+#[test]
+fn a_directory_longer_than_promised_is_not_used() {
+    struct Lying(usize, usize, usize);
+    impl System for Lying {
+        fn read_dir(&self, _: &str, _: u64, _: usize) -> Result<Vec<Entry>, FsFail> {
+            Ok((0..self.0).map(|_| (vec![b'n'; self.1], Ok(vec![b'x'; self.2]))).collect())
+        }
+        fn read(&self, _: &str, _: u64) -> Result<Vec<u8>, FsFail> {
+            unreachable!()
+        }
+        fn mode(&self, _: &str) -> Result<u32, FsFail> {
+            unreachable!()
+        }
+        fn exists(&self, _: &str) -> Result<bool, String> {
+            unreachable!()
+        }
+        fn listeners(&self) -> Result<Vec<Listener>, String> {
+            unreachable!()
+        }
+        fn procs(&self) -> Result<Vec<Proc>, String> {
+            unreachable!()
+        }
+    }
+    let admitted = compile("reads \"/d/\"", "match fs::read_dir(\"/d/\", max: 512) { Ok(_) => Finding::pass(), Err(FsError::TooBig) => Finding::hit(\"大\"), Err(_) => Finding::hit(\"别的\") }");
+    for (system, want) in [(Lying(256, 255, 2), Finding::Pass), (Lying(257, 1, 0), Finding::Hit("大")), (Lying(1, 1, 513), Finding::Hit("大")), (Lying(1, 256, 1), Finding::Hit("别的"))] {
+        assert_eq!(run_on_this_stack(&admitted, &system).outcome, Ok(want));
+    }
+}
+
+#[test]
+fn arithmetic() {
+    for (cond, want) in [
+        // 除法向零取整，余数的符号跟着被除数。
+        ("-7 / 2 == -3", true),
+        ("-7 % 2 == -1", true),
+        ("7 / -2 == -3", true),
+        ("7 % -2 == 1", true),
+        ("2 + 3 * 4 == 14", true),
+        ("6 & 3 == 2", true),
+        ("6 | 3 == 7", true),
+        ("-1 < 0 && 0 <= 0 && 1 > 0 && 0 >= 0 && 1 != 2", true),
+        ("true == false", false),
+        ("true != false", true),
+        ("0o17 == 15", true),
+    ] {
+        assert_eq!(holds(b"", &format!("t.is_empty() && {cond}")), want, "{cond}");
+    }
+}
+
+/// 不是 UTF-8 的字节各换成一个 `?`，长度不变，前后的文字照样读得到。
+#[test]
+fn bytes_that_are_not_text() {
+    assert!(holds(b"a\xffb\xe4\xb8", "t == \"a?b??\""));
+    assert!(holds(b"\xc0\x80root", "t == \"??root\""));
+    assert!(holds("中\u{0}文".as_bytes(), "t.starts_with(\"中\") && t.ends_with(\"文\")"));
+}
+
+#[test]
+fn why_a_file_could_not_be_read() {
+    struct Failing(FsFail);
+    impl System for Failing {
+        fn read_dir(&self, _: &str, _: u64, _: usize) -> Result<Vec<Entry>, FsFail> {
+            Err(self.0)
+        }
+        fn read(&self, _: &str, _: u64) -> Result<Vec<u8>, FsFail> {
+            Err(self.0)
+        }
+        fn mode(&self, _: &str) -> Result<u32, FsFail> {
+            Err(self.0)
+        }
+        fn exists(&self, _: &str) -> Result<bool, String> {
+            Err("看不了".into())
+        }
+        fn listeners(&self) -> Result<Vec<Listener>, String> {
+            Err("没有表".into())
+        }
+        fn procs(&self) -> Result<Vec<Proc>, String> {
+            Err("没有表".into())
+        }
+    }
+    for (call, contract) in [("fs::read(\"/t\", max: 9)", "reads \"/t\""), ("fs::read_dir(\"/t/\", max: 9)", "reads \"/t/\""), ("fs::mode(\"/t\")", "stats \"/t\"")] {
+        for (fail, word) in [(FsFail::NotFound, "NotFound"), (FsFail::Denied, "Denied"), (FsFail::TooBig, "TooBig"), (FsFail::NotFile, "NotFile"), (FsFail::Other, "Other")] {
+            let admitted = compile(contract, &format!("match {call} {{ Err(FsError::{word}) => Finding::hit(\"对\"), _ => Finding::pass() }}"));
+            assert_eq!(run_on_this_stack(&admitted, &Failing(fail)).outcome, Ok(Finding::Hit("对")), "{word}");
+        }
+    }
+    // 节点给不出来的，是“查不了”，不是“没有”。
+    for (contract, body, why) in [
+        ("stats \"/t\"", "if fs::exists(\"/t\") { Finding::hit(\"y\") } else { Finding::pass() }", "看不了"),
+        ("sees ports", "for _ in host::listeners() { return Finding::hit(\"y\"); } Finding::pass()", "没有表"),
+        ("sees procs", "for _ in host::procs() { return Finding::hit(\"y\"); } Finding::pass()", "没有表"),
+    ] {
+        assert_eq!(run_on_this_stack(&compile(contract, body), &Failing(FsFail::Other)).outcome, Err(Stop::Unavailable(why.into())));
+    }
+}
+
+/// 照价目表手算。
+#[test]
+fn steps_add_up() {
+    let cost = |contract: &str, body: &str, system: &Sandbox| run_on_this_stack(&compile(contract, body), system).steps;
+    let nothing = Sandbox::default();
+    // 一个调用。
+    assert_eq!(cost("", "Finding::pass()", &nothing), 1);
+    // if 1、比较 1、两个数 2；走进去的那一支：调用 1、文字 1。
+    assert_eq!(cost("", "if 1 < 2 { Finding::hit(\"a\") } else { Finding::pass() }", &nothing), 6);
+    // 没走到的不算：if 1、&& 1、false 1；另一支是一个块 1、调用 1。
+    assert_eq!(cost("", "if false && 1 < 2 { Finding::hit(\"a\") } else { Finding::pass() }", &nothing), 5);
+    // let：语句 1；调用 1、路径 1、max 1、系统 64；读到的文字每 64 字节 1；模式 Ok 1、名字 1。
+    // 然后 if 1、is_empty 1、变量 1；空的那一支 2，不空的那一支块 1、调用 1。
+    let read = "let Ok(t) = fs::read(\"/t\", max: 4096) else { return Finding::skipped(\"x\"); }; if t.is_empty() { Finding::hit(\"y\") } else { Finding::pass() }";
+    for (len, grains) in [(0, 0), (1, 1), (64, 1), (65, 2), (4096, 64)] {
+        assert_eq!(cost("reads \"/t\"", read, &with_file(&vec![b'x'; len])), 70 + grains + 5, "{len}");
+    }
+    // for：语句 1；调用 1 + 64；每一轮：轮 1、模式 1、语句 1、if 1、比较 1、取字段 1、变量 1、数 1。最后的调用 1。
+    let ports = |n: u16| Sandbox { listeners: Some((0..n).map(|port| Listener { port, process: String::new(), loopback: false, decoy: false }).collect()), ..Sandbox::default() };
+    let walk = "for l in host::listeners() { if l.port == 99 { return Finding::hit(\"y\"); } } Finding::pass()";
+    for n in [0, 1, 7] {
+        // 循环体里只有一个 if，它是这个块的值，不是语句：每一轮 7 步。
+        assert_eq!(cost("sees ports", walk, &ports(n)), 1 + 65 + 7 * u64::from(n) + 1 + 1 - 1, "{n}");
+    }
+}
+
+#[test]
+fn traps_are_not_shown_and_long_tables_are_not_cut() {
+    let admitted = compile("sees ports", "for l in host::listeners() { if l.port == 23 { return Finding::hit(\"y\"); } } Finding::pass()");
+    let port = |port, decoy| Listener { port, process: "p".into(), loopback: false, decoy };
+    let run = |all: Vec<Listener>| run_on_this_stack(&admitted, &Sandbox { listeners: Some(all), ..Sandbox::default() }).outcome.map(|f| f == Finding::Hit("y"));
+    assert_eq!(run(vec![port(23, true), port(22, false)]), Ok(false));
+    assert_eq!(run(vec![port(23, true), port(23, false)]), Ok(true));
+    // 诱捕端口不占名额；真的超了就说查不了。
+    let mut all = vec![port(22, false); 1024];
+    all.extend(vec![port(23, true); 9]);
+    assert_eq!(run(all.clone()), Ok(false));
+    all.push(port(22, false));
+    assert_eq!(run(all), Err(Stop::TableTooLong { what: "监听端口表", len: 1025, max: 1024 }));
+
+    let admitted = compile("sees procs", "for p in host::procs() { if p.name == \"x\" { return Finding::hit(\"y\"); } } Finding::pass()");
+    let run = |n: u32| run_on_this_stack(&admitted, &Sandbox { procs: Some((0..n).map(|pid| Proc { pid, name: "a".into() }).collect()), ..Sandbox::default() }).outcome;
+    assert_eq!(run(4096), Ok(Finding::Pass));
+    assert_eq!(run(4097), Err(Stop::TableTooLong { what: "进程表", len: 4097, max: 4096 }));
+}
+
+#[test]
+fn long_names_are_cut_at_a_character() {
+    // 一个汉字 3 个字节：64 字节放得下 21 个，剩 1 个字节不要。
+    let admitted = compile("sees procs", &format!("for p in host::procs() {{ if p.name == \"{}\" {{ return Finding::hit(\"y\"); }} }} Finding::pass()", "长".repeat(21)));
+    let system = Sandbox { procs: Some(vec![Proc { pid: 1, name: "长".repeat(40) }]), ..Sandbox::default() };
+    assert_eq!(run_on_this_stack(&admitted, &system).outcome, Ok(Finding::Hit("y")));
+}
+
+/// 表整次检查只取一次；文件每次都真的去读，而且给多了也不收。
+#[test]
+fn how_often_the_system_is_asked() {
+    #[derive(Default)]
+    struct Counting {
+        tables: Cell<u32>,
+        reads: Cell<u32>,
+    }
+    impl System for Counting {
+        fn read_dir(&self, _: &str, _: u64, _: usize) -> Result<Vec<Entry>, FsFail> {
+            unreachable!()
+        }
+        fn read(&self, _: &str, max: u64) -> Result<Vec<u8>, FsFail> {
+            self.reads.set(self.reads.get() + 1);
+            Ok(vec![b'x'; max as usize + 1])
+        }
+        fn mode(&self, _: &str) -> Result<u32, FsFail> {
+            unreachable!()
+        }
+        fn exists(&self, _: &str) -> Result<bool, String> {
+            unreachable!()
+        }
+        fn listeners(&self) -> Result<Vec<Listener>, String> {
+            unreachable!()
+        }
+        fn procs(&self) -> Result<Vec<Proc>, String> {
+            self.tables.set(self.tables.get() + 1);
+            Ok((0..5).map(|pid| Proc { pid, name: String::new() }).collect())
+        }
+    }
+    let system = Counting::default();
+    let admitted = compile("reads \"/t\" sees procs", "for a in host::procs() { for b in host::procs() { if a.pid > b.pid { match fs::read(\"/t\", max: 8) { Err(FsError::TooBig) => {}, _ => return Finding::hit(\"y\") } } } } Finding::pass()");
+    let ran = run_on_this_stack(&admitted, &system);
+    assert_eq!((ran.outcome, ran.bytes), (Ok(Finding::Pass), 0));
+    assert_eq!((system.tables.get(), system.reads.get()), (1, 10));
+}
+
+fn example(name: &str) -> Admitted {
+    let text = std::fs::read_to_string(format!("{}/../../examples/{name}.wye", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let program = wye_bounds::check_source(&text, None).map_err(|e| format!("{e:?}")).unwrap();
+    chitin::check(wye_types::check_source(&text).unwrap()).unwrap_or_else(|e| panic!("{e} {:?}", program.0.name))
+}
+
+/// 十三个样例，各在有问题和没问题的环境里跑一遍；要读文件的，再试一次读不到。
+#[test]
+fn the_examples_say_what_they_should() {
+    let hit = |m| Ok(Finding::Hit(m));
+    let skipped = |m| Ok(Finding::Skipped(m));
+    let pass = Ok(Finding::Pass);
+    let sshd = "file /etc/ssh/sshd_config";
+    let root = hit("sshd 允许 root 用密码登录");
+    let (d, inc) = ("/etc/ssh/sshd_config.d/", "Include /etc/ssh/sshd_config.d/*.conf");
+    let included = format!("{sshd} {inc}\\nPermitRootLogin yes\\n");
+    let cases: Vec<(&str, String, Result<Finding, Stop>)> = vec![
+        ("01_file_exists", "file /etc/ld.so.preload x".into(), hit("存在 /etc/ld.so.preload")),
+        ("01_file_exists", "".into(), pass.clone()),
+        ("02_file_contains", format!("{sshd} a\\nPermitRootLogin yes\\n"), hit("sshd_config 里有 PermitRootLogin yes")),
+        ("02_file_contains", format!("{sshd} PermitRootLogin no"), pass.clone()),
+        ("02_file_contains", "".into(), pass.clone()),
+        ("03_file_lacks", "file /etc/sysctl.conf vm.swappiness = 1".into(), hit("sysctl.conf 里没有打开 SYN cookies")),
+        ("03_file_lacks", "file /etc/sysctl.conf net.ipv4.tcp_syncookies = 1".into(), pass.clone()),
+        ("04_file_mode", "mode /etc/shadow 0644".into(), hit("/etc/shadow 能被属主以外的用户读")),
+        ("04_file_mode", "mode /etc/shadow 0600".into(), pass.clone()),
+        ("05_port_listening", "port 22 any sshd\nport 23 any telnetd".into(), hit("有进程在非回环地址上监听 23 端口")),
+        ("05_port_listening", "port 23 loopback telnetd\ndecoy 23 any trap".into(), pass.clone()),
+        ("06_process_running", "proc 1 init\nproc 9 TELNETD".into(), hit("telnetd 在运行")),
+        ("06_process_running", "proc 1 init".into(), pass.clone()),
+        ("06_process_running", "".into(), Err(Stop::Unavailable("没有给出进程表".into()))),
+        ("07_ssh_password_login", format!("{sshd} #x\\n  PasswordAuthentication yes\\n"), hit("sshd 允许密码登录")),
+        ("07_ssh_password_login", format!("{sshd} #PasswordAuthentication yes\\nPasswordAuthentication no\\n"), pass.clone()),
+        ("07_ssh_password_login", "".into(), skipped("读不到文件")),
+        ("08_uid0_accounts", "file /etc/passwd root:x:0:0::/:\\nbad\\neve:x:0:0::/:\\n".into(), hit("UID 为 0 的账户不止一个")),
+        ("08_uid0_accounts", "file /etc/passwd root:x:0:0::/:\\nbob:x:10:0::/:\\n".into(), pass.clone()),
+        ("09_empty_password", "file /etc/shadow root:!:1::\\neve::1::\\n".into(), hit("有账户的密码是空的")),
+        ("09_empty_password", "file /etc/shadow root:!:1::\\neve:*:1::\\n".into(), pass.clone()),
+        ("10_database_ports_exposed", "port 3306 loopback mysqld\nport 6379 any redis".into(), hit("数据库端口在非回环地址上监听")),
+        ("10_database_ports_exposed", "port 3306 loopback mysqld\nport 443 any nginx".into(), pass.clone()),
+        ("11_password_max_days", "file /etc/login.defs # PASS_MAX_DAYS 1\\nPASS_MAX_DAYS\\t99999\\n".into(), hit("密码最长有效期超过 90 天")),
+        ("11_password_max_days", "file /etc/login.defs PASS_MAX_DAYS 60".into(), pass.clone()),
+        ("11_password_max_days", "file /etc/login.defs # PASS_MAX_DAYS 1".into(), hit("没有设置密码最长有效期")),
+        ("12_root_password_ssh", format!("{sshd} PermitRootLogin yes\nfile /etc/shadow root:$6$x:1::"), hit("sshd 允许 root 登录，而且 root 设了密码")),
+        ("12_root_password_ssh", format!("{sshd} PermitRootLogin yes\nfile /etc/shadow root:!:1::"), pass.clone()),
+        ("12_root_password_ssh", format!("{sshd} PermitRootLogin no"), pass.clone()),
+        ("12_root_password_ssh", format!("{sshd} PermitRootLogin yes"), skipped("读不到 /etc/shadow")),
+        // 没有 Include：主文件说了算。
+        ("13_ssh_root_login_effective", format!("{sshd} #PermitRootLogin no\\nPermitRootLogin yes\\n"), root.clone()),
+        ("13_ssh_root_login_effective", format!("{sshd} Port 22\\nMatch User x\\nPermitRootLogin yes\\n"), pass.clone()),
+        ("13_ssh_root_login_effective", "".into(), skipped("读不到 sshd_config")),
+        // Include 在前：被引入的先算数，文件名小的先读；没写的才轮到主文件。
+        ("13_ssh_root_login_effective", format!("{included}\nfile {d}50.conf PermitRootLogin prohibit-password"), pass.clone()),
+        ("13_ssh_root_login_effective", format!("{included}\nfile {d}50.conf PermitRootLogin no\nfile {d}10.conf permitrootlogin\\tYES"), root.clone()),
+        ("13_ssh_root_login_effective", format!("{included}\nfile {d}50.conf Port 22\nfile {d}README PermitRootLogin no\nfile {d}.x.conf PermitRootLogin no"), root.clone()),
+        ("13_ssh_root_login_effective", format!("{included}\nfile {d}50.conf Match User x\\nPermitRootLogin no\\n"), root.clone()),
+        ("13_ssh_root_login_effective", included.clone(), root.clone()),
+        // 主文件里写在 Include 前面的，比被引入的先算数。
+        ("13_ssh_root_login_effective", format!("{sshd} PermitRootLogin no\\n{inc}\nfile {d}1.conf PermitRootLogin yes"), pass.clone()),
+        // 看不全的，说看不全。
+        ("13_ssh_root_login_effective", format!("{included}\nfile {d}50.conf Include /etc/x"), skipped("被引入的文件又引入了别的文件")),
+        ("13_ssh_root_login_effective", format!("{included}\nfile {d}50.conf/x y"), skipped("sshd_config.d 里有读不了的文件")),
+        ("13_ssh_root_login_effective", format!("{sshd} Include /etc/x\\nPermitRootLogin yes"), skipped("sshd_config 引入了别处的文件")),
+    ];
+    for (name, facts, want) in &cases {
+        let admitted = example(name);
+        let ran = run_on_this_stack(&admitted, &Sandbox::parse(facts).unwrap());
+        assert_eq!(&ran.outcome, want, "{name}：{facts}");
+        assert!(ran.steps <= admitted.steps());
+    }
+    let mut covered: Vec<_> = cases.iter().map(|c| c.0).collect();
+    covered.dedup();
+    assert_eq!(covered.len(), 13);
+}
+
+/// 算出来的上界离真的最坏情况有多远：给样例喂上专门为难它的文件。
+#[test]
+fn the_bound_on_the_website_program_is_not_far_from_the_truth() {
+    let admitted = example("07_ssh_password_login");
+    let mut most = 0;
+    // 全是换行时行数最多，但空行走不完整个条件；一行一个字母也试一试。
+    for content in [vec![b'\n'; 256 * 1024], b"x\n".repeat(128 * 1024)] {
+        let mut system = Sandbox::default();
+        system.files.insert("/etc/ssh/sshd_config".into(), (content, 0o600));
+        let ran = run_on_this_stack(&admitted, &system);
+        assert_eq!(ran.outcome, Ok(Finding::Pass));
+        assert!(ran.steps <= admitted.steps());
+        most = most.max(ran.steps);
+    }
+    println!("实际最多 {most}，上界 {}，{:.0}%", admitted.steps(), most as f64 * 100.0 / admitted.steps() as f64);
+    assert!(most * 10 > admitted.steps() * 5, "{most} / {}", admitted.steps());
+}
+
+/// 探针不在节点上执行；拿它当检查跑，或者给的文字不对，都停下来，不崩。
+#[test]
+fn a_probe_is_called_with_text_and_never_run_as_a_check() {
+    let text = "probe p(a: Str max 4, b: Str max 2) -> Option<(Str, Bool)> budget steps 99 total { match a.strip_prefix(b) { Some(rest) => Some((rest, a == b)), None => None } }";
+    let probe = chitin::check(wye_types::check_source(text).unwrap()).unwrap();
+    let some = |s: &str, same| Ok(Datum::Some(Box::new(Datum::Tuple(vec![Datum::Str(s.into()), Datum::Bool(same)]))));
+    assert_eq!(call(&probe, &["abcd", "ab"]).0, some("cd", false));
+    assert_eq!(call(&probe, &["", ""]).0, some("", true));
+    assert_eq!(call(&probe, &["一x", "一"]), (Err(Stop::InputTooLong), 0));
+    // match 1、方法 1、两个变量 2、扫不到 64 字节 1；模式 Some 1、None 1；最后的 None 1。
+    assert_eq!(call(&probe, &["abcd", "x"]), (Ok(Datum::None), 8));
+    for wrong in [&[][..], &["a"], &["a", "b", "c"]] {
+        assert!(matches!(call(&probe, wrong).0, Err(Stop::Broken(_))));
+    }
+    assert!(matches!(run_on_this_stack(&probe, &Sandbox::default()).outcome, Err(Stop::Broken(_))));
+    let check = compile("", "Finding::pass()");
+    assert!(matches!(call(&check, &[]).0, Err(Stop::Broken(_))));
+}

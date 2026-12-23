@@ -1,0 +1,23 @@
+// 期望 15:13 超出 Int 范围
+check t() -> Finding
+    budget steps 10_000
+    total
+{
+    let mut a = 0;
+    let mut b = 0;
+    let mut c = 0;
+    let mut d = 0;
+    for i in 0..10 {
+        if i > 3 {
+            a += 1;
+            b += a;
+            c += b;
+            d += c;
+        }
+    }
+    if d > 10 {
+        Finding::hit("大")
+    } else {
+        Finding::pass()
+    }
+}

@@ -1,0 +1,9 @@
+// 期望 6:9 却没有用它
+check t() -> Finding
+    total
+{
+    for _ in 0..3 {
+        1
+    }
+    Finding::pass()
+}

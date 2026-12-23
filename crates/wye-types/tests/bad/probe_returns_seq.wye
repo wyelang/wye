@@ -1,0 +1,2 @@
+// 期望 2:26 探针交不出 Seq<Str>
+probe p(a: Str max 9) -> Seq<Str> budget steps 9 total { a.lines() }

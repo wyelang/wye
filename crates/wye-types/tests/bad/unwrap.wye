@@ -1,0 +1,10 @@
+// 期望 5:46 它会崩
+check t() -> Finding
+    total
+{
+    let t = fs::read("/etc/passwd", max: 1K).unwrap();
+    if t.is_empty() {
+        return Finding::pass();
+    }
+    Finding::pass()
+}

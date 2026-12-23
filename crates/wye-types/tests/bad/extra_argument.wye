@@ -1,0 +1,9 @@
+// 期望 5:19 用不着这个参数
+check t() -> Finding
+    total
+{
+    if "abc".trim(1).is_empty() {
+        return Finding::pass();
+    }
+    Finding::pass()
+}

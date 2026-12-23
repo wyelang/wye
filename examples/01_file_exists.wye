@@ -1,0 +1,13 @@
+// 旧格式能做：{"kind":"file_exists","path":"/etc/ld.so.preload"}
+// /etc/ld.so.preload 会让每个进程都先加载它指定的库，正常的系统上一般没有这个文件。
+check ld_preload_present() -> Finding
+    stats  "/etc/ld.so.preload"
+    budget steps 100
+    total
+{
+    if fs::exists("/etc/ld.so.preload") {
+        Finding::hit("存在 /etc/ld.so.preload")
+    } else {
+        Finding::pass()
+    }
+}

@@ -1,0 +1,24 @@
+// 期望 14:17 超出 Int 范围
+check t() -> Finding
+    reads "/etc/x"
+    budget steps 10_000, bytes 1K
+    total
+{
+    let Ok(text) = fs::read("/etc/x", max: 1K) else {
+        return Finding::skipped("读不了");
+    };
+    let mut sum = 0;
+    for line in text.lines() {
+        match line.parse_int() {
+            Some(v) => {
+                sum += v;
+            }
+            None => {}
+        }
+    }
+    if sum > 10 {
+        Finding::hit("大")
+    } else {
+        Finding::pass()
+    }
+}

@@ -1,0 +1,4 @@
+// 期望 3:38 else 后面
+check f() -> Finding total {
+    if true { Finding::pass() } else Finding::pass()
+}

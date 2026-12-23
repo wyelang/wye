@@ -1,0 +1,9 @@
+// 期望 8:18 这里是一次调用的结果
+check t() -> Finding
+    reads "/etc/shadow"
+{
+    let Ok(text) = fs::read("/etc/shadow", max: 1K) else {
+        return Finding::skipped("读不了");
+    };
+    Finding::hit(text.trim())
+}

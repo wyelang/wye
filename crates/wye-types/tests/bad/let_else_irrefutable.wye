@@ -1,0 +1,10 @@
+// 期望 5:20 一定对得上
+check t() -> Finding
+    total
+{
+    let n = 1 else { return Finding::pass(); };
+    if n > 0 {
+        return Finding::pass();
+    }
+    Finding::pass()
+}

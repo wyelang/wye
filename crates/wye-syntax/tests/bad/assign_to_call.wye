@@ -1,0 +1,6 @@
+// 期望 4:5 左边只能是一个变量
+check f() -> Finding total {
+    let mut n = 0;
+    n.count() = 1;
+    Finding::pass()
+}

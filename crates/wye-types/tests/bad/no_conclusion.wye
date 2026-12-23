@@ -1,0 +1,7 @@
+// 期望 7:1 还没有给出结论
+check t() -> Finding
+    total
+{
+    for _ in 0..3 {
+    }
+}

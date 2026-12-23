@@ -1,0 +1,9 @@
+// 期望 3:11 不能是根目录
+check t() -> Finding
+    stats "/"
+{
+    if fs::exists("/") {
+        return Finding::hit("有");
+    }
+    Finding::pass()
+}

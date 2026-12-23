@@ -1,0 +1,9 @@
+// 期望 3:11 不能用通配符
+check t() -> Finding
+    stats "/etc/cron.d/*"
+{
+    if fs::exists("/etc/cron.d/*") {
+        return Finding::hit("有");
+    }
+    Finding::pass()
+}

@@ -1,0 +1,15 @@
+// 旧格式能做：{"kind":"port_listening","port":23}
+// 监听端口是节点每轮采集好的事实，检查只是去看，自己不碰网络。
+// 节点自己为了诱捕而开的端口不在这张表里：该不该算，由节点定，不由每项检查各写各的。
+check telnet_port_open() -> Finding
+    sees   ports
+    budget steps 20_000
+    total
+{
+    for l in host::listeners() {
+        if l.port == 23 && !l.loopback() {
+            return Finding::hit("有进程在非回环地址上监听 23 端口");
+        }
+    }
+    Finding::pass()
+}

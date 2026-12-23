@@ -1,0 +1,5 @@
+// 期望 4:18 U+000A
+check t() -> Finding
+{
+    Finding::hit("第一行\n第二行")
+}

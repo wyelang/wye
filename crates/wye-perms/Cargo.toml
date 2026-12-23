@@ -1,0 +1,13 @@
+[package]
+name = "wye-perms"
+description = "Wye 前端的第三层：核对程序没有超出契约声明的权限，把契约念成人看得懂的话，再拿它去对政策。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wye-syntax = { path = "../wye-syntax" }
+wye-core = { path = "../wye-core" }
+wye-types = { path = "../wye-types" }

@@ -1,0 +1,7 @@
+// 期望 6:18 在每个分支里各写一个结论
+check t() -> Finding
+    stats "/etc/a"
+{
+    let found = fs::exists("/etc/a");
+    Finding::hit(if found { "有" } else { "没有" })
+}

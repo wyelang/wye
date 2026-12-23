@@ -1,0 +1,9 @@
+// 期望 5:9 `!` 后面要的是 Bool
+check t() -> Finding
+    total
+{
+    if !1 {
+        return Finding::pass();
+    }
+    Finding::pass()
+}

@@ -1,0 +1,9 @@
+// 期望 5:9 带一个成员
+check t() -> Finding
+    total
+{
+    let Some(a, b) = "a:b".split_once(":") else {
+        return Finding::pass();
+    };
+    Finding::pass()
+}

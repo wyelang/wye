@@ -1,0 +1,7 @@
+// 期望 5:5 检查不能执行命令
+check t() -> Finding
+    total
+{
+    cmd::run("id");
+    Finding::pass()
+}

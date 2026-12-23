@@ -1,0 +1,7 @@
+// 期望 5:12 文字的类型叫 Str
+check t() -> Finding
+    total
+{
+    let n: String = "x";
+    Finding::pass()
+}

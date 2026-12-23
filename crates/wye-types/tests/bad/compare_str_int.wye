@@ -1,0 +1,12 @@
+// 期望 8:8 两边要是同一种值
+check t() -> Finding
+    total
+{
+    let Some(uid) = "a:0".split(":").nth(1) else {
+        return Finding::pass();
+    };
+    if uid == 0 {
+        return Finding::pass();
+    }
+    Finding::pass()
+}

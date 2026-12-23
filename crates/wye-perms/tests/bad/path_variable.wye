@@ -1,0 +1,13 @@
+// 期望 6:29 这里是变量 `p`
+check t() -> Finding
+    reads "/etc/shadow"
+{
+    let p = "/etc/shadow";
+    let Ok(text) = fs::read(p, max: 1K) else {
+        return Finding::skipped("读不了");
+    };
+    if text.is_empty() {
+        return Finding::hit("空的");
+    }
+    Finding::pass()
+}

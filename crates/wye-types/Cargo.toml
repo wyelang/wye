@@ -1,0 +1,12 @@
+[package]
+name = "wye-types"
+description = "Wye 前端的第二层：类型检查，并把语法树变成名字和类型都写明了的核心表示。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wye-syntax = { path = "../wye-syntax" }
+wye-core = { path = "../wye-core" }

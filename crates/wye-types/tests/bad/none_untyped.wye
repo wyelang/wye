@@ -1,0 +1,7 @@
+// 期望 5:20 哪一种 Option
+check t() -> Finding
+    total
+{
+    let mut best = None;
+    Finding::pass()
+}

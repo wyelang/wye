@@ -1,0 +1,22 @@
+[package]
+name = "chitin"
+description = "几丁：节点上的检查器。收下一个 Wye 程序包，把它的类型、权限、终止、预算重新核对一遍。不依赖前端的任何代码。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wye-core = { path = "../wye-core" }
+
+# 只有测试才用前端：拿它造程序，看几丁是不是独立得出同样的结论。
+[dev-dependencies]
+wye-syntax = { path = "../wye-syntax" }
+wye-types = { path = "../wye-types" }
+wye-perms = { path = "../wye-perms" }
+wye-bounds = { path = "../wye-bounds" }
+
+# 几丁的可信基：一行 unsafe 都不许有。
+[lints.rust]
+unsafe_code = "forbid"

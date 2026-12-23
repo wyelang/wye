@@ -1,0 +1,7 @@
+// 期望 5:13 不认识 `Maybe`
+check t() -> Finding
+    total
+{
+    let x = Maybe(1);
+    Finding::pass()
+}

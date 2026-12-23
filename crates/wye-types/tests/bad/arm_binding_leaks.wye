@@ -1,0 +1,18 @@
+// 期望 12:16 没有 `n` 这个变量
+check t() -> Finding
+    total
+{
+    match "7".parse_int() {
+        Some(n) => {
+            if n > 1 {
+                return Finding::pass();
+            }
+        }
+        None => {
+            if n > 1 {
+                return Finding::pass();
+            }
+        }
+    }
+    Finding::pass()
+}

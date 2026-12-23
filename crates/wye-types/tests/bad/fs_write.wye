@@ -1,0 +1,7 @@
+// 期望 5:5 检查不能改动任何文件
+check t() -> Finding
+    total
+{
+    fs::write("/etc/motd", "x");
+    Finding::pass()
+}

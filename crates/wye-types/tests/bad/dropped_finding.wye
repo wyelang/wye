@@ -1,0 +1,9 @@
+// 期望 6:9 return
+check t() -> Finding
+    total
+{
+    if fs::exists("/etc/x") {
+        Finding::hit("存在");
+    }
+    Finding::pass()
+}

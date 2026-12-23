@@ -1,0 +1,29 @@
+[package]
+name = "chitin-run"
+description = "解释器：执行几丁放行的 Wye 程序，照价目表数步数，到预算就停。附节点上用的命令行 chitin。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "chitin_run"
+
+[[bin]]
+name = "chitin"
+path = "src/main.rs"
+
+[dependencies]
+wye-core = { path = "../wye-core" }
+chitin = { path = "../chitin" }
+
+[dev-dependencies]
+wye-syntax = { path = "../wye-syntax" }
+wye-types = { path = "../wye-types" }
+wye-perms = { path = "../wye-perms" }
+wye-bounds = { path = "../wye-bounds" }
+
+# 只有 linux.rs 里打开句柄那一处例外，写明了为什么。
+[lints.rust]
+unsafe_code = "deny"

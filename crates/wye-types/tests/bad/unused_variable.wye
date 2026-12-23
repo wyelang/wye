@@ -1,0 +1,7 @@
+// 期望 5:9 从来没有用过
+check t() -> Finding
+    total
+{
+    let n = 3;
+    Finding::pass()
+}

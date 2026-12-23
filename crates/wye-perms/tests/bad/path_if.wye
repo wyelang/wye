@@ -1,0 +1,10 @@
+// 期望 6:19 在每个分支里各写一次调用
+check t() -> Finding
+    stats "/etc/a", "/etc/b", "/etc/c"
+{
+    let deep = fs::exists("/etc/a");
+    if fs::exists(if deep { "/etc/b" } else { "/etc/c" }) {
+        return Finding::hit("有");
+    }
+    Finding::pass()
+}

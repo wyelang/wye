@@ -1,0 +1,12 @@
+// 期望 7:13 模式却是
+check t() -> Finding
+    total
+{
+    for l in host::listeners() {
+        match l.port {
+            Some(p) => return Finding::pass(),
+            _ => {}
+        }
+    }
+    Finding::pass()
+}

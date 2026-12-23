@@ -1,0 +1,20 @@
+// 期望 15:25 超过了 8 种
+check t() -> Finding
+    sees ports
+{
+    for l in host::listeners() {
+        match l.port {
+            1 => return Finding::hit("第 1 种"),
+            2 => return Finding::hit("第 2 种"),
+            3 => return Finding::hit("第 3 种"),
+            4 => return Finding::hit("第 4 种"),
+            5 => return Finding::hit("第 5 种"),
+            6 => return Finding::hit("第 6 种"),
+            7 => return Finding::hit("第 7 种"),
+            8 => return Finding::hit("第 8 种"),
+            9 => return Finding::hit("第 9 种"),
+            _ => {}
+        }
+    }
+    Finding::hit("第 1 种")
+}

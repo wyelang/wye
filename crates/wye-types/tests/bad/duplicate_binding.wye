@@ -1,0 +1,9 @@
+// 期望 5:18 出现了两次
+check t() -> Finding
+    total
+{
+    let Some((a, a)) = "a:b".split_once(":") else {
+        return Finding::pass();
+    };
+    Finding::pass()
+}

@@ -1,0 +1,11 @@
+// 期望 6:5 只能用在 Int 上
+check t() -> Finding
+    total
+{
+    let mut s = "a";
+    s += "b";
+    if s.is_empty() {
+        return Finding::pass();
+    }
+    Finding::pass()
+}

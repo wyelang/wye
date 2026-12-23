@@ -1,0 +1,12 @@
+// 期望 4:12 最坏要 69 步，契约只给了 68 步
+check t() -> Finding
+    stats "/etc/ld.so.preload"
+    budget steps 68
+    total
+{
+    if fs::exists("/etc/ld.so.preload") {
+        Finding::hit("存在")
+    } else {
+        Finding::pass()
+    }
+}

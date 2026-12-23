@@ -1,0 +1,11 @@
+// 期望 6:9 带 if 条件的那几支不算数
+check t() -> Finding
+    total
+{
+    for l in host::listeners() {
+        match l.port {
+            p if p < 1024 => return Finding::pass(),
+        }
+    }
+    Finding::pass()
+}

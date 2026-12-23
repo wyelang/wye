@@ -1,0 +1,6 @@
+// 期望 2:7 契约里没有写步数预算
+check t() -> Finding
+    total
+{
+    Finding::pass()
+}

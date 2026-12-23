@@ -1,0 +1,6 @@
+// 期望 5:5 最后要给出一个 Finding
+check t() -> Finding
+    total
+{
+    fs::exists("/etc/x")
+}

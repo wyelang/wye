@@ -1,0 +1,10 @@
+// 期望 6:19 这里是算出来的值
+check t() -> Finding
+    stats "/etc/a"
+{
+    let n = 1;
+    if fs::exists(match n { _ => "/etc/a" }) {
+        return Finding::hit("有");
+    }
+    Finding::pass()
+}

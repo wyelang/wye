@@ -1,0 +1,14 @@
+// 期望 10:33 读到的内容不会出现在结论里
+check t() -> Finding
+    reads "/etc/shadow"
+{
+    let Ok(text) = fs::read("/etc/shadow", max: 1K) else {
+        return Finding::skipped("读不了");
+    };
+    for line in text.lines() {
+        if line.starts_with("root:") {
+            return Finding::hit(line);
+        }
+    }
+    Finding::pass()
+}

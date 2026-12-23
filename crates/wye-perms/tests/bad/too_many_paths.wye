@@ -1,0 +1,33 @@
+// 期望 3:99 最多 8 个
+check t() -> Finding
+    stats "/etc/f0", "/etc/f1", "/etc/f2", "/etc/f3", "/etc/f4", "/etc/f5", "/etc/f6", "/etc/f7", "/etc/f8"
+{
+    if fs::exists("/etc/f0") {
+        return Finding::hit("有");
+    }
+    if fs::exists("/etc/f1") {
+        return Finding::hit("有");
+    }
+    if fs::exists("/etc/f2") {
+        return Finding::hit("有");
+    }
+    if fs::exists("/etc/f3") {
+        return Finding::hit("有");
+    }
+    if fs::exists("/etc/f4") {
+        return Finding::hit("有");
+    }
+    if fs::exists("/etc/f5") {
+        return Finding::hit("有");
+    }
+    if fs::exists("/etc/f6") {
+        return Finding::hit("有");
+    }
+    if fs::exists("/etc/f7") {
+        return Finding::hit("有");
+    }
+    if fs::exists("/etc/f8") {
+        return Finding::hit("有");
+    }
+    Finding::pass()
+}

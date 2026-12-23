@@ -1,0 +1,21 @@
+[package]
+name = "wye-rust"
+description = "把几丁放行的探针写成 Rust，好编进别的程序里。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wye-core = { path = "../wye-core" }
+chitin = { path = "../chitin" }
+
+[dev-dependencies]
+wye-syntax = { path = "../wye-syntax" }
+wye-types = { path = "../wye-types" }
+wye-bounds = { path = "../wye-bounds" }
+chitin-run = { path = "../chitin-run" }
+
+[lints.rust]
+unsafe_code = "forbid"

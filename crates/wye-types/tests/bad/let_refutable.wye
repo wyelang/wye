@@ -1,0 +1,10 @@
+// 期望 5:9 不一定对得上
+check t() -> Finding
+    total
+{
+    let Some(rest) = "ab".strip_prefix("a");
+    if rest.is_empty() {
+        return Finding::pass();
+    }
+    Finding::pass()
+}

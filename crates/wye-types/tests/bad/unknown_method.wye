@@ -1,0 +1,9 @@
+// 期望 5:14 能用的方法
+check t() -> Finding
+    total
+{
+    if "abc".len() > 1 {
+        return Finding::pass();
+    }
+    Finding::pass()
+}

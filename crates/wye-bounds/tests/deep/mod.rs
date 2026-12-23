@@ -1,0 +1,57 @@
+//! 嵌套到上限的程序，20 种写法。前端和几丁、解释器的栈测试共用。
+
+const PASS: &str = "Finding::pass()";
+
+pub fn shape(name: &str, n: usize) -> String {
+    let body = match name {
+        "paren" => format!("let a = {}1{}; if a > 0 {{ }} {PASS}", "(".repeat(n), ")".repeat(n)),
+        "block" => format!("{}{} {PASS}", "{".repeat(n), "}".repeat(n)),
+        "not" => format!("let a = {}true; if a {{ }} {PASS}", "!".repeat(n)),
+        "chain" => format!("let a = \"x\"{}; if a.is_empty() {{ }} {PASS}", ".trim()".repeat(n)),
+        "sum" => format!("let a = 1{}; if a > 0 {{ }} {PASS}", " + 1".repeat(n)),
+        "type" => format!("let a: {}Int{} = None; match a {{ None => {PASS}, _ => {PASS} }}", "Option<".repeat(n), ">".repeat(n)),
+        "some" => format!("let a = {}1{}; match a {{ {}_{} => {PASS}, _ => {PASS} }}", "Some(".repeat(n), ")".repeat(n), "Some(".repeat(n), ")".repeat(n)),
+        // 漏了情况的 match：穷尽检查要一层层钻进去，再把漏掉的那个值拼出来。
+        "gap" => format!("let a = {}1{}; match a {{ {}1{} => {PASS} }}", "Some(".repeat(n), ")".repeat(n), "Some(".repeat(n), ")".repeat(n)),
+        "tuple" => format!("let a = {}1{}; let {}_{} = a; {PASS}", "(".repeat(n), ", 1)".repeat(n), "(".repeat(n), ", _)".repeat(n)),
+        "if" => format!("{}{} {PASS}", "if true { ".repeat(n), "}".repeat(n)),
+        "ifelse" => format!("let a = {}1{}; if a > 0 {{ }} {PASS}", "if true { 0 } else { ".repeat(n), "}".repeat(n)),
+        "match" => format!("{}{PASS}{}", "match 1 { _ => ".repeat(n), " }".repeat(n)),
+        "for" => format!("{}{} {PASS}", "for _ in 0..1 { ".repeat(n), "}".repeat(n)),
+        "letelse" => format!("{}return {PASS};{} }}; {PASS}", "let Some(_) = \"7\".parse_int() else { ".repeat(n), format!(" }}; return {PASS};").repeat(n - 1)),
+        // 各种嵌套混在一起，每一层都走最长的那条路。
+        "mixed" => format!("let a = {}1{}; if a > 0 {{ }} {PASS}", "(match !(1 > 0) { _ => { if true { 0 } else { -(".repeat(n), ") } } })".repeat(n)),
+        // 一层套一层的调用，最里面碰一次系统：权限检查要一路走到底才找得到它。
+        "call" => format!("let a = {}fs::exists(\"/etc/shadow\"){}; match a {{ None => {PASS}, _ => {PASS} }}", "Some(".repeat(n), ")".repeat(n)),
+        // 一行里再切、切出来的再切：预算那一层要一层层把账摊回去。空的文字最多切出一段，所以步数不会爆。
+        "lines" => {
+            let open: String = (0..n).map(|i| format!("for a{} in a{i}.lines() {{ ", i + 1)).collect();
+            format!("let a0 = \"\"; {open}if a{n}.is_empty() {{ }} {} {PASS}", "}".repeat(n))
+        }
+        // 条件里一层套一层的“非”：预算那一层要钻进去看它限制了哪个变量。
+        "cond" => format!("let a = 1; if {}(a > 0) {{ }} {PASS}", "!".repeat(n)),
+        // 一层套一层的判断，每一层都把同一个变量再收窄一次。
+        "narrow" => format!("let a = 1; {}{} {PASS}", "if a > 0 { ".repeat(n), "}".repeat(n)),
+        // 一行包一层：语法上不深，类型却一直深到上限（64 层）。顺着类型往里走的递归都在这里量。
+        "lets" => format!("let a0 = 1; {}match a{n} {{ _ => {PASS} }}", (1..=n).map(|i| format!("let a{i} = Some(a{}); ", i - 1)).collect::<String>()),
+        other => panic!("{other}"),
+    };
+    let grants = if name == "call" { "stats \"/etc/shadow\" " } else { "" };
+    format!("check t() -> Finding {grants}budget steps 100_000 total {{ {body} }}")
+}
+
+pub const SHAPES: [&str; 20] = ["lets", "paren", "block", "not", "chain", "sum", "type", "some", "gap", "tuple", "if", "ifelse", "match", "for", "letelse", "mixed", "call", "lines", "cond", "narrow"];
+
+/// 这种形状最深能写到几层（再深就被“太深了”拒掉）。
+pub fn deepest(name: &str) -> usize {
+    // 这一种不是被语法的嵌套上限拦住的，是被类型的层数上限拦住的：a63 的类型是 64 层。
+    if name == "lets" {
+        assert!(wye_types::check_source(&shape(name, wye_core::ty::MAX_TY_DEPTH)).unwrap_err().msg.contains("类型太大了"));
+        return wye_core::ty::MAX_TY_DEPTH - 1;
+    }
+    let too_deep = |n: usize| matches!(wye_syntax::parse(&shape(name, n)), Err(d) if d.msg.contains("太深了"));
+    assert!(too_deep(70), "{name}: 70 层居然没有被拒");
+    let deepest = (1..70).rev().find(|&n| !too_deep(n)).unwrap();
+    assert!(deepest >= 5, "{name}: 只能写 {deepest} 层");
+    deepest
+}
