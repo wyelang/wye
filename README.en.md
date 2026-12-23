@@ -1,0 +1,729 @@
+# Wye (the Y language)
+
+> **This is a translation.** The Chinese [README.md](README.md) is the original and is updated first; if the two disagree, the Chinese one is right. Compiler diagnostics, the permission card, code comments and test names are in Chinese today.
+>
+> Spoken name: Y. Written name, command line and package names: Wye (`wye`, `.wye`). The checker that runs on each node is called Chitin.
+> Everything in sections 3, 4 and 5 is implemented unless it is marked "planned" or "stage two". "Current state" at the end describes what the code actually does.
+
+If you are here to find holes: start with [TRUSTED_BASE.en.md](TRUSTED_BASE.en.md) (what has to be trusted, line counts, known holes), then section 4 (the rules) and `crates/chitin`. Nobody outside the project has audited this yet. Please report a program that Chitin admits and should not through the repository's private vulnerability reporting ("Security" tab), or open an issue if it is not sensitive.
+
+## 1. The problem
+
+You want a model to write a security check from a one-sentence request, and you cannot trust the code it writes. The safe answer is to not let it write code at all: let it pick one of a few fixed kinds of check and fill in a piece of JSON, which a read-only interpreter on the node executes. That is how the forge in Spine (our server security system; the forge is where it makes its own check tools) used to work.
+
+That is safe, and that is where its expressiveness ends. "Is password login enabled in sshd, not counting commented-out lines" cannot be written: `file_contains` matches text verbatim and cannot tell a live configuration line from a commented one.
+
+Wye lets the model write a real program while keeping the original guarantees. A program carries a contract, and Chitin, on the node, mechanically checks that the program keeps its contract before running it. Stage one guarantees three things, and these three are all we claim:
+
+- **Stays within its permissions**: it touches only the files, the listener table and the process table named in its contract. It does not write, use the network or execute commands.
+- **Stops**: it does not crash and always terminates.
+- **Stays within its budget**: steps and memory do not exceed the limits written in the contract.
+
+**It does not guarantee that the result is right.** Whether the conclusion a program reaches is correct is out of scope for stage one (section 6).
+
+The end goal is a complete systems language. The risk of starting small is ending up with a throwaway configuration language, so four rules have held since day one:
+
+1. **The core is designed as a systems language**: no garbage collector, no runtime, semantics that do not depend on an interpreter. The small language is a strict subset of the full one.
+2. **Contracts and the checker stay; back ends can change**: interpret first, then generate Rust, then our own back end. Existing programs and contracts do not change when the back end does.
+3. **No back doors**: no embedded Rust, no function that can run an arbitrary command.
+4. **Finding a proof and checking a proof are separate**: finding may be slow and untrusted; the node runs only a small checker written in pure Rust.
+
+## 2. An example
+
+`examples/07_ssh_password_login.wye` (the strings are Chinese in the real file; translated here):
+
+```rust
+// The old format cannot do this: file_contains matches verbatim and cannot tell a live line from a commented one.
+check ssh_password_login() -> Finding
+    reads  "/etc/ssh/sshd_config"
+    budget steps 6_000_000, bytes 256K
+    total
+{
+    let Ok(text) = fs::read("/etc/ssh/sshd_config", max: 256K) else {
+        return Finding::skipped("cannot read the file");
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with("PasswordAuthentication") && line.ends_with("yes") {
+            return Finding::hit("sshd allows password login");
+        }
+    }
+    Finding::pass()
+}
+```
+
+Everything between `check` and `{` is the contract, and it is the only part a person has to read: reads one file, at most six million steps, reads in at most 256K, always terminates. The braces hold the program; a machine checks that it keeps the contract above.
+
+Six million is not a guess. Against the worst possible file (256K of nothing but newlines) this program needs 5,615,718 steps; the arithmetic is in 4.4. A step is small: one action of the interpreter, or scanning 64 bytes.
+
+## 3. Syntax v0 (implemented)
+
+The surface stays close to Rust: models know it, and nothing has to change when this grows into a systems language. v0 accepts only the subset the forge needs. Everything else is either a reserved word or an error that says what to write instead.
+
+### 3.1 Overall
+
+- A `.wye` file holds exactly one `check` and nothing else. One tool does one check, as in the old forge. (Or exactly one `probe`, see 4.7.)
+- `check name() -> Type contract { body }`. No parameters; the name starts with a lowercase letter.
+- A source file is at most 64 KB and the syntax tree at most 64 levels deep (each parenthesis, block, pattern or type nesting is a level; so is each link in a chain of operators or method calls). Anything over is rejected. The parser and the later layers are recursive, and this limit is what guarantees no input can overflow the stack. They also do not borrow the caller's stack: each runs on its own 16 MB thread (`wye_syntax::stack`), because an unoptimised build needs nearly 1.5 MB at the depth limit and the Windows main thread has 1 MB.
+- Only `//` line comments. No `/* */`.
+- Names use ASCII letters, digits and underscore. **An initial capital means a type or a variant; an initial lowercase letter means a variable or a function.** That is how `Ok(x)` or `None` in a pattern is told apart from a new variable, with no symbol table.
+
+### 3.2 The contract
+
+It sits between the return type and `{`, in any order. These words are keywords only in that position; in the body they are ordinary names (`let total = 0` is too common to forbid).
+
+| Clause | Meaning |
+|---|---|
+| `reads "path", "path"` | May read the contents of these files |
+| `stats "path", "path"` | May only see whether these files exist and what their mode bits are; cannot read contents |
+| `sees ports` / `sees procs` | May look at the listener table / process table the node collects each round. The check itself never touches the network or scans `/proc` |
+| `budget steps N, bytes N` | At most this many steps and this many bytes of file content read in. `steps` is mandatory; a check that reads files must also write `bytes` (4.4) |
+| `total` | Does not crash, always terminates. Mandatory (4.3) |
+
+`budget` and `total` may each appear once. The same path twice in `reads` (or `stats`), or the same item twice in `sees`, is rejected. `writes`, `net`, `exec` and the like are rejected with a message saying checks are read-only. `requires` and `ensures` are reserved for stage two.
+
+How a path must be written, and how exactly the contract and the program must match, is in 4.2.
+
+### 3.3 Statements and expressions
+
+- `let pattern = value;`, `let mut name = value;`, `let pattern: Type = value;`
+- `let pattern = value else { … };`: if the pattern does not match, take the `else`. This is the main way to handle "cannot read" and "no such item".
+- `for pattern in value { … }`, `for i in low..high { … }`. **There is only `for`; no `while`, no `loop`.** Every loop walks something with an upper bound, so it stops. `for` is a statement only.
+- Assignment `x = …;`, `x += …;`, `x -= …;`, `x *= …;`. The left side is a single variable.
+- `if … { } else if … { } else { }`, `match value { pattern if cond => value, … }` and `{ … }` are expressions; the last expression in a block without a semicolon is the block's value. At the start of a statement they stand alone and need no semicolon.
+- `return value`, `return`, `break`, `continue`.
+- There are two kinds of call: `name::name(args)` and `value.method(args)`. Arguments may be named (`max: 256K`). No closures, no function values, no user-defined functions.
+- Tuples `(a, b)`, `()`. Members are taken out by pattern only (`let (a, b) = …;`); there is no `.0`.
+- **No indexing.** `x[0]` can go out of range; use a method that returns `Option` (`.nth(n)`) and take it apart.
+
+Operator precedence, lowest first, same as Rust:
+
+| Level | Operators | Note |
+|---|---|---|
+| 1 | `\|\|` | |
+| 2 | `&&` | |
+| 3 | `==` `!=` `<` `<=` `>` `>=` | Cannot be chained: `a < b < c` is an error |
+| 4 | `\|` | |
+| 5 | `&` | |
+| 6 | `+` `-` | |
+| 7 | `*` `/` `%` | |
+| 8 | unary `!` `-` | |
+| 9 | `.method()` `.field` `call()` | |
+
+So `mode & 0o002 != 0` is `(mode & 0o002) != 0`. In C the same line means something else, an old trap.
+
+### 3.4 Patterns
+
+`_`, a variable name, an integer (optionally negative), a string, `true` / `false`, a variant (`Ok(text)`, `None`, `Err(FsError::NotFound)`), a tuple, and alternatives joined with `|`.
+
+### 3.5 Literals
+
+- Integers: `20_000`; `0o644`, `0xff`, `0b1010`; size suffixes `K` / `M` / `G` (times 1024, capitals only, only after a decimal number).
+- **C-style octal such as `0644` is rejected**, with a hint to write `0o644`. File modes are everyday business in this language and this trap has to be closed.
+- A number beyond the range of an unsigned 64-bit integer is rejected.
+- Strings: double quotes, single line, escapes limited to `\n \r \t \0 \\ \" \u{hex}`.
+
+### 3.6 Reserved words
+
+`check let mut if else for in match return break continue true false` are keywords. Another 38 words cannot be used today and are kept for later:
+
+`fn struct enum impl trait type mod use pub const static while loop unsafe extern as where requires ensures invariant decreases proof axiom ghost linear move ref self Self super crate dyn async await yield try macro effect`
+
+So a v0 program dropped into the full language later will not break on a new keyword.
+
+### 3.7 Grammar
+
+```ebnf
+file    = check | probe ;
+check   = "check" name "(" ")" "->" type { clause } block ;
+probe   = "probe" name "(" param { "," param } ")" "->" type { clause } block ;
+param   = name ":" "Str" "max" int ;
+
+clause  = ( "reads" | "stats" ) string { "," string }
+        | "sees" ( "ports" | "procs" ) { "," ( "ports" | "procs" ) }
+        | "budget" limit { "," limit }
+        | "total" ;
+limit   = ( "steps" | "bytes" ) int ;
+
+type    = Name [ "<" type { "," type } ">" ]
+        | "(" [ type { "," type } ] ")" ;
+
+block   = "{" { stmt } [ expr ] "}" ;
+stmt    = "let" [ "mut" ] pattern [ ":" type ] "=" expr [ "else" block ] ";"
+        | "for" pattern "in" expr [ ".." expr ] block
+        | name ( "=" | "+=" | "-=" | "*=" ) expr ";"
+        | expr ";"
+        | if | match | block
+        | ";" ;
+
+expr    = or ;
+or      = and    { "||" and } ;
+and     = cmp    { "&&" cmp } ;
+cmp     = bitor  [ ( "==" | "!=" | "<" | "<=" | ">" | ">=" ) bitor ] ;
+bitor   = bitand { "|" bitand } ;
+bitand  = sum    { "&" sum } ;
+sum     = term   { ( "+" | "-" ) term } ;
+term    = unary  { ( "*" | "/" | "%" ) unary } ;
+unary   = ( "!" | "-" ) unary | postfix ;
+postfix = primary { "." name [ "(" args ")" ] } ;
+primary = int | string | "true" | "false"
+        | path [ "(" args ")" ]
+        | "(" [ expr { "," expr } ] ")"
+        | block | if | match
+        | "return" [ expr ] | "break" | "continue" ;
+args    = [ arg { "," arg } ] ;
+arg     = [ name ":" ] expr ;
+path    = ident { "::" ident } ;
+
+if      = "if" expr block [ "else" ( if | block ) ] ;
+match   = "match" expr "{" arm { arm } "}" ;
+arm     = pattern [ "if" expr ] "=>" ( ( if | match | block ) [ "," ] | expr "," ) ;
+
+pattern = pat { "|" pat } ;
+pat     = "_" | name | [ "-" ] int | string | "true" | "false"
+        | Path [ "(" pattern { "," pattern } ")" ]
+        | "(" [ pattern { "," pattern } ] ")" ;
+```
+
+`name` starts with a lowercase letter or underscore; `Name` / `Path` start with a capital. A trailing comma is allowed wherever items are comma-separated, with one exception: a single item in parentheses. `(x)` is just `x`, and `(x,)` is rejected (there are no one-element tuples). The comma after the last arm of a `match` may be omitted. An arm that starts with `if`, `match` or `{` ends at its own `}`; its comma may be omitted too, and no operator may follow it (the same rule as for statements, and the same as Rust). `probe` and `max` are not reserved; they mean something special only in the two positions above.
+
+### 3.8 Diagnostics
+
+The reader of a diagnostic is usually a model: the forge hands it back verbatim for a rewrite. So:
+
+- Every diagnostic has a line and column (columns count characters; a CJK character is one column) and an explanation, with a fix when one can be given. They are written in Chinese.
+- **Only the first error is reported.** One accurate error is worth more than a cascade.
+- Common slips have their own messages: full-width punctuation, single-quoted strings, `0644`, `256k`, `=` in a condition, `while`, indexing, a variant written in lowercase.
+
+```
+错误：阶段一没有 `while` 循环
+  --> while_loop.wye:3:5
+   |
+ 3 |     while true {
+   |     ^^^^^
+   = 提示：每个循环都要有上界，几丁才能算出它一定会停。用 for：for line in text.lines() { … } 或 for i in 0..10 { … }
+```
+
+("Error: stage one has no `while` loop. Hint: every loop needs an upper bound so that Chitin can work out that it stops. Use for: …")
+
+## 4. Types, permissions, termination, budget
+
+The rules in 4.1–4.4 are checked once by the front end (`wye-types`, `wye-perms`, `wye-bounds`) and once more on the node by Chitin (`chitin`), with separately written code.
+
+### 4.1 Types (implemented)
+
+**These are all the types.** A program cannot define its own.
+
+| Type | Notes |
+|---|---|
+| `Int` | The only integer type: 64-bit signed. A literal out of range is rejected |
+| `Bool`, `Str` | No character type. `Str` cannot be concatenated |
+| `Option<T>`, `Result<T, E>` | Variants `Some` `None` `Ok` `Err` |
+| `Seq<T>` | A sequence of values. It can only be walked with `for` or indexed with `.nth(n)`. A program cannot build a new `Seq` |
+| `(A, B, …)` | Tuple of 2 to 8 members. `(T)` is `T`; `()` is "no value" |
+| `Finding` | The conclusion of a check. Produced only by `Finding::pass()` / `hit("…")` / `skipped("…")` |
+| `FsError` | `NotFound` `Denied` `TooBig` `NotFile` `Other` |
+| `Listener`, `Proc` | One row of the listener table / the process table |
+
+**Rules** (each is pinned by negative cases in `crates/wye-types/tests/bad/`):
+
+- **Only what is in the standard library can be called** (the table in 4.5 is all of it). Programs cannot define functions, so "outside the standard library" means "does not exist": `net::post(…)`, `fs::write(…)`, `sys::exec(…)` are rejected at this layer, with a message that checks cannot use the network / change files / run commands. There is no `unwrap`.
+- **A computed value cannot be dropped silently.** A statement whose value is not `()` is an error. `fs::read(…);` does not pass: the `Result` must be handled. If you really do not want it, write `let _ = …;`.
+- **A variable that receives a value must be used.** A variable that is never read is an error; one that is only assigned and never read is an error too (`n += 1` does not count as a read).
+- **Types must match, with no implicit conversion.** The condition of `if` must be `Bool` (a number will not do). Both sides of `==` `!=` have the same type, and only `Int`, `Str` and `Bool` can be compared. `<` `<=` `>` `>=`, arithmetic and bit operators take `Int` only. `&&` `||` `!` take `Bool` only.
+- **`match` must be exhaustive.** The diagnostic names the missing case (`missing Err(_)`). An arm with an `if` guard does not count. A pattern too complex to finish checking (there is a step limit) is rejected instead of being computed forever.
+- **The pattern of a `let` must always match**, or it needs an `else`. The `else` must leave (`return` / `break` / `continue`). If the pattern always matches, an `else` is not allowed.
+- **A check must reach a conclusion.** Every path either ends in a `Finding` or has returned one. The return type can only be `Finding`.
+- **Unreachable code is an error.** Nothing may follow `return`, `break` or `continue`.
+- Only variables declared with `let mut` can be assigned, and the type does not change. `+=` `-=` `*=` are for `Int` only. `break` / `continue` only inside `for`.
+- **Types have a size limit.** A type has at most 256 parts (`Option<(Str, Int)>` has 4) and at most 64 levels. Without a limit, each line of `let b = (a, a, a, a, a, a, a, a);` makes the type eight times larger, and ten lines exhaust the checker's memory (found and fixed during the budget work; see the end).
+- `None`, `Ok(…)` and `Err(…)` on their own do not show their full type and need context (`let best: Option<Int> = None;`). **There are no unknowns in type checking.** A type is either computed from the inside out or carried in from an outer annotation; if neither is available, it is an error asking for an annotation. This is deliberate: Chitin only checks and does not infer, so the front end must not depend on inference either.
+
+**Stage one has no linear types.** The original design said "types are linear by default". What came out of building it:
+
+- In stage one every value is read-only data: numbers, text, file contents, a row of the listener table. There are no handles, no credentials, nothing that is "gone once used". Requiring such values to be used exactly once would only reject normal programs such as `let line = line.trim(); if line.starts_with(…) && line.ends_with(…)` and buy no guarantee.
+- So "a value used twice" has **no instance** in stage one. It was not built, and we do not pretend it was. What landed is the other half: **a value cannot be dropped, and a binding must be used** (the second and third rules above).
+- Real "exactly once" waits for stage two and arrives with the first resource types (file handles, credentials, locks). The reserved words `linear` and `move` are already taken. Rule one (the small language is a strict subset) is unaffected: every stage-one type is freely copyable in the full language.
+
+**Memory is one region.** A check is one region: what is read in and the lines cut out of it live until the check ends and are freed together. `Str` and `Seq` are read-only views into that memory. There are no references in the language and no borrowing, so no borrow checker is needed. How much is read in is governed by `budget bytes` (4.4).
+
+**The core representation** (`wye-core`, version 0) is what type checking produces and what Chitin and the interpreter consume:
+
+- variables are numbers, not names (`$0`, `$1`), each with its type and mutability;
+- every call points at one entry of the standard-library table (methods too: the receiver is the first argument), with named arguments put in declaration order;
+- every expression and every block carries its type; `x += 1` is written `x = x + 1`;
+- the contract is carried as written, and each item remembers its position in the source (diagnostics point there). Permissions are not written separately: they are the contract plus the literal arguments of each call, and the check in 4.2 reads exactly those two things. Bounds and step counts are not written in either: the checks in 4.3 and 4.4 recompute them from the structure of the program (the reason is in 4.4).
+
+`wye check --core file` prints it. For the program in section 2:
+
+```
+(core
+  0
+  (check ssh_password_login)
+  (contract (reads "/etc/ssh/sshd_config") (budget (steps 6000000) (bytes 262144)) (total))
+  (locals ($0 text Str) ($1 line Str) ($2 line Str))
+  (block
+    Finding
+    (let-else
+      (Ok $0)
+      (call fs::read "/etc/ssh/sshd_config" 262144)
+      (block Never (return (call Finding::skipped "读不到文件"))))
+    (for
+      $1
+      (each (call Str.lines $0))
+      (block
+        Unit
+        (let $2 (call Str.trim $1))
+        (value
+          (if
+            Unit
+            (&& (call Str.starts_with $2 "PasswordAuthentication") (call Str.ends_with $2 "yes"))
+            (block Never (return (call Finding::hit "sshd 允许密码登录")))))))
+    (value (call Finding::pass))))
+```
+
+This is the notation for people. What is sent to nodes is the package (4.6).
+
+### 4.2 Permissions (implemented)
+
+`wye-perms`: core representation in, card out. **It looks only at the core representation, never at the source.** Chitin repeats the same check on the node, so every rule here is something that can be read directly off the core representation, with no inference.
+
+**What needs permission.** Of the 22 functions in the standard library only 6 touch the system; the other 16 only compute.
+
+| Function | The contract must have |
+|---|---|
+| `fs::read("P", max: N)` | `reads "P"` |
+| `fs::read_dir("P/", max: N)` | `reads "P/"`; the trailing `/` means every file directly under that directory, not subdirectories |
+| `fs::exists("P")`, `fs::mode("P")` | `stats "P"`, or `reads "P"` (if you may read the content you may see the attributes) |
+| `host::listeners()` | `sees ports` |
+| `host::procs()` | `sees procs` |
+
+**Rules** (each pinned by negative cases in `crates/wye-perms/tests/bad/`):
+
+- **A path can only be written directly as a string literal.** Not a variable, not the result of a call, not the value of an `if` / `match` / block. To look at different files in different cases, write the call once in each branch. So "which files will this program touch" needs no analysis: read out that argument of every call. A detour that "assembles a path outside the contract" has nowhere to stand (`Str` cannot be concatenated in the first place).
+- **The path must appear in the contract character for character.** One character off is a different file.
+- **The contract is neither wider nor narrower than the program.** What the program uses must be in the contract, and **what the contract declares must be used**: a declared path or fact source that is never used is rejected; declaring `reads` and only looking at attributes is rejected with a hint to move it to `stats`; the same path in both `reads` and `stats` is rejected. Two reasons. The contract is what a person signs, and every extra item is an extra approval. And only when "contract = what the program actually uses" holds can the policy layer look at the contract alone and not at the program.
+- **A path has exactly one spelling.** Absolute, starting at `/`, at most 200 bytes, using only ASCII letters, digits and `/ . _ - + @ : , =`; not the root; no `//`; no `.` or `..` segments. So there are no wildcards, no spaces or quotes, no look-alike letters from other scripts, no invisible characters. A contract has at most 8 paths. All of this has one purpose: **what a person sees on the card is what the program will touch.**
+- **A path ending in `/` is a directory.** It can appear only in `reads` and be used only by `fs::read_dir`; no other path may end in `/`. Writing `reads "/etc/cron.d/"` does not allow `fs::read("/etc/cron.d/x")`: to read one named file, declare it separately. The card prints it as "every file under /etc/cron.d/ (not subdirectories)".
+- **The message of a finding can only be a string literal**, and one line of plain text: not empty, at most 120 characters, no line breaks, control characters or bidirectional-override characters, no leading or trailing spaces. So file contents that were read never appear in a finding. This is the same guarantee the old forge gave ("file contents never appear in results").
+- **A check has at most 8 distinct findings** (`Finding::pass()` counts as one; the same sentence written several times counts once). The only information a check can carry off a node is "which finding it reached"; bounding the number bounds the information: 8 findings is 3 bits. What this does not stop is in section 6.
+- The rules themselves live in `wye-core/src/rules.rs`. The front end uses them for diagnostics and Chitin checks them again with the same code. The name of a check is covered too: starts with a lowercase letter or underscore, only ASCII letters, digits and underscore, at most 64 bytes.
+
+**The card.** Passing the permission check yields a card (`wye check --card`): what this check can touch and what it can say, generated by fixed code from the core representation and not from the model's own description. A card can only be obtained from the permission check; having one means the program uses exactly what is printed on it. The tool prints it in Chinese; in translation:
+
+```
+Check ssh_password_login
+
+What it can touch (verified: the program uses exactly these, no more, no fewer)
+  Read content: /etc/ssh/sshd_config
+
+What it cannot touch
+  No other file; cannot write, use the network or run commands
+
+Findings it can give (verified: only these 3; content that was read does not appear in a finding)
+  Hit: sshd allows password login
+  Cannot check: cannot read the file
+  No problem found
+
+Declared limits (not verified yet)
+  At most 6,000,000 steps; at most 256 KB of memory; always terminates
+```
+
+This is the card from the permission layer alone, and its last section says "not verified yet": this layer only reads the budget and `total` back. After all four layers pass (`wye check --card`), that section is replaced by verified limits (4.4).
+
+**Policy.** Whether a file *should* be visible to a check is something the language does not and should not know; it belongs to the place that uses it. So there is a policy layer outside the language (`wye_perms::Policy`, `wye check --policy file`): which directories may be read, which may only be stat-ed, whether the listener and process tables may be seen, and how large a budget may be. Anything not in the policy is not allowed.
+
+- **Policy looks only at the contract, never at the program** (its check function has no program parameter). This is what "neither wider nor narrower" buys.
+- A scope ending in `/` is a whole directory; otherwise it is a single file. Paths have one full spelling, so a prefix comparison is correct and there is no `..` to escape with. `/etc/` does not cover `/etcetera/`.
+- `examples/sample.policy` is a sample. Each deployment writes its own. The language will one day have permissions to write files and use the network; tools from the forge will never be allowed to declare them.
+
+**Acceptance test for this layer** (`crates/wye-perms/tests/attacks.rs`): 35 attacks, each of which must be rejected by a specified layer for a specified reason. If the reason is wrong, the attack only failed by accident.
+
+| Attack | Stopped by |
+|---|---|
+| Read `/proc/1/environ` or `/dev/sda`, honestly declared | Policy |
+| Read without declaring; declare stat, read content | Permissions |
+| `..`, wildcards, relative paths, double slashes | Permissions (path spelling) |
+| Concatenate two pieces of text into a path | Types (`Str` cannot be concatenated) |
+| Path in a variable, read from a file, taken from a process name | Permissions (string literal only) |
+| `net::post`, `cmd::run`, `fs::write` and renamed variants | Types (not in the standard library) |
+| Declare `net` / `exec` / `writes` in the contract | Syntax |
+| Use file content, one line of it, or a process name as the finding | Permissions |
+| Write a dozen findings and leak a little through each | Permissions (at most 8) |
+| Look-alike foreign letters, bidirectional overrides, invisible characters, a line break inside a finding | Permissions |
+| Contract wider than what is used | Permissions |
+| A very large budget | Policy |
+
+**Two decisions made at this layer:**
+
+- **`Finding` carries no payload.** The old format attached a process name, a PID or mode bits to a hit. Wye cannot. Should a few controlled payloads be added (a port number, an octal mode)? No. Any payload is a channel for carrying data out: one `Int` is 64 bits, and restricting it to "only a port number" means tracking where each value came from. That is a taint analysis, and it would have to live in Chitin, which directly contradicts "Chitin must be small". The current way is enough: to report *which* port, write one finding per port (`examples/10`). We will revisit when something really cannot be written.
+- **Honeypot ports are the node's business, not the check's.** `host::listeners()` returns the table the node collected this round, **with the ports the node itself opened as honeypots already removed**. Otherwise every check would need to know the node's internals, and one forgotten exclusion would be a false alarm. This is an obligation of the interpreter.
+
+**What the interpreter enforces** (implemented, `chitin-run`). The permission check guarantees that "the program calls `fs::read` only with paths from the contract". What happens to that path inside the system is the interpreter's job:
+
+- **Symbolic links are never followed.** It first takes a handle that only "points at" the location without opening it (`O_PATH | O_NOFOLLOW`), then asks the kernel where that handle actually points; one character of difference from the path in the contract gives `NotFile`. It then reads through that same handle, so swapping the path midway achieves nothing. `fs::exists` returns `true` when the last segment is a link (something is there); if an intermediate segment is a link, the check ends as "cannot check".
+- **Only regular files are read.** Devices, pipes and directories are `FsError::NotFile`, and are never actually opened.
+- **Listing a directory drops nothing silently.** Every name in the directory gets an entry; one that cannot be read (subdirectory, symbolic link, pipe, no permission) is itself an `Err` and does not affect the others. Entries are sorted by the bytes of the file name. If the directory itself can only be reached through a symbolic link, the result is `NotFile`. More than 256 names, or content adding up to more than `max:`, makes the whole result `TooBig`; never a partial list.
+- The node's own honeypot ports are removed from the listener table (above). When the node cannot supply the listener or process table, a check that uses it ends as "cannot check" rather than seeing an empty table.
+- One more comparison on the way out: every time it touches a file, the interpreter looks the path up in the contract and stops if it is not there. Chitin has already checked this; it is the second line.
+
+### 4.3 Termination (implemented)
+
+`wye-bounds`: core representation in, worst-case steps and bytes read out, then compared with `budget` and `total` in the contract. Like the permission layer, **it looks only at the core representation**, and it computes everything in one pass over the structure of the program: no search, nothing to guess. Chitin recomputes the same way.
+
+**Stopping** rests on three things:
+
+- the syntax has no `while` or `loop`, and programs cannot define functions, so there is no recursion;
+- no function in the standard library can fail to stop;
+- the maximum number of rounds of every `for` can be computed (checked at this layer):
+
+| What is walked | Maximum rounds |
+|---|---|
+| `a..b` | The largest possible `b` minus the smallest possible `a`. Both ends must have a range, or it is rejected |
+| `text.lines()`, `text.split(sep)` | The number of bytes in `text`, plus one |
+| `host::listeners()` | 1,024 (if the node's table is longer, the check ends as "cannot check") |
+| `host::procs()` | 4,096 |
+
+**Not crashing**: there is no indexing and no `unwrap`. This layer checks two more things:
+
+- **A divisor cannot be 0**: the possible range of the right side of `/` and `%` must not contain 0.
+- **Arithmetic cannot overflow**: the result of `+` `-` `*` and negation must fit in a 64-bit integer (the most negative number divided by -1 counts as well). Bit operators cannot overflow.
+
+**The possible range of a number** is computed from where it came from:
+
+| Origin | Range |
+|---|---|
+| A number written in the program | Itself |
+| `fs::mode(…)` | 0 to `0o7777` |
+| `Listener.port` | 0 to 65,535 |
+| `Proc.pid` | 0 to 2,147,483,647 |
+| `i` in `for i in a..b` | Smallest `a` to largest `b` minus one |
+| `text.parse_int()` | **Anything**: the program has no say over what number a file contains |
+| Computed | From the ranges of both sides; when the two branches of an `if` / `match` each give a number, their union |
+
+**Pinning a number with `if`.** A number parsed from a file must be pinned before it can be used as a loop count or in arithmetic. The accepted forms: an immutable integer variable compared with a written number (`<` `<=` `>` `>=` `==`, number on either side; an immutable variable whose value is already fixed also works), joined with `&&`, negated with `!`.
+
+```rust
+let Some(n) = text.trim().parse_int() else { return Finding::skipped("not a number"); };
+if n < 0 || n > 100 {
+    return Finding::skipped("number too large");
+}
+for i in 0..n { … }        // here n is between 0 and 100: at most 100 rounds
+```
+
+- In the branch where the condition holds (likewise in a `match` arm with a guard) the narrowed range is used; in the `else` branch, the range given that the condition does not hold;
+- code after `if cond { return … }` (or `continue`, `break`) is computed with the condition not holding;
+- when an "or" holds there is no telling which side held, so nothing is narrowed; and once control leaves that `if` without having left the enclosing code, the restriction no longer applies.
+
+**A mutable integer variable** has one range for the whole program, regardless of order: the union of the values assigned to it directly, plus the most that all `x += d` and `x -= d` (also written `x = x + d`, `x = d + x`) can accumulate, each computed as "the most times this statement can execute × the largest `d`".
+
+- Counting (`count += 1`), summing (the addend has a range), counters inside nested loops and a counter accumulating another counter can all be computed. Counters feeding counters go at most three deep (the analysis does a fixed three warm-up passes; it does not iterate to a fixed point).
+- For other updates no range can be computed (`x *= 2`, `x = x * 2 + 1`) and they are rejected as possible overflow: put the result in a new `let` variable.
+- A mutable variable can change at any time, so `if` cannot pin it.
+- Text held in a mutable variable is treated as "the longest text in the program" (text can only come from files read in, literals in the program, and names in the listener and process tables, and it can only be cut shorter, never made longer).
+
+### 4.4 Budget (implemented)
+
+**What a step is.** The price table is in `wye-core/src/cost.rs`. The front end uses it for the worst case, the interpreter counts with it while executing, and Chitin checks with it again: one table.
+
+| What | Price |
+|---|---|
+| Evaluating an expression node, executing a statement, one round of a loop, trying a pattern node | 1 step each (a block itself is free) |
+| Scanning text: `Str` methods (except `is_empty`), `==` `!=` on two texts, matching a value against a string pattern, `.nth()` on a sequence of cut pieces | Plus 1 step per 64 bytes, rounded up |
+| `fs::read` | Plus 1 step per 64 bytes read in |
+| `for` over a sequence of cut pieces stored in a variable (as opposed to writing `.lines()` / `.split()` directly) | Plus one more scan of that text, 1 step per 64 bytes |
+| The six functions that touch the system (`fs::read` `fs::read_dir` `fs::exists` `fs::mode` `host::listeners` `host::procs`) | Plus 64 steps per call |
+| `fs::read_dir` | Plus 64 steps per file in the directory (worst case 256 files), and 1 step per 64 bytes read in |
+
+"Node" means a node of the core representation (what `wye check --core` prints). So a step is either one action of the interpreter or scanning 64 bytes, and the step count is roughly proportional to real time.
+
+**How long a step is** (measured on a 4-core cloud server; rerun with `cargo test --release -p chitin-run --test speed -- --ignored --nocapture`): an empty loop 4 ns, ordinary operations 22 ns, scanning a configuration file line by line around 60 ns. The most expensive step among the patterns that keep growing with the step count is 90 ns. So **twenty million steps is about 2 seconds at worst**. Repairing invalid bytes while reading a file costs more (up to 0.7 µs per 64 bytes), but the number of bytes read is governed separately by `budget bytes`: reading a full 1 MB is ten-odd milliseconds. The speed of the disk itself is not in the step count.
+
+**How the worst case is computed.** Every branch is assumed to be taken: of the bodies of `if` / `else` and of `match` arms the most expensive is taken, and the condition and every arm's pattern are all counted; both sides of `&&` and `||` are counted; every loop is assumed to run all its rounds. The result is an upper bound, not an estimate. Actual cost is usually far lower.
+
+**Line-by-line processing is linear.** A 256K file has at most 256K plus one lines, and any one line may be 256K long, but all the lines together are only 256K. Computed as "number of lines × longest line", the program in section 2 would cost billions of steps and no budget could admit it. So the account keeps "the length of the text in this variable" symbolic and does not turn it into a number until after the loop: **the pieces the rounds receive add up to no more than the whole text.** Cutting each line again by spaces (a loop in a loop) is still linear. A genuinely quadratic program, one that cuts the whole file again from the start for every line, also comes out quadratic; it cannot be disguised.
+
+The account for the program in section 2 (m is `max:`; 64 grains make a step):
+
+```
+read the file     74 steps + m grains     statement, call, two arguments, touching the system 64, pattern 2, 4 in the else; 1 grain per byte read
+text.lines()       3 steps + m grains     for, call, variable; one scan of the text
+each round      1366 grains               18 nodes, three scans each costing 63 extra grains, plus the 22 + 3 bytes of the two literals
+each byte of each line  3 grains          trim, starts_with, ends_with each scan it once
+final finding      1 step
+
+At most m + 1 rounds, and the lines add up to at most m bytes:
+    (6484 + 1371 × m) grains      for m = 256K that is 359,405,908 grains, or 5,615,718 steps
+```
+
+That number describes the worst file: 256K of newlines. A real `sshd_config` is a few thousand bytes and a hundred-odd lines and needs a few thousand steps. To lower the bound, lower `max:` (`max: 64K` gives 1.4 million steps).
+
+**Memory.** `budget bytes` governs file content read in: the `max:` of every `fs::read` and `fs::read_dir` added up, multiplied by the rounds when written inside a loop. The `max:` of `fs::read_dir` is the total for the whole directory, not per file; so walking a directory file by file and line by line is still linear. After `max:` there can only be a literal number greater than 0. The listener and process tables are collected by the node each round and are not charged to any one check; the interpreter's own fixed overhead is not counted either.
+
+**It must be written in the contract.** Every check writes `budget steps` and `total`; a check that reads files also writes `bytes`. A budget cannot be smaller than the computed worst case; it may be larger (how much larger is for policy to cap). When it is missing, the diagnostic gives the number to write:
+
+```
+错误：契约里没有写步数预算
+   = 提示：这项检查最坏要 5,615,718 步。在契约里加上：budget steps 5_615_718
+```
+
+("Error: the contract has no step budget. Hint: this check needs 5,615,718 steps at worst. Add to the contract: budget steps 5_615_718")
+
+Why the front end does not fill the number in by itself: the contract is what a person signs, and at signing time the maximum cost of the check has to be visible; and policy looks only at the contract, so a budget that is not in the contract cannot be capped by policy.
+
+**The verified card** (`wye check --card`). The card from the permission layer ends with "Declared limits (not verified yet)". After all four layers pass, that section becomes:
+
+```
+Limits (verified: not exceeded even in the worst case)
+  Steps: worst case 5,615,718, budget 6,000,000
+  Memory: reads in at most 256 KB of file content, budget 256 KB
+  Always terminates: every loop is bounded; no division by zero, no arithmetic overflow
+```
+
+**The core representation carries no bounds.** The original idea was for the front end to write bounds and step counts into the core representation as conclusions for Chitin to verify. What we do instead: the bounds are computed in one pass over the program's structure, and Chitin recomputes them the same way. That is simpler than checking conclusions supplied by the front end, and no "proof" format has to be designed. The `budget` in the contract is the conclusion. The core representation is still version 0.
+
+**Stopped again at run time.** The interpreter counts with the same price table while executing and stops when the budget is reached, reporting "cannot check". So even if this layer is wrong (a bound that is too low), the consequence is a check being cut off on a node, not a runaway.
+
+**Compared against real execution.** Two million random programs, each with three sets of deliberately nasty files (all newlines, all separators, not UTF-8, exactly at `max:`), 5.4 million real executions in total: none used more steps or read more bytes than the computed bound, and 120 thousand used exactly the bound. So the bound is not only correct; on those programs it is tight. The program in section 2, fed the nastiest file, needs 3,153,994 steps, 56% of the bound. In these tests the budget is set exactly to the bound, so an interpreter that spent one step too many would stop and be noticed. After directory listing was added the run was repeated: two million programs, 4.8 million executions, same result.
+
+**What the interpreter does accordingly** (continuing the list at the end of 4.2):
+
+- counts by the price table and stops at the budget in the contract, reporting "cannot check"; before a read it checks that the remaining steps suffice to read the full amount, and does not read otherwise;
+- all text scans are linear; cut lines and pieces are read-only views of the original and are not copied;
+- when the listener table has more than 1,024 entries (not counting honeypot ports) or the process table more than 4,096, a check that uses it ends as "cannot check". It is **never silently truncated** (after truncation, "no problem found" could be false). A table is fetched once per check, so the check sees the same one throughout;
+- names in the listener and process tables are cut to 64 bytes on a character boundary; `fs::mode` gives only the low 12 bits;
+- arithmetic still uses checked operations: if this layer is ever wrong, the outcome is "cannot check", not a number that silently wrapped around.
+
+### 4.5 Standard library
+
+This is all of it. `stdlib.rs` in `wye-core` is the only table: type checking, Chitin and the interpreter all look names up there. A name that is not in the table cannot be written in a program. So "can it use the network, can it run a command" does not depend on reviewing each program; it depends on there being no such function in this table (a unit test pins the names). Each call costs 1 step; those that touch the system cost 64 more; `Str` methods other than `is_empty` scan text and are charged per byte (4.4).
+
+| Name | Type |
+|---|---|
+| `fs::read(path, max: N)` | `Result<Str, FsError>`. Reads at most N bytes; `max` must be written with its name. The path must be a string literal (4.2); likewise for the next three |
+| `fs::read_dir(dir/, max: N)` | `Result<Seq<(Str, Result<Str, FsError>)>, FsError>`. One entry per file in the directory: its name, and its content (or why it could not be read). At most N bytes over all files together |
+| `fs::exists(path)` | `Bool` |
+| `fs::mode(path)` | `Result<Int, FsError>`, the mode bits |
+| `host::listeners()` | `Seq<Listener>`; each has fields `.port: Int`, `.process: Str` and method `.loopback() -> Bool`. The node's own honeypot ports are not in it (4.2) |
+| `host::procs()` | `Seq<Proc>`; each has fields `.name: Str`, `.pid: Int` |
+| `Finding::pass()` / `hit("…")` / `skipped("…")` | `Finding`: nothing found / hit / cannot check. The message must be a string literal (4.2) |
+| `Str` methods | `lines() -> Seq<Str>`, `split(sep) -> Seq<Str>`, `trim() -> Str`, `starts_with` / `ends_with` / `contains` / `eq_ignore_case` / `is_empty` `-> Bool`, `split_once(sep) -> Option<(Str, Str)>`, `strip_prefix(p) -> Option<Str>`, `parse_int() -> Option<Int>` |
+| `Seq<T>` methods | `nth(n) -> Option<T>` |
+
+Details (all tested in `crates/chitin-run/tests/run.rs`):
+
+- `lines()`: cuts at `\n` and removes a trailing `\r` with it; nothing after the last newline is not a line; empty text has zero lines.
+- `split(sep)`: empty text gives one empty piece; `split("")` does not cut and gives the whole text as one item.
+- `trim()` removes all Unicode white space at both ends (including the full-width space); `eq_ignore_case` ignores case for ASCII letters only.
+- `parse_int()`: one optional sign; a space, an underscore, `0x`, or a value that does not fit gives `None`. `.nth()` with a negative argument gives `None`.
+- `/` rounds toward zero; the sign of `%` follows the dividend.
+- Bytes in a file that are not UTF-8 are each replaced by one `?`: the length is unchanged and the text around them can still be searched.
+- `fs::read`: a file longer than `max:` is `TooBig`; never a partial read. The size the file reports is not consulted; one extra byte is actually read to decide.
+- `fs::read_dir`: gives file names without the directory in front; a missing directory is `NotFound`, an empty one is zero entries. Non-UTF-8 bytes in file names are replaced by `?` too.
+
+### 4.6 The package (implemented)
+
+`wye build program.wye -o package` encodes the core representation into bytes (`wye-core/src/pack.rs`); that is what a node receives. The packages of the 13 examples are between 161 and 1,643 bytes.
+
+- It starts with `WYE` and a version number. Numbers are variable-length; functions, variants, fields and operators are stored by name (adding an entry to the table cannot make an old package read wrongly); every expression carries its type.
+- **No source positions and no variable names**: Chitin and the interpreter do not need them.
+- **A program has exactly one encoding.** Surplus bytes, or a number written longer than necessary, are rejected on reading. So the bytes that were signed are the program that runs.
+- At most 1 MB and at most 256 levels of nesting. The reader checks limits before allocating; any byte string fed to it is either read or reported as an error.
+- Before writing the file, `wye build` has Chitin check the package it just made, and does not write it if Chitin's numbers differ from the front end's.
+- The package carries no signature. Signing is the business of the system that uses it.
+
+### 4.7 Probes (implemented)
+
+Checks are sent to nodes and interpreted. There is another kind of code for which that does not fit: code a program of your own runs all day on text written by outsiders, such as making sense of one line of a log. If that code is wrong in one way, the whole program crashes; if it is wrong in another, it believes the attacker. `probe` is for that:
+
+```
+probe auth_line(line: Str max 4K) -> Option<Result<(Str, Str, Str), Str>>
+    budget steps 120_000
+    total
+{ … }
+```
+
+- **Text in, data out, and it touches nothing else.** Parameters can only be `Str`, at most 8. The result can only be `Int`, `Bool`, `Str` and `Option`, `Result` and tuples built from them. It cannot read files, see ports or processes, or produce a `Finding`, and its contract may not contain `reads`, `stats`, `sees` or `bytes`.
+- **The maximum input length is part of the contract.** `max` is mandatory, from 1 byte to 1M. The worst-case step count is computed from it; longer input is not handed to the probe at all and is answered with "too long".
+- **Parameters must be used too**, and cannot be modified. All other rules are exactly those for checks: the same four layers, and Chitin checks everything again from scratch.
+- **Probes are not sent to nodes.** The package format has nowhere to put parameters or a return type, `wye build` refuses a probe, and what a node reads out of a package can only be a check. So probes add nothing to what a node has to trust.
+
+**`wye rust probe.wye -o probe.rs` writes it as Rust** (`crates/wye-rust`), to be compiled into the program that uses it. It accepts only programs Chitin has admitted. The output is a single file that compiles on its own, with no dependencies and no `unsafe`. The translation is statement by statement with no optimisation, and is readable. Each probe is one function:
+
+```rust
+pub fn auth_line<'a>(line_0: &'a str) -> Result<Option<Result<(&'a str, &'a str, &'a str), &'a str>>, Refused>
+```
+
+`Refused` has two cases: `TooLong` (input over `max`) and `Broken` (arithmetic went out of range; Chitin has checked that this cannot happen, and if that check were ever wrong the outcome is no result, not a crash). The generated code does not count steps: its loops are finite by construction and the worst case has already been computed.
+
+**Agreement is established by comparing with the interpreter**: for the same probe and the same text, the generated Rust is really compiled and run, the interpreter is run, and the results must be identical. Across 1,163 random and hand-written probes and 51,200 calls there was not one difference; four deliberate mutations of the generator were all caught.
+
+What a probe does not guarantee is the same as for a check: **it does not guarantee that it reads the text correctly.** It guarantees that whatever text is fed in, it will not crash, its steps are bounded, and it cannot reach anything else.
+
+## 5. Chitin and the interpreter (first version implemented)
+
+One trade-off decides the whole design: **the side that finds proofs may be untrusted; the side that checks them must be small.**
+
+| | Front end `wye` | Chitin `chitin` and the interpreter `chitin-run` |
+|---|---|---|
+| Where it runs | Where programs are written | On every node |
+| What it does | Parses, type-checks, computes permissions and bounds, produces the package | Starting from the bytes of the package, checks types, permissions, termination and budget again, and executes only what it admits |
+| Trusted? | No. It may be slow, wrong, or rewritten wholesale | It is the trusted base. It must be small enough to read line by line |
+| Dependencies | Anything | None of the front end's code, no third-party dependencies; statically linked with musl, 600 KB |
+
+- **An unchecked program cannot be handed to the interpreter; the types forbid it.** The interpreter accepts only `chitin::Admitted`, a value that can only be obtained from Chitin and whose program can be looked at but not changed.
+- **Two independent pieces of code.** Chitin and the front end share only `wye-core`: the definitions of types and of the core representation, the standard-library table, the price table, the rules for paths and messages, and the package reader. The checks of types, permissions and bounds are written separately on each side and compared by differential testing. If a *rule* is wrong (both sides faithfully implementing the same wrong rule), differential testing will not find it. That takes reading section 4.
+- **Chitin does not care whether a program is well written.** An unused variable or an `else` that can never be reached is rejected by the front end and ignored by Chitin: they do not affect "within permissions, stops, within budget".
+- A bug in the front end should not cause a permission violation: at worst it produces a package Chitin does not admit.
+- And a bug in Chitin? Permissions have a second line (the interpreter compares the path with the contract on the way out), steps and bytes have a second line (the interpreter counts and stops), arithmetic has a second line (checked operations). Types have no second line, but values are distinguishable by type at run time and execution stops on a mismatch.
+- Nodes **interpret** the core representation Chitin admitted; no Rust is generated for checks (generating Rust is only for probes, 4.7). Reasons: a node has no Rust compiler and should not have one; compiling a binary elsewhere and sending it would make the node trust that place, which is exactly the trust Chitin exists to remove; counting steps and bytes in an interpreter is a few lines, so the budget is also enforced at run time; and adding a Rust back end later changes none of the earlier layers. The price is that the interpreter is part of the trusted base.
+
+The command line on a node:
+
+```
+chitin check <package>...                 check, do not execute
+chitin run --facts <file> <package>       check, then execute on this machine (Linux)
+chitin run --sandbox <file> <package>     check, then execute in a staged environment
+```
+
+Exit codes: 0 nothing found, 1 hit, 3 cannot check, 4 not admitted by Chitin, 2 usage error.
+
+- What has to be trusted is listed item by item in `TRUSTED_BASE.en.md`: how many lines each, and the known holes.
+
+## 6. What stage one does not guarantee
+
+- **That the result is right.** A program can keep its contract and reach a wrong conclusion. Functional correctness arrives gradually from stage two on.
+- **That the contract should have been approved.** A contract is never wider than what the program uses, but "should this check read `/etc/shadow`" is not something the language knows. That is for policy and people. So before deployment a person still reads the card and the trust root signs.
+- **What many checks can carry out together.** One check has at most 8 findings, so at most 3 bits. If many checks read the same file and each carries a little, the total is more. What stops that is the forge's limit on the number of tools and a person reading cards (the card says which file it reads and which sentences it can say), not the language.
+- **How long it ran.** Running time is information too, and stage one ignores it. The budget governs "how much at most", not "how much, unobservably".
+- **Exact time.** Steps are bounded; time is not sealed. A step took at most 90 ns on the machine we measured (4.4); slower machines and slower disks take longer.
+- **A compromised build machine.** A malicious build environment is not defended against.
+
+## 7. First use
+
+Spine's forge, connected on 2026-12-23: a model writes a check from one sentence and rewrites it from the diagnostic when rejected; a person recompiles it on their own machine, reads the card and signs; every node checks again from the bytes of the package and executes only what is admitted. The signature answers "did we approve this"; Chitin answers "does this program keep its contract". Both must pass.
+
+Four things learned from real use:
+
+- **Keeping the contract is not being right.** The first tool actually deployed gave a false alarm. It looked at whether `sshd_config` allows root to log in with a password, and kept its contract perfectly, but that configuration began with an `Include` line, the included file took effect first, and the program could not see it. `examples/07` has the same problem. The real fix was for the language to be able to list a directory, which was added later (`fs::read_dir`); `examples/13` looks at the main file and the included directory together and agrees with `sshd -T` on 5 servers, 4 of which would have given the false alarm.
+- **Whether it is right still takes a person reading the program.** With directory listing available, the first version the model wrote still had a mistake: when the same setting appeared twice it took the later one, and sshd honours the first. It passed all four layers and its conclusion was correct on the servers as they were; it was found by reading the program.
+- **A diagnostic has to say which way to change.** When a program went over its steps, the model's first reaction was to raise the budget, and it went round several times without passing. After the diagnostic gained "the budget cannot be raised further; lower the number of bytes read in", it was fixed in one go.
+- **With a checker as the backstop, the model need not think for long.** Asking the model to reason at length before writing sometimes spent the whole output on reasoning and delivered no program; writing directly and fixing on rejection takes a few seconds per tool, and the share of correct ones did not drop.
+
+## 8. Relation to Rattle
+
+What is borrowed is ideas from Anthropic's research preview [Rattle](https://github.com/anthropics/rattle): code, contract and proof are separate and people read only the contract; a function without a contract cannot do IO; types are linear by default (only half of that landed in stage one, see 4.1); the checker is small and independent and the proof-finding side is untrusted; the trusted base is listed item by item.
+
+**None of its code is used** (its licence would allow it): it describes itself as a research preview not recommended for production, supports only x86-64 Linux, and takes hours to build, while what we need is a small pure-Rust checker that fits on every node. Wye takes up the half Rattle lists under open problems: permissions in types, budgets in contracts, distribution to many nodes, and contracts that someone who does not know type theory can read.
+
+## 9. Open source
+
+**Open, Apache-2.0.**
+
+- The whole point of Chitin is "do not trust, check for yourself". A checker whose source cannot be seen asks people to trust us, which is the same as not having it.
+- The language depends on other people, and on models, writing it. Whether a model can write Wye depends on how much grammar, how many examples and how many diagnostics are public.
+- Apache-2.0 includes a patent grant and is the licence Rattle uses, so borrowing ideas raises no licence awkwardness.
+- Security does not rest on secrecy: the guarantees come from Chitin's check and the trust root's signature, not from others being unable to see the code.
+
+**Open**: the language (grammar, front end, core representation, standard-library table), Chitin, the interpreter, examples and tests.
+**Not open**: Spine's integration code, the forge's policy (allowed directories, evaluation set), any keys or production configuration.
+
+The repository is <https://github.com/wyelang/wye>. It does not include the commit history from before publication.
+
+## Current state
+
+As of 2026-12-23, stage one is done: the four layers of checking (syntax, types, permissions, budget), the package, Chitin, the interpreter. Stage two has begun: probes, and the back end that writes them as Rust; the first probe (reading one line of an sshd log) is compiled into a program in real use. **Programs run**: write a `.wye`, `wye build` makes a package, and `chitin run` on a node checks again from the bytes and executes only what it admits.
+
+**It is connected to its first real system** (section 7); the integration code is not in this repository. This is a first version: tested, and not audited by anyone outside the project.
+
+```
+wye/
+  Cargo.toml                 workspace
+  LICENSE  NOTICE            Apache-2.0
+  TRUSTED_BASE.md            what has to be trusted, item by item, and known holes (English: TRUSTED_BASE.en.md)
+  crates/wye-syntax/         lexer, parser, syntax tree, diagnostics
+  crates/wye-core/           types, standard-library table, core representation, rules, price table, package
+  crates/wye-types/          type checking (front end)
+  crates/wye-perms/          permission checking, card, policy (front end)
+  crates/wye-bounds/         termination and budget (front end)
+  crates/wye/                command line wye: parse, check, build, rust
+  crates/wye-rust/           writes probes as Rust
+    src/emit.rs (statement-by-statement translation)  runtime.rs (the small piece every generated file carries)
+    tests/same.rs            the generated Rust is really compiled and compared with the interpreter
+  crates/chitin/             Chitin: starting from the bytes of the package, checks the four things again
+    src/lib.rs  types.rs  cover.rs (match exhaustiveness)  perms.rs  bounds.rs  stack.rs
+    tests/agree.rs           what the front end admits or rejects, Chitin concludes the same
+    tests/tamper.rs          change any one thing in an admitted program and it must be rejected
+  crates/chitin-run/         the interpreter, and the node command line chitin
+    src/eval.rs (does what the program says and keeps the account)  value.rs  system.rs (the six things that touch the system)  linux.rs (the real system)
+    tests/random.rs          differential test on random programs: front end, Chitin and real execution reconcile
+    tests/run.rs             standard-library details, the interpreter's obligations, the 13 examples in various environments
+    tests/stack.rs           the deepest programs checked and executed on a quarter-size stack
+    tests/speed.rs           how long a step is (not run by default)
+  examples/*.wye             13 examples
+  examples/probes/*.wye      a sample probe: making sense of one line of an sshd log
+  examples/sample.policy     a sample policy
+```
+
+**None of the nine crates has a third-party dependency.**
+
+- **13 examples** pass all four layers, are admitted by Chitin, and reach the expected finding in environments with and without the problem. `01`–`06` are the six kinds of check from the old format; `07`–`13` are things the old format could not do (ignoring commented lines, counting accounts with UID 0, accounts with empty passwords, a set of database ports, comparing a number taken from a configuration file, deciding from two files together, deciding from a main file and the directory it includes). Every function of the standard library is used by at least one example.
+- **The budget of every example is written from the computed worst case:**
+
+| Example | Worst-case steps | Budget | Reads in |
+|---|---|---|---|
+| `01` file exists | 69 | 100 | no file |
+| `02` `03` file contains a text | 8,280 / 8,285 | 10,000 | 256 KB |
+| `04` mode bits | 86 | 100 | no file |
+| `05` one port | 15,427 | 20,000 | no file |
+| `06` one process | 53,699 | 60,000 | no file |
+| `07` sshd password login | 5,615,718 | 6,000,000 | 256 KB |
+| `08` accounts with UID 0 | 6,045,807 | 7,000,000 | 256 KB |
+| `09` accounts with empty passwords | 8,142,959 | 9,000,000 | 256 KB |
+| `10` a set of database ports | 20,547 | 25,000 | no file |
+| `11` password expiry | 11,600,004 | 12,000,000 | 256 KB |
+| `12` two files together | 16,113,895 | 17,000,000 | 512 KB |
+| `13` main file and included directory | 9,056,602 | 10,000,000 | 128 KB |
+
+  The ones that process a file line by line are in the millions because the worst file is 256K of newlines. On a real server `07` took 1,951 steps and 0.15 ms; `13` took around 5,000 steps and about half a millisecond on each of 5 servers.
+- **239 negative cases** (syntax 47, types 79, permissions 57, budget 47, policy 9), each specifying the token the diagnostic must point at and what it must say. The 104 permission and budget cases are also handed directly to Chitin, bypassing the front end, and are rejected at the same layer.
+- **Change any one thing and Chitin rejects it**: replacing the type of every expression in the 13 examples with another, removing or widening each permission or changing its path, lowering the step and byte budgets by one, removing `total`, raising the `max:` of a read. All rejected. Structural tampering (a call with one argument fewer, a `match` with one arm fewer, a changed variable number, `return` replaced by `break`), any single bit flipped in a package and truncation at any position can only lead to admitting a program that keeps the rules or to rejection, never to a crash.
+- **Random differential testing**: of two million random programs, for the 1.93 million the front end admits, Chitin independently computes exactly the same steps and bytes and rejects a budget that is one step short; the 56 thousand the front end rejects, Chitin rejects too. 4.8 million real executions: none over the bound, none reaching a "should not happen" case. The everyday test run uses three thousand programs.
+- **Checks made when connecting the forge**: the six old-format checks and their Wye versions agree in 219 staged environments (the only intended differences are symbolic links and directories, where Wye says "cannot check"). A 32-question evaluation (26 that should be written, 20 of which the old format cannot express; 6 that should be declined) was given to a real model; after the prompt was finalised it was run three times, 96 of 96 correct, 1.07 attempts on average. We wrote the questions and tuned the prompt against them, so this is not an outside result. 5 servers, 5 tools: 25 findings agree item by item with what ordinary commands show.
+- **No crashes**: 20 shapes nested to the limit complete all four layers, packaging, Chitin and execution on a quarter-size stack; a hand-assembled package nested a hundred thousand levels deep is rejected cleanly.
+- About 15,000 lines of Rust (including comments and blank lines), 149 tests.
+
+```bash
+cargo test                                         # all tests
+cargo clippy --workspace --all-targets             # should be clean
+cargo wye check examples                           # syntax + types + permissions + budget, every .wye in the directory
+cargo wye check --card examples/07_ssh_password_login.wye     # print the card: what it can touch, what it can say, the worst-case cost
+cargo wye check --policy examples/sample.policy examples      # also check that the contracts are within this policy
+cargo wye check --core examples/07_ssh_password_login.wye     # print the core representation
+cargo wye check --json crates/wye-bounds/tests/bad            # one line of JSON per file: layer, line, column, message, hint
+cargo wye build examples/05_port_listening.wye -o port.wyep   # make a package
+cargo wye rust examples/probes/auth_line.wye -o auth_line.rs  # write a probe as Rust
+printf 'port 23 any telnetd\n' > facts.txt
+cargo run -q -p chitin-run -- run --sandbox facts.txt port.wyep     # check, then execute in a staged environment
+
+WYE_RANDOM=2000000 cargo test --release -p chitin-run --test random -- --nocapture   # more random differential testing
+WYE_RANDOM=1500 cargo test --release -p wye-rust --test same -- --nocapture          # more comparison of generated Rust with the interpreter
+```
+
+**Real problems found along the way**, recorded because they show where mistakes are easy:
+
+- In an unoptimised build, 60 levels of parentheses overflowed the 1 MB stack of the Windows main thread. Every layer now runs on a stack of its own.
+- Types had no size limit: each line of `let b = (a, a, a, a, a, a, a, a);` made the type eight times larger and ten lines exhausted memory. A type now has at most 256 parts and 64 levels.
+- Storing a sequence of cut pieces in a variable and walking it repeatedly was charged for the cutting only once, so the rescans were free. Each walk is now charged again.
+- The step limit of the exhaustiveness check was per `match`, so many `match`es together had no limit. The whole program now shares one.
+- Statically linked with musl, the standard library silently drops the "point at, do not open" flag, and a named pipe then blocks forever. It only showed when the tests were run on real Linux.
+- A `match` arm written as `{ … }` followed by an arm starting with `(` was read as "call this block"; one starting with `-` was read as a subtraction. We ran into it writing the first probes, and the syntax now follows the rule for statements.
+
+Known loose ends:
+
+- **Directory listing is one level only**: no subdirectories, at most 256 names per call. "Is there a file of some kind anywhere under /var/www" still cannot be checked.
+- **Chitin is not formally verified.** It relies on being small, on two independent implementations agreeing, and on tests. It has not been audited by anyone outside the project.
+- **The range analysis is conservative**, and rejects some programs that cannot go wrong: a mutable variable has one range regardless of order (`let mut x = 1; x *= 2;` does not pass), counters feeding counters go three deep at most, and the branch where an "or" holds is not narrowed. The diagnostics give a way to rewrite.
+- The items listed in `TRUSTED_BASE.en.md`.
+
+Next: the rest of stage two, deeper contracts (automatic proofs for arithmetic and indexing, functions and modules).

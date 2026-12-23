@@ -1,5 +1,7 @@
 # Wye（Y 语言）设计稿
 
+**English: [README.en.md](README.en.md)**（译文；两边不一样时以这一份为准）
+
 > 口头叫 Y，书面、命令行、包名写 Wye（`wye`、`.wye`）。节点上的检查器叫 Chitin 几丁。
 > 本文写的都是已经实现的（第 3、4、5 节），标了「计划」或「阶段二」的除外；文末「当前实现」是代码的实际状态。
 
@@ -632,6 +634,7 @@ Spine 的孵化池，2026-12-23 接上了：模型按一句话写检查，被拒
 wye/
   Cargo.toml                 工作区
   LICENSE  NOTICE            Apache-2.0
+  README.en.md  TRUSTED_BASE.en.md   英文译文
   TRUSTED_BASE.md            要信的东西逐项列出，和已知的洞
   crates/wye-syntax/         词法、解析、语法树、报错
   crates/wye-core/           类型、标准库表、核心表示、规矩、价目表、程序包
