@@ -1,4 +1,4 @@
-//! `wye/examples/*.wye`：13 个样例都守自己的契约，而且契约不宽不窄——改动契约里任何一项，检查都过不了。
+//! `wye/examples/*.wye`：14 个样例都守自己的契约，而且契约不宽不窄——改动契约里任何一项，检查都过不了。
 
 use std::path::{Path, PathBuf};
 
@@ -28,7 +28,7 @@ fn sample_policy() -> Policy {
 #[test]
 fn all_examples_keep_their_contracts() {
     let all = examples();
-    assert_eq!(all.len(), 13);
+    assert_eq!(all.len(), 14);
     let policy = sample_policy();
     for (name, text) in &all {
         let (program, card) = check_source(text, Some(&policy)).unwrap_or_else(|d| panic!("{}", d.render(&Source::new(text), name)));

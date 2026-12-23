@@ -61,6 +61,8 @@ const WRITTEN: &[&str] = &[
     r#"probe nested(p: Str max 40) -> Result<Option<(Int, (Str, Bool))>, Option<Str>> budget steps 1 total { let Some((k, v)) = p.split_once("=") else { let r: Result<Option<(Int, (Str, Bool))>, Option<Str>> = if p.is_empty() { Err(None) } else { Err(Some(p)) }; return r; }; match v.parse_int() { Some(n) => Ok(Some((n, (k, v.contains("0"))))), None => Ok(None) } }"#,
     // 短路：右边不该看的时候不看（看了也不会错，这里只看结果）；布尔之间的比较。
     r#"probe logic(p: Str max 40) -> (Bool, Bool, Bool, Bool) budget steps 1 total { let a = p.starts_with("a"); let b = p.ends_with("b"); (a && b || !a, a == b, a != b, p.eq_ignore_case("AbC") && !(a && !b)) }"#,
+    // 自己定义的函数：函数里调用函数，在循环里提前交出值，同一个函数调用好几次。
+    r#"fn clamp(n: Int, top: Int) -> Int { if n < 0 { return 0; } if n > top { return top; } n } fn word(line: Str, n: Int) -> Option<Str> { let mut at = 0; for w in line.split(" ") { if w.is_empty() { continue; } if at == clamp(n, 3) { return Some(w); } at += 1; } None } probe helpers(p: Str max 60) -> (Option<Str>, Option<Str>, Int) budget steps 1 total { (word(p, 0), word(p.trim(), 7), clamp(match p.parse_int() { Some(n) => n, None => -1 }, 9)) }"#,
     // 每一支都离开；最后没有值。
     r#"probe leaves(p: Str max 40) -> Bool budget steps 1 total { if p.is_empty() { return true; } else { match p.strip_prefix("no") { Some(_) => { return false; } None => { return p.contains("yes"); } } } }"#,
 ];
@@ -234,4 +236,12 @@ fn only_probes_with_usable_names_become_rust() {
     assert!(chitin::check(program).is_err());
     let one = admit(text).unwrap();
     assert!(generate(&[Source { file: "x", probe: &one }, Source { file: "y", probe: &one }]).unwrap_err().contains("两个探针都叫"));
+    // 探针自己定义的函数写成“探针名__函数名”，不公开；和别的名字撞上就不写。
+    let with = |probe: &str, helper: &str| admit(&format!("fn {helper}(p: Str) -> Bool {{ p.is_empty() }} probe {probe}(p: Str max 1) -> Bool budget steps 1 total {{ {helper}(p) }}")).unwrap();
+    let (a, b, c, d) = (with("t", "is_it"), with("t__is_it", "x"), with("t__is", "it"), with("t", "is__it"));
+    let code = generate(&[Source { file: "x", probe: &a }]).unwrap();
+    assert!(code.contains("\nfn t__is_it<'a>(p_1: &'a str) -> Result<bool, Refused>") && code.contains("t__is_it(p_0)?"), "{code}");
+    assert!(generate(&[Source { file: "x", probe: &a }, Source { file: "y", probe: &b }]).unwrap_err().contains("两个函数都叫 t__is_it"));
+    assert!(generate(&[Source { file: "x", probe: &c }, Source { file: "y", probe: &d }]).unwrap_err().contains("两个函数都叫 t__is__it"));
+    assert!(generate(&[Source { file: "x", probe: &a }, Source { file: "y", probe: &c }]).is_ok());
 }

@@ -12,8 +12,9 @@
 use crate::stdlib::{Field, Func, Variant};
 use crate::ty::Ty;
 
-/// 核心表示的版本。0 表示还在变，不保证兼容。
+/// 核心表示的版本。0 是没有自己定义函数的程序，1 是有的；两种都还在变，不保证兼容。
 pub const VERSION: u32 = 0;
+pub const VERSION_WITH_FUNCS: u32 = 1;
 
 pub type LocalId = u32;
 
@@ -34,11 +35,44 @@ pub struct Program {
     /// 交出来的是什么。检查是 `Finding`；探针是一份数据（[`Ty::is_data`]）。
     pub ret: Ty,
     pub contract: Contract,
+    /// 全部变量。程序体自己的排在最前面，后面是各个函数的，一个函数的挨在一起（见 [`Program::starts`]）。
+    /// 变量的编号在整个程序里不重复：没有递归，一个函数同一时刻只在跑一次，所以不用给每次调用另开一份。
     pub locals: Vec<Local>,
+    /// 程序自己定义的函数。一个函数只能调用排在它前面的，所以不会有递归。
+    pub funcs: Vec<Function>,
+    pub body: Block,
+}
+
+/// 程序自己定义的函数：给它数据，还你数据，别的什么都不碰。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Function {
+    /// 源程序里的名字。程序包里不带（和变量的名字一样）。
+    pub name: String,
+    pub at: At,
+    /// 它一共有几个变量（参数也算）。
+    pub locals: u32,
+    /// 头几个变量是参数。
+    pub params: u32,
+    pub ret: Ty,
     pub body: Block,
 }
 
 impl Program {
+    /// 各个函数的变量从哪个编号开始。表里的变量个数和各个函数写的对不上，就是 `None`。
+    pub fn starts(&self) -> Option<Vec<LocalId>> {
+        let total = self.funcs.iter().try_fold(0u32, |sum, f| if f.params <= f.locals { sum.checked_add(f.locals) } else { None })?;
+        let mut next = u32::try_from(self.locals.len()).ok()?.checked_sub(total)?;
+        Some(self.funcs.iter().map(|f| (next, next += f.locals).0).collect())
+    }
+
+    pub fn version(&self) -> u32 {
+        if self.funcs.is_empty() {
+            VERSION
+        } else {
+            VERSION_WITH_FUNCS
+        }
+    }
+
     /// 探针：给它文字，还你数据，什么都不碰。它只用来生成 Rust、编进别的程序里；程序包里装不下它，所以下发不了。
     pub fn is_probe(&self) -> bool {
         self.ret != Ty::Finding
@@ -123,6 +157,8 @@ pub enum ExprKind {
     Bool(bool),
     Local(LocalId),
     Call(Func, Vec<Expr>),
+    /// 调用程序自己定义的第几个函数。
+    Invoke(u32, Vec<Expr>),
     /// 造一个变体的值：`Some(x)`、`None`、`FsError::NotFound`。
     Make(Variant, Vec<Expr>),
     Field(Box<Expr>, Field),

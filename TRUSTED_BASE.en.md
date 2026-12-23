@@ -8,15 +8,15 @@ For "stays within its permissions, stops, stays within its budget" to hold, the 
 
 | Part | Lines | What it is trusted for |
 |---|---|---|
-| `wye-core`: `ty` `ir` `stdlib` `rules` `cost` `walk` `pack` | about 1,190 | What is read from a package is the program the signature covered; the standard-library table has no function that can write, use the network or run a command; the price table does not undercharge |
-| `chitin`: `types` `cover` `perms` `bounds` | about 1,230 | An admitted program is well typed, uses only the permissions in its contract, and in the worst case does not exceed the budget in its contract |
-| `chitin-run`: `eval` `value` | about 680 | It does what the program says and counts by the price table; it stops at the budget; the words of a finding come only from the program |
+| `wye-core`: `ty` `ir` `stdlib` `rules` `cost` `walk` `pack` `expand` | about 1,340 | What is read from a package is the program the signature covered; the standard-library table has no function that can write, use the network or run a command; the price table does not undercharge; with every function call expanded, the size and depth of a program are bounded |
+| `chitin`: `types` `cover` `perms` `bounds` | about 1,350 | An admitted program is well typed, uses only the permissions in its contract, and in the worst case does not exceed the budget in its contract; functions take and return data only, do not touch the system and do not recurse |
+| `chitin-run`: `eval` `value` | about 710 | It does what the program says and counts by the price table; it stops at the budget; the words of a finding come only from the program |
 | `chitin-run`: `system` `linux` | about 260 | The file named in the contract is the file that is read; a directory named there means exactly the one level below it, with nothing left out; read-only |
 | `chitin-run`: command line | about 170 | Trusted only when the `chitin` command is used directly. Not used when embedded in another program |
 
-About 3,500 lines in all (with the two `lib.rs`). The aim was "small enough to read line by line": it can be read through, though not in one sitting. The longest piece is `bounds.rs` (700 lines), and a mistake there has the mildest consequence: the interpreter still stops at the budget.
+About 4,000 lines in all (with the two `lib.rs`); functions (2026-12-23) added about three hundred. The aim was "small enough to read line by line": it can be read through, though not in one sitting. The longest piece is `bounds.rs` (760 lines), and a mistake there has the mildest consequence: the interpreter still stops at the budget.
 
-A program that uses probes (`README.en.md` 4.7) additionally trusts `wye-rust`, about 290 lines: it translates probes admitted by Chitin into Rust, and there is no second line behind a wrong translation; it relies on call-by-call comparison with the interpreter. The fifty-odd lines of `runtime.rs` deserve a careful look: that the loop cutting text into pieces stops is the premise for the generated code stopping. Probes do not go through the interpreter, and steps are not counted at run time. Checks do not take this path, and it is not present on nodes.
+A program that uses probes (`README.en.md` 4.7) additionally trusts `wye-rust`, about 320 lines: it translates probes admitted by Chitin into Rust, and there is no second line behind a wrong translation; it relies on call-by-call comparison with the interpreter. The fifty-odd lines of `runtime.rs` deserve a careful look: that the loop cutting text into pieces stops is the premise for the generated code stopping. Probes do not go through the interpreter, and steps are not counted at run time. Checks do not take this path, and it is not present on nodes.
 
 There is exactly one `unsafe`: `linux.rs` calls the system's `open` directly (the reason is written above that function). `unsafe` is forbidden in `wye-core` and `chitin`.
 
@@ -38,7 +38,7 @@ The model that writes programs; the front end (`wye-syntax`, `wye-types`, `wye-p
 
 ## Known holes
 
-- **No formal verification, no outside audit.** The evidence is: two independent implementations agree on two million random programs; changing any one thing in an admitted program gets it rejected; 4.8 million real executions never exceeded the bound (the version before directory listing was added had another 5.4 million).
+- **No formal verification, no outside audit.** The evidence is: two independent implementations agree on two million random programs; changing any one thing in an admitted program gets it rejected; 4.69 million real executions never exceeded the bound (the two earlier versions, before functions and before directory listing, had another 4.8 million and 5.4 million).
 - **The two implementations share `wye-core`.** A mistake there (the price table undercharging for something, say) cannot be found by differential testing.
 - **If a rule itself is wrong, both implementations are wrong together.** The rules are in section 4 of `README.en.md` and have to be read by people.
 - **Hard links are not stopped.** Someone who can place a hard link to another file at the location named in the contract gets that file's content read. Someone able to do that can usually read the file directly already; and the content does not appear in findings.

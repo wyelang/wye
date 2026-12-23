@@ -5,8 +5,10 @@
 //!
 //! 遇到第一个错就停。报错是写给模型看的，尽量说清楚该怎么改。
 
-use wye_core::ir::{self, At, LocalId};
 use wye_core::cost::MAX_PARAMS;
+use wye_core::expand;
+use wye_core::ir::{self, At, LocalId};
+use wye_core::rules::MAX_FUNCS;
 use wye_core::stdlib::{self, Func, Variant};
 use wye_core::ty::{Ty, MAX_TUPLE, MAX_TY_DEPTH, MAX_TY_NODES};
 use wye_syntax::ast::{self, AssignOp, BinOp, ClauseKind, ExprKind, PatKind, StmtKind, TypeKind, UnOp};
@@ -32,11 +34,29 @@ pub fn check(file: &ast::File) -> R<ir::Program> {
 /// 就在当前线程的栈上检查。只有确定栈够大时才直接用它。
 pub fn check_on_this_stack(file: &ast::File) -> R<ir::Program> {
     let c = &file.check;
-    let mut cx = Cx { locals: Vec::new(), vars: Vec::new(), scopes: Vec::new(), loops: 0, fuel: exhaust::FUEL, ret: Ty::Finding };
+    let mut cx = Cx { locals: Vec::new(), vars: Vec::new(), scopes: Vec::new(), loops: 0, fuel: exhaust::FUEL, ret: Ty::Finding, sigs: Vec::new(), calls: Vec::new(), params: 0 };
+    cx.sigs = signatures(&cx, file)?;
+    // 照着写的先后查，报出来的就是文件里最靠前的那个错。
+    let split = file.funcs.iter().position(|f| f.span.start > c.span.start).unwrap_or(file.funcs.len());
+    let mut units = Vec::new();
+    for (k, f) in file.funcs.iter().enumerate().take(split) {
+        units.push(cx.function(f, k)?);
+    }
+    let program = main(&mut cx, c)?;
+    let calls = std::mem::take(&mut cx.calls);
+    for (k, f) in file.funcs.iter().enumerate().skip(split) {
+        units.push(cx.function(f, k)?);
+    }
+    link(program, units, calls, &cx.sigs)
+}
+
+/// 文件里的那一项检查或者探针。
+fn main(cx: &mut Cx, c: &ast::Check) -> R<ir::Program> {
     let ret = cx.resolve(&c.ret)?;
     if c.probe {
         return probe(cx, c, ret);
     }
+    cx.ret = Ty::Finding;
     if ret != Ty::Finding {
         return Err(Diag::new(c.ret.span, format!("阶段一的 check 只能返回 Finding，这里写的是 {ret}")).hint("写成 check 名字() -> Finding"));
     }
@@ -52,12 +72,200 @@ pub fn check_on_this_stack(file: &ast::File) -> R<ir::Program> {
             return Err(Diag::new(span, format!("check 最后要给出一个 Finding，这里是 {other}")).hint("结论用 Finding::pass()、Finding::hit(\"说明\") 或 Finding::skipped(\"说明\") 来写"));
         }
     }
-    cx.unused()?;
-    Ok(ir::Program { name: c.name.name.clone(), at: at(c.name.span), params: Vec::new(), ret, contract: contract(&c.contract), locals: cx.locals, body })
+    let locals = cx.finish()?;
+    Ok(ir::Program { name: c.name.name.clone(), at: at(c.name.span), params: Vec::new(), ret, contract: contract(&c.contract), locals, funcs: Vec::new(), body })
+}
+
+/// 函数和探针能收、能交的东西。
+const DATA: &str = "只能是数据：Int、Bool、Str，和由它们拼成的 Option、Result、元组";
+
+/// 每个函数的名字、参数和交出来的类型。函数体还没看。
+fn signatures(cx: &Cx, file: &ast::File) -> R<Vec<Sig>> {
+    if let Some(extra) = file.funcs.get(MAX_FUNCS) {
+        return Err(Diag::new(extra.name.span, format!("一个文件最多 {MAX_FUNCS} 个函数")).hint("只用了一次的函数，把它的内容直接写到调用的地方"));
+    }
+    let mut out: Vec<Sig> = Vec::new();
+    for f in &file.funcs {
+        let name = &f.name.name;
+        if *name == file.check.name.name {
+            return Err(Diag::new(f.name.span, format!("函数不能和{}同名：`{name}`", if file.check.probe { "探针" } else { "检查" })).hint("给函数换一个名字"));
+        }
+        if out.iter().any(|s| s.name == *name) {
+            return Err(Diag::new(f.name.span, format!("函数 `{name}` 定义了两次")).hint("两个函数不能同名；内容一样的话删掉一个"));
+        }
+        if let Some(extra) = f.params.get(MAX_PARAMS) {
+            return Err(Diag::new(extra.name.span, format!("函数最多 {MAX_PARAMS} 个参数")));
+        }
+        let mut params: Vec<(String, Ty)> = Vec::new();
+        for p in &f.params {
+            if params.iter().any(|(n, _)| *n == p.name.name) {
+                return Err(Diag::new(p.name.span, format!("参数 `{}` 写了两次", p.name.name)));
+            }
+            let ty = cx.resolve(&p.ty)?;
+            if !ty.is_data() {
+                return Err(Diag::new(p.ty.span, format!("函数的参数不能是 {ty}")).hint(match ty {
+                    Ty::Seq(_) => "一串值传不进函数。把那段文字（Str）传进去，在函数里面再 .lines() 或 .split(\"…\")".to_string(),
+                    Ty::Listener | Ty::Proc => "把要用的那几项取出来再传：端口号、进程名这些".to_string(),
+                    _ => format!("参数{DATA}"),
+                }));
+            }
+            params.push((p.name.name.clone(), ty));
+        }
+        let ret = cx.resolve(&f.ret)?;
+        if !ret.is_data() {
+            return Err(Diag::new(f.ret.span, format!("函数交不出 {ret}")).hint(match ret {
+                Ty::Finding => "结论只能由 check 自己下。让函数交出 Bool 或 Option<…>，由 check 决定写哪一个 Finding".to_string(),
+                Ty::Unit => "函数碰不了系统，什么都不交出来就等于什么都没做。写明它交出什么，比如 -> Bool".to_string(),
+                _ => format!("交出来的{DATA}"),
+            }));
+        }
+        out.push(Sig { name: name.clone(), span: f.name.span, params, ret });
+    }
+    Ok(out)
+}
+
+/// 把查完的函数接到程序上：排好先后（被调用的在前），变量和函数的编号改成整个程序里的。
+fn link(mut program: ir::Program, units: Vec<Unit>, calls: Vec<(usize, Span)>, sigs: &[Sig]) -> R<ir::Program> {
+    if units.is_empty() {
+        return Ok(program);
+    }
+    let n = units.len();
+    let mut called = vec![false; n];
+    units.iter().flat_map(|u| &u.calls).chain(&calls).for_each(|(k, _)| called[*k] = true);
+    if let Some(k) = (0..n).find(|k| !called[*k]) {
+        return Err(Diag::new(sigs[k].span, format!("函数 `{}` 没有被调用过", sigs[k].name)).hint("用不上就把它删掉"));
+    }
+    let mut state = vec![State::New; n];
+    let mut order = Vec::new();
+    for k in 0..n {
+        visit(k, &units, sigs, &mut state, &mut order)?;
+    }
+    // 源文件里的第几个，排好以后是第几个。
+    let mut index = vec![0u32; n];
+    order.iter().enumerate().for_each(|(core, k)| index[*k] = core as u32);
+    renumber_block(&mut program.body, 0, &index);
+    let mut units: Vec<Option<Unit>> = units.into_iter().map(Some).collect();
+    for k in order {
+        let Some(unit) = units[k].take() else { continue };
+        let sig = &sigs[k];
+        let mut body = unit.body;
+        renumber_block(&mut body, program.locals.len() as LocalId, &index);
+        program.funcs.push(ir::Function { name: sig.name.clone(), at: at(sig.span), locals: unit.locals.len() as u32, params: sig.params.len() as u32, ret: sig.ret.clone(), body });
+        program.locals.extend(unit.locals);
+    }
+    match expand::check(&program) {
+        Ok(_) => Ok(program),
+        Err((k, p)) => {
+            let at = k.and_then(|k| program.funcs.get(k)).map_or(program.at, |f| f.at);
+            Err(Diag::new(Span { start: at.start, end: at.end }, p.msg).hint(p.hint))
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    New,
+    /// 正在看它调用了谁。
+    Open,
+    Done,
+}
+
+/// 先排它调用的，再排它自己。走回到一个还没排完的函数，就是递归。最多 [`MAX_FUNCS`] 层。
+fn visit(k: usize, units: &[Unit], sigs: &[Sig], state: &mut [State], order: &mut Vec<usize>) -> R<()> {
+    if state[k] != State::New {
+        return Ok(());
+    }
+    state[k] = State::Open;
+    for (callee, span) in &units[k].calls {
+        if state[*callee] == State::Open {
+            let msg = if *callee == k { format!("函数 `{}` 调用了自己", sigs[k].name) } else { format!("函数 `{}` 绕了一圈又调用了自己（经过 `{}`）", sigs[*callee].name, sigs[k].name) };
+            return Err(Diag::new(*span, msg).hint("Wye 没有递归：要递归几层事先说不出来，就算不出它一定会停、最多花多少步。改成 for 循环，圈数写明上界"));
+        }
+        visit(*callee, units, sigs, state, order)?;
+    }
+    state[k] = State::Done;
+    order.push(k);
+    Ok(())
+}
+
+fn renumber_block(b: &mut ir::Block, base: LocalId, index: &[u32]) {
+    for s in &mut b.stmts {
+        match s {
+            ir::Stmt::Let { pat, init, else_ } => {
+                renumber_pat(pat, base);
+                renumber(init, base, index);
+                if let Some(b) = else_ {
+                    renumber_block(b, base, index);
+                }
+            }
+            ir::Stmt::For { pat, iter, body, .. } => {
+                renumber_pat(pat, base);
+                match iter {
+                    ir::Iter::Range(lo, hi) => {
+                        renumber(lo, base, index);
+                        renumber(hi, base, index);
+                    }
+                    ir::Iter::Each(e) => renumber(e, base, index),
+                }
+                renumber_block(body, base, index);
+            }
+            ir::Stmt::Assign { local, value } => {
+                *local += base;
+                renumber(value, base, index);
+            }
+            ir::Stmt::Expr(e) => renumber(e, base, index),
+        }
+    }
+    if let Some(tail) = &mut b.tail {
+        renumber(tail, base, index);
+    }
+}
+
+fn renumber(e: &mut ir::Expr, base: LocalId, index: &[u32]) {
+    match &mut e.kind {
+        ir::ExprKind::Int(_) | ir::ExprKind::Str(_) | ir::ExprKind::Bool(_) | ir::ExprKind::Break | ir::ExprKind::Continue => {}
+        ir::ExprKind::Local(id) => *id += base,
+        ir::ExprKind::Invoke(k, args) => {
+            *k = index[*k as usize];
+            args.iter_mut().for_each(|a| renumber(a, base, index));
+        }
+        ir::ExprKind::Call(_, items) | ir::ExprKind::Make(_, items) | ir::ExprKind::Tuple(items) => items.iter_mut().for_each(|i| renumber(i, base, index)),
+        ir::ExprKind::Field(inner, _) | ir::ExprKind::Unary(_, inner) | ir::ExprKind::Return(inner) => renumber(inner, base, index),
+        ir::ExprKind::Binary(_, a, b) => {
+            renumber(a, base, index);
+            renumber(b, base, index);
+        }
+        ir::ExprKind::Block(b) => renumber_block(b, base, index),
+        ir::ExprKind::If(cond, then, other) => {
+            renumber(cond, base, index);
+            renumber_block(then, base, index);
+            if let Some(o) = other {
+                renumber(o, base, index);
+            }
+        }
+        ir::ExprKind::Match(subject, arms) => {
+            renumber(subject, base, index);
+            for arm in arms {
+                renumber_pat(&mut arm.pat, base);
+                if let Some(g) = &mut arm.guard {
+                    renumber(g, base, index);
+                }
+                renumber(&mut arm.body, base, index);
+            }
+        }
+    }
+}
+
+fn renumber_pat(p: &mut ir::Pat, base: LocalId) {
+    match p {
+        ir::Pat::Wild | ir::Pat::Int(_) | ir::Pat::Str(_) | ir::Pat::Bool(_) => {}
+        ir::Pat::Bind(id) => *id += base,
+        ir::Pat::Variant(_, subs) | ir::Pat::Tuple(subs) | ir::Pat::Or(subs) => subs.iter_mut().for_each(|s| renumber_pat(s, base)),
+    }
 }
 
 /// 探针：参数就是最前面的几个变量，最后给出的是一份数据。
-fn probe(mut cx: Cx, c: &ast::Check, ret: Ty) -> R<ir::Program> {
+fn probe(cx: &mut Cx, c: &ast::Check, ret: Ty) -> R<ir::Program> {
     if !ret.is_data() {
         return Err(Diag::new(c.ret.span, format!("探针交不出 {ret}")).hint("探针还的是数据：Int、Bool、Str，和由它们拼成的 Option、Result、元组"));
     }
@@ -79,8 +287,8 @@ fn probe(mut cx: Cx, c: &ast::Check, ret: Ty) -> R<ir::Program> {
         let got = if body.ty == Ty::Unit { "什么都没有".to_string() } else { format!("是 {}", body.ty) };
         return Err(Diag::new(span, format!("探针最后要给出一个 {ret}，这里{got}")).hint("最后一行写上要交出去的值，不带分号"));
     }
-    cx.unused()?;
-    Ok(ir::Program { name: c.name.name.clone(), at: at(c.name.span), params: c.params.iter().map(|p| p.max).collect(), ret, contract: contract(&c.contract), locals: cx.locals, body })
+    let locals = cx.finish()?;
+    Ok(ir::Program { name: c.name.name.clone(), at: at(c.name.span), params: c.params.iter().map(|p| p.max).collect(), ret, contract: contract(&c.contract), locals, funcs: Vec::new(), body })
 }
 
 /// 契约照抄进核心表示。守不守得住是后面几层的事。
@@ -130,6 +338,35 @@ struct Cx {
     fuel: u32,
     /// `return` 后面要的类型。
     ret: Ty,
+    /// 文件里自己定义的函数，按写的先后。
+    sigs: Vec<Sig>,
+    /// 现在查的这一段调用了哪些函数（源文件里的第几个），各是在哪里调用的。
+    calls: Vec<(usize, Span)>,
+    /// 现在查的是函数的话，它有几个参数（最前面的几个变量）。
+    params: usize,
+}
+
+/// 一个函数的名字、参数和交出来的类型。
+struct Sig {
+    name: String,
+    /// 名字在源文件里的位置。
+    span: Span,
+    params: Vec<(String, Ty)>,
+    ret: Ty,
+}
+
+impl Sig {
+    fn usage(&self) -> String {
+        let params: Vec<String> = self.params.iter().map(|(n, t)| format!("{n}: {t}")).collect();
+        format!("写法：{}({})，它是在这个文件里定义的", self.name, params.join(", "))
+    }
+}
+
+/// 查完的一个函数。变量的编号是它自己从 0 数的，调用的函数是源文件里的第几个；接到程序上时再改。
+struct Unit {
+    locals: Vec<ir::Local>,
+    body: ir::Block,
+    calls: Vec<(usize, Span)>,
 }
 
 fn at(span: Span) -> At {
@@ -262,12 +499,65 @@ impl Cx {
         if self.lookup(&single.name).is_some() {
             return Diag::new(span, format!("`{name}` 是变量，不能当函数调用"));
         }
-        Diag::new(span, format!("没有 `{name}` 这个函数")).hint(format!("阶段一不能自己定义函数。{CALLABLE}"))
+        Diag::new(span, format!("没有 `{name}` 这个函数")).hint(format!("要自己定义的话写在 check 的外面：fn {name}(…) -> 类型 {{ … }}。标准库里{CALLABLE}"))
+    }
+
+    /// 一个函数：参数是最前面的几个变量，最后给出一份数据。
+    fn function(&mut self, f: &ast::FnDef, k: usize) -> R<Unit> {
+        let (params, ret) = (self.sigs[k].params.clone(), self.sigs[k].ret.clone());
+        self.scopes.push(Vec::new());
+        for (p, (_, ty)) in f.params.iter().zip(&params) {
+            self.declare(&p.name, ty, false);
+        }
+        self.params = params.len();
+        self.ret = ret.clone();
+        let body = self.block(&f.body, Some(&ret))?;
+        if body.ty != Ty::Never && body.ty != ret {
+            let end = f.body.span.end;
+            let span = f.body.tail.as_ref().map_or(Span { start: end.saturating_sub(1), end }, |e| value_span(e));
+            let got = if body.ty == Ty::Unit { "什么都没有".to_string() } else { format!("是 {}", body.ty) };
+            return Err(Diag::new(span, format!("函数 `{}` 最后要给出一个 {ret}，这里{got}", f.name.name)).hint("最后一行写上要交出去的值，不带分号"));
+        }
+        let locals = self.finish()?;
+        Ok(Unit { locals, body, calls: std::mem::take(&mut self.calls) })
+    }
+
+    /// 调用文件里自己定义的第 `k` 个函数。
+    fn invoke(&mut self, k: usize, args: &[ast::Arg], call: Span, name: Span) -> R<(Ty, ir::ExprKind)> {
+        let (title, usage) = (self.sigs[k].name.clone(), self.sigs[k].usage());
+        let (params, ret) = (self.sigs[k].params.clone(), self.sigs[k].ret.clone());
+        if let Some(named) = args.iter().find_map(|a| a.name.as_ref()) {
+            return Err(Diag::new(named.span, format!("调用 `{title}` 时参数直接写值，不写名字")).hint(usage));
+        }
+        if args.len() != params.len() {
+            return Err(Diag::new(call, format!("`{title}` 要 {} 个参数，这里给了 {} 个", params.len(), args.len())).hint(usage));
+        }
+        let mut out = Vec::new();
+        for (arg, (param, ty)) in args.iter().zip(&params) {
+            let value = self.value(&arg.value, Some(ty))?;
+            same(&value.ty, ty, value_span(&arg.value), &format!("`{title}` 的参数 `{param}` "))?;
+            out.push(value);
+        }
+        self.calls.push((k, name));
+        Ok((ret, ir::ExprKind::Invoke(k as u32, out)))
+    }
+
+    /// 一段查完了：没有没用过的变量的话，把它的变量交出来，腾出地方查下一段。
+    fn finish(&mut self) -> R<Vec<ir::Local>> {
+        self.unused()?;
+        self.vars.clear();
+        self.scopes.clear();
+        self.params = 0;
+        Ok(std::mem::take(&mut self.locals))
     }
 
     /// 查完之后：有没有拿到值却从来没读过的变量。
     fn unused(&self) -> R<()> {
-        let first = self.vars.iter().zip(&self.locals).filter(|(v, _)| v.uses == 0).min_by_key(|(v, _)| v.span.start);
+        let first = self.vars.iter().zip(&self.locals).enumerate().filter(|(_, (v, _))| v.uses == 0).min_by_key(|(_, (v, _))| v.span.start);
+        let first = match first {
+            Some((i, (v, l))) if i < self.params => return Err(Diag::new(v.span, format!("参数 `{}` 从来没有用过", l.name)).hint("用不上就从参数里去掉，调用的地方也少给一个")),
+            other => other.map(|(_, pair)| pair),
+        };
         match first {
             Some((v, l)) if l.mutable => Err(Diag::new(v.span, format!("`{}` 只被赋值，从来没有被读过", l.name)).hint("用不上就把它和给它赋值的那几句一起删掉")),
             Some((v, l)) => Err(Diag::new(v.span, format!("`{}` 拿到了值，却从来没有用过", l.name)).hint("用不上的值写成 `_`，比如 let (_, rest) = …; 或 for _ in 0..3 { … }")),
@@ -487,6 +777,8 @@ impl Cx {
                     let name = join(callee);
                     let Some(v) = Variant::lookup(&name) else { return Err(no_such_variant(&name, span_of(callee, e.span))) };
                     self.make(v, args, e.span, want)?
+                } else if let Some(k) = self.sigs.iter().position(|s| callee.len() == 1 && s.name == last.name) {
+                    self.invoke(k, args, e.span, span_of(callee, e.span))?
                 } else {
                     let Some(f) = stdlib::function(&join(callee)) else { return Err(self.no_such_fn(callee, span_of(callee, e.span))) };
                     (f.ret(None), ir::ExprKind::Call(f, self.args(f, args, e.span)?))
@@ -622,7 +914,12 @@ impl Cx {
     fn path(&mut self, segs: &[ast::Ident], span: Span, want: Option<&Ty>) -> R<(Ty, ir::ExprKind)> {
         let Some(last) = segs.last() else { return Err(Diag::new(span, "这里少了一个名字")) };
         if let ([only], false) = (segs, upper(&last.name)) {
-            let Some(id) = self.lookup(&only.name) else { return Err(self.no_such_var(only)) };
+            let Some(id) = self.lookup(&only.name) else {
+                return Err(match self.sigs.iter().find(|s| s.name == only.name) {
+                    Some(sig) => Diag::new(span, format!("`{}` 是函数，要带括号调用", only.name)).hint(sig.usage()),
+                    None => self.no_such_var(only),
+                });
+            };
             self.vars[id as usize].uses += 1;
             return Ok((self.locals[id as usize].ty.clone(), ir::ExprKind::Local(id)));
         }

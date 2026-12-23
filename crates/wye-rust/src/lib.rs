@@ -36,6 +36,7 @@ fn on_this_stack(probes: &[Source]) -> Result<String, String> {
         "//! 由 `wye rust` 从 .wye 源文件生成。不要改这个文件：改源文件，再生成一遍。\n\n\
          #![allow(warnings, clippy::all)]\n#![forbid(unsafe_code)]\n\npub use rt::Refused;\n",
     );
+    let mut taken: Vec<String> = Vec::new();
     for (i, s) in probes.iter().enumerate() {
         let p = s.probe.program();
         if !p.is_probe() {
@@ -43,6 +44,13 @@ fn on_this_stack(probes: &[Source]) -> Result<String, String> {
         }
         if probes[..i].iter().any(|q| q.probe.program().name == p.name) {
             return Err(format!("有两个探针都叫 {}", p.name));
+        }
+        // 探针自己定义的函数，名字是“探针名__函数名”：和别的探针、别的函数撞上就不写。
+        for name in emit::names(p) {
+            if taken.contains(&name) {
+                return Err(format!("生成的 Rust 里会有两个函数都叫 {name}：给探针或者它的函数换个名字"));
+            }
+            taken.push(name);
         }
         out += "\n";
         out += &emit::probe(s.file, s.probe)?;

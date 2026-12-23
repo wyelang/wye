@@ -20,7 +20,12 @@ pub fn program(p: &Program) -> S {
     } else {
         S::list("check", [S::atom(&p.name)])
     };
-    S::list("core", [S::atom(VERSION.to_string()), head, contract(&p.contract), S::list("locals", locals), block(&p.body)])
+    let starts = p.starts().unwrap_or_default();
+    let funcs = p.funcs.iter().enumerate().map(|(k, f)| {
+        let params = starts.get(k).map_or(0..0, |s| *s..s.saturating_add(f.params)).map(local);
+        S::list("fn", [S::atom(format!("#{k}")), S::atom(&f.name), S::list("params", params), ty(&f.ret), block(&f.body)])
+    });
+    S::list("core", [S::atom(p.version().to_string()), head, contract(&p.contract), S::list("locals", locals)].into_iter().chain(funcs).chain([block(&p.body)]))
 }
 
 fn contract(c: &Contract) -> S {
@@ -87,6 +92,7 @@ pub fn expr(e: &Expr) -> S {
         ExprKind::Bool(b) => S::atom(b.to_string()),
         ExprKind::Local(id) => local(*id),
         ExprKind::Call(f, args) => S::list("call", [S::atom(f.name())].into_iter().chain(args.iter().map(expr))),
+        ExprKind::Invoke(k, args) => S::list("invoke", [S::atom(format!("#{k}"))].into_iter().chain(args.iter().map(expr))),
         // 变体的值总是写明类型：单看 `None` 看不出是哪一种 Option。
         ExprKind::Make(v, args) => S::list("make", [S::atom(v.name()), ty(&e.ty)].into_iter().chain(args.iter().map(expr))),
         ExprKind::Field(recv, field) => S::list("field", [S::atom(field.name()), expr(recv)]),

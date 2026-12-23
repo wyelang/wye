@@ -25,12 +25,12 @@ fn scratch(name: &str, text: &[u8]) -> String {
 fn the_examples_pass_all_four_layers() {
     let (code, out, err) = wye(&["check", "examples"]);
     assert_eq!((code, err.as_str()), (0, ""), "{out}");
-    assert_eq!(out.matches("通过（语法、类型、权限、预算）").count(), 13, "{out}");
+    assert_eq!(out.matches("通过（语法、类型、权限、预算）").count(), 14, "{out}");
     assert!(out.contains("check ssh_password_login　读 /etc/ssh/sshd_config；3 种结论；最坏 5,615,718 步（预算 6,000,000）；读进 256 KB（预算 256 KB）；一定终止"), "{out}");
 
     let (code, out, _) = wye(&["check", "--policy", "examples/sample.policy", "examples"]);
     assert_eq!(code, 0);
-    assert_eq!(out.matches("通过（语法、类型、权限、预算、示例的政策）").count(), 13, "{out}");
+    assert_eq!(out.matches("通过（语法、类型、权限、预算、示例的政策）").count(), 14, "{out}");
 
     let (code, out, _) = wye(&["check", "--card", "examples/07_ssh_password_login.wye"]);
     assert_eq!(code, 0);
@@ -39,7 +39,7 @@ fn the_examples_pass_all_four_layers() {
     }
 
     let (code, out, _) = wye(&["parse", "examples"]);
-    assert_eq!((code, out.matches("语法通过").count()), (0, 13));
+    assert_eq!((code, out.matches("语法通过").count()), (0, 14));
     assert!(out.contains("只看了语法，没有核对"));
 }
 
@@ -71,6 +71,12 @@ fn a_rejection_names_the_layer() {
     let (code, out, _) = wye(&["check", "--json", "crates/wye-perms/tests/policy/proc_environ.wye"]);
     assert_eq!(code, 0);
     assert!(out.contains("\"ok\":true") && out.contains("\"passed\":[\"syntax\",\"types\",\"perms\",\"bounds\"],\"worst\":{\"steps\":") && out.contains("\"card\":\"检查 "), "{out}");
+    // 错在函数里时，除了错在哪，还说是照着哪一次调用算出来的。第 3 行第 13 列是那个除数，第 8 行第 8 列是调用。
+    let file = "crates/wye-bounds/tests/bad/fn_divide.wye";
+    let (_, out, _) = wye(&["check", "--json", file]);
+    assert!(out.contains("\"layer\":\"bounds\",\"error\":{\"line\":3,\"col\":13,") && out.trim_end().ends_with(",\"via\":{\"line\":8,\"col\":8}}}"), "{out}");
+    let (_, _, err) = wye(&["check", file]);
+    assert!(err.contains(&format!("这一次是 {file}:8:8 的调用")), "{err}");
     // 有一个文件没过，整体就是 1；别的文件照样检查完。
     let (code, out, err) = wye(&["check", "examples/01_file_exists.wye", "crates/wye-perms/tests/bad/undeclared_read.wye", "examples/02_file_contains.wye"]);
     assert_eq!((code, out.matches("通过").count()), (1, 2), "{out}{err}");
@@ -153,6 +159,14 @@ fn build_writes_a_package_only_when_everything_passes() {
     let again = scratch("built-again.wyep", b"");
     assert_eq!(wye(&["build", "examples/07_ssh_password_login.wye", "-o", &again]).0, 0);
     assert_eq!(std::fs::read(&again).unwrap(), package);
+    // 带函数的程序打出来是版本 1 的包（开头四个字节后面那一个），几丁照样核对。
+    assert_eq!(package[..5], *b"WYE\0\0");
+    let (code, out, err) = wye(&["build", "examples/14_tmp_mount_options.wye", "--policy", "examples/sample.policy", "-o", &out_file]);
+    assert_eq!(code, 0, "{out}{err}");
+    let package = std::fs::read(&out_file).unwrap();
+    assert_eq!(package[..5], *b"WYE\0\x01");
+    let admitted = chitin::admit(&package).unwrap();
+    assert_eq!((admitted.steps(), admitted.program().funcs.len()), (6_690_890, 3));
     for args in [&["build"][..], &["build", "examples/07_ssh_password_login.wye"], &["build", "-o", &out_file]] {
         assert_eq!(wye(args).0, 2, "{args:?}");
     }
@@ -183,6 +197,11 @@ fn a_probe_becomes_rust_and_never_a_package() {
     let code = std::fs::read_to_string(&made).unwrap();
     // 注释里只有文件名，没有路径：在哪台机器上生成都一样。
     assert!(code.contains("/// 来自 auth_line.wye。最坏 116446 步") && code.contains("pub fn auth_line<'a>("));
+    // 探针自己定义的函数跟着写出来，不公开；探针里调用了它两次。
+    let (code, out, err) = wye(&["rust", "examples/probes/fstab_line.wye", "-o", &made]);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    let code = std::fs::read_to_string(&made).unwrap();
+    assert!(code.contains("pub fn fstab_line<'a>(") && code.contains("\nfn fstab_line__field<'a>(") && code.matches("fstab_line__field(").count() == 2, "{code}");
     for args in [&["rust"][..], &["rust", source], &["rust", "-o", &made], &["rust", source, "--fast", "-o", &made]] {
         assert_eq!(wye(args).0, 2, "{args:?}");
     }

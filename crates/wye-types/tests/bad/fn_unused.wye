@@ -1,0 +1,3 @@
+// 期望 2:4 没有被调用过
+fn spare(n: Int) -> Int { n }
+check t() -> Finding total { Finding::pass() }

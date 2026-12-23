@@ -1,0 +1,3 @@
+// 期望 2:4 不能和检查同名
+fn t(n: Int) -> Int { n }
+check t() -> Finding total { Finding::pass() }

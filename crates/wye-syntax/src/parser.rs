@@ -170,17 +170,27 @@ impl Parser {
         if self.at(&Tok::Eof) {
             return Err(Diag::new(self.span(), "文件里没有 check").hint("一个 .wye 文件写一项检查：check 名字() -> Finding … { … }"));
         }
-        // `probe` 不是保留字，只在文件开头有这个意思。
+        let mut funcs = Vec::new();
+        while self.at_fn() {
+            funcs.push(self.func()?);
+        }
+        if self.at(&Tok::Eof) {
+            return Err(Diag::new(self.prev_end(), "文件里只有函数，没有 check").hint("函数是给检查用的：再写一项 check 名字() -> Finding … { … }，在里面调用它们"));
+        }
+        // `probe` 不是保留字，只在文件的最外层有这个意思。
         let probe = matches!(self.peek(), Tok::Ident(word) if word == "probe");
         if !probe && !self.at(&Tok::Check) {
             return Err(match self.peek() {
                 Tok::Reserved(word) => reserved(word, self.span()),
-                _ => Diag::new(self.span(), format!("文件要以 check 开头，却是{}", self.got())).hint("阶段一的文件里只能有一项 check，不能有别的定义"),
+                _ => Diag::new(self.span(), format!("文件要以 check 或 fn 开头，却是{}", self.got())).hint("一个文件里只有一项 check，加上它用到的函数（fn），不能有别的定义"),
             });
         }
         let check = if probe { self.probe()? } else { self.check()? };
+        while self.at_fn() {
+            funcs.push(self.func()?);
+        }
         match self.peek() {
-            Tok::Eof => Ok(File { check }),
+            Tok::Eof => Ok(File { funcs, check }),
             Tok::Check if !probe => Err(Diag::new(self.span(), "一个文件只能有一项 check").hint("一件工具只做一项检查；另一项放到另一个文件里")),
             Tok::Reserved(word) => Err(reserved(word, self.span())),
             _ if probe => Err(Diag::new(self.span(), format!("probe 已经在上面结束了，后面却还有{}", self.got())).hint("一个文件只写一个探针；也检查一下花括号是不是多了一个 `}`")),
@@ -207,6 +217,53 @@ impl Parser {
         let contract = self.contract()?;
         let body = self.block()?;
         Ok(Check { probe: false, params: Vec::new(), span: start.to(body.span), name, ret, contract, body })
+    }
+
+    fn at_fn(&self) -> bool {
+        matches!(self.peek(), Tok::Reserved("fn"))
+    }
+
+    /// `fn 名字(a: Str, n: Int) -> 类型 { … }`。`fn` 只在文件的最外层有这个意思，别处还是保留字。
+    fn func(&mut self) -> R<FnDef> {
+        const SHAPE: &str = "写成 fn 名字(a: Str, n: Int) -> 类型 { … }";
+        let start = self.bump().span;
+        let name = self.ident("这个函数的名字")?;
+        if starts_upper(&name.name) {
+            return Err(Diag::new(name.span, format!("函数的名字 `{}` 要用小写字母开头", name.name)).hint("大写开头留给类型和变体"));
+        }
+        self.expect(Tok::LParen, " `(`")?;
+        let params = self.list(Tok::RParen, " `)`", Self::fn_param)?;
+        if !self.at(&Tok::Arrow) {
+            return Err(Diag::new(self.prev_end(), "函数要写明返回类型").hint(SHAPE));
+        }
+        self.bump();
+        let ret = self.ty()?;
+        if let Tok::Ident(word) = self.peek() {
+            if matches!(word.as_str(), "reads" | "stats" | "sees" | "budget" | "total") {
+                return Err(Diag::new(self.span(), format!("函数不写契约，这里却是 `{word}`")).hint("函数碰不了系统，它花的步数算在调用它的那项检查头上。契约只写在 check 上"));
+            }
+        }
+        let body = self.block()?;
+        Ok(FnDef { span: start.to(body.span), name, params, ret, body })
+    }
+
+    fn fn_param(&mut self) -> R<FnParam> {
+        if self.at(&Tok::Mut) {
+            return Err(Diag::new(self.span(), "函数的参数不能改").hint("去掉 mut。要改的话在函数里另起一个变量：let mut n = 参数;"));
+        }
+        let name = self.ident("参数的名字")?;
+        if starts_upper(&name.name) {
+            return Err(Diag::new(name.span, format!("参数的名字 `{}` 要用小写字母开头", name.name)).hint("大写开头留给类型和变体"));
+        }
+        if !self.at(&Tok::Colon) {
+            return Err(Diag::new(self.prev_end(), format!("参数 `{}` 没有写类型", name.name)).hint("参数写成 名字: 类型，比如 line: Str"));
+        }
+        self.bump();
+        let ty = self.ty()?;
+        if matches!(self.peek(), Tok::Ident(word) if word == "max") {
+            return Err(Diag::new(self.span(), "函数的参数不写 max").hint("多长跟着调用的地方走：给它什么，就按什么算。只有探针的参数要写 max"));
+        }
+        Ok(FnParam { name, ty })
     }
 
     /// `probe 名字(参数: Str max 8K) -> 类型 契约 { … }`
@@ -840,9 +897,9 @@ fn binop(level: usize, tok: &Tok) -> Option<BinOp> {
 fn reserved(word: &str, span: Span) -> Diag {
     let (msg, hint) = match word {
         "while" | "loop" => (format!("阶段一没有 `{word}` 循环"), "每个循环都要有上界，几丁才能算出它一定会停。用 for：for line in text.lines() { … } 或 for i in 0..10 { … }"),
-        "fn" => ("阶段一不能自己定义函数".to_string(), "把逻辑直接写在 check 的程序体里"),
+        "fn" => ("函数只能写在文件的最外层".to_string(), "把这个 fn 挪到 check 的外面，写在它前面或者后面；函数里面也不能再定义函数"),
         "unsafe" | "extern" => (format!("Wye 没有 `{word}`"), "不留后门：不能绕过检查，也不能内嵌别的语言"),
-        "struct" | "enum" | "impl" | "trait" | "type" | "mod" | "use" | "pub" | "const" | "static" => (format!("阶段一不支持 `{word}`"), "阶段一的文件里只有一项 check；这个词留给以后的版本"),
+        "struct" | "enum" | "impl" | "trait" | "type" | "mod" | "use" | "pub" | "const" | "static" => (format!("现在还不支持 `{word}`"), "一个文件里只有一项 check 和它用到的函数（fn）；这个词留给以后的版本"),
         "as" => ("阶段一没有 `as` 类型转换".to_string(), "数字只有一种整数类型，不需要转换"),
         _ => (format!("`{word}` 是保留字，不能用"), "这个词留给以后的版本；如果是想当变量名，换一个名字"),
     };

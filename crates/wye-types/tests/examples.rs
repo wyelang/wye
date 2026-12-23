@@ -1,4 +1,4 @@
-//! `wye/examples/*.wye`：13 个样例都要通过类型检查；再拿它们当种子，确认检查器对任何输入都不会崩。
+//! `wye/examples/*.wye`：14 个样例都要通过类型检查；再拿它们当种子，确认检查器对任何输入都不会崩。
 
 use std::path::{Path, PathBuf};
 
@@ -55,7 +55,7 @@ fn calls(p: &Program) -> Vec<Func> {
                 out.push(*f);
                 args.iter().for_each(|a| expr(a, out));
             }
-            ExprKind::Make(_, items) | ExprKind::Tuple(items) => items.iter().for_each(|a| expr(a, out)),
+            ExprKind::Invoke(_, items) | ExprKind::Make(_, items) | ExprKind::Tuple(items) => items.iter().for_each(|a| expr(a, out)),
             ExprKind::Field(inner, _) | ExprKind::Unary(_, inner) | ExprKind::Return(inner) => expr(inner, out),
             ExprKind::Binary(_, a, b) => {
                 expr(a, out);
@@ -82,6 +82,7 @@ fn calls(p: &Program) -> Vec<Func> {
         }
     }
     let mut out = Vec::new();
+    p.funcs.iter().for_each(|f| block(&f.body, &mut out));
     block(&p.body, &mut out);
     out
 }
@@ -89,7 +90,7 @@ fn calls(p: &Program) -> Vec<Func> {
 #[test]
 fn all_examples_type_check() {
     let all = examples();
-    assert_eq!(all.len(), 13);
+    assert_eq!(all.len(), 14);
     let mut used = Vec::new();
     for (name, text) in &all {
         let core = check_source(text).unwrap_or_else(|d| panic!("{}", d.render(&Source::new(text), name)));

@@ -10,11 +10,19 @@ pub struct Diag {
     pub span: Span,
     pub msg: String,
     pub hint: Option<String>,
+    /// 错在函数里面、而且是照着某一处调用给的值算出来的：那一处调用在哪里。
+    pub via: Option<Span>,
 }
 
 impl Diag {
     pub fn new(span: Span, msg: impl Into<String>) -> Self {
-        Diag { span, msg: msg.into(), hint: None }
+        Diag { span, msg: msg.into(), hint: None, via: None }
+    }
+
+    /// 记下是照着哪一处调用算的。一层套一层调用进来的，留最里面那一处。
+    pub fn via(mut self, call: Span) -> Self {
+        self.via.get_or_insert(call);
+        self
     }
 
     pub fn hint(mut self, hint: impl Into<String>) -> Self {
@@ -50,6 +58,10 @@ impl Diag {
         out += &format!("{:gutter$} | {}{}\n", "", " ".repeat(pad), "^".repeat(carets));
         if let Some(hint) = &self.hint {
             out += &format!("{:gutter$} = 提示：{hint}\n", "");
+        }
+        if let Some(call) = self.via {
+            let at = src.pos(call.start);
+            out += &format!("{:gutter$} = 函数是照着调用它的地方给的值来算的，这一次是 {file}:{}:{} 的调用\n", "", at.line, at.col);
         }
         out
     }

@@ -138,7 +138,38 @@ fn contracts() {
     assert!(e("check c() -> finding { x }").msg.contains("大写字母开头"));
     assert!(e("check c() -> Finding total").msg.contains("文件到这里就结束了"));
     assert!(e("").msg.contains("没有 check"));
-    assert!(e("let x = 1;").msg.contains("文件要以 check 开头"));
+    assert!(e("let x = 1;").msg.contains("文件要以 check 或 fn 开头"));
+}
+
+/// 函数写在 check 的外面，前后都行；别处不能写。
+#[test]
+fn functions_sit_outside_the_check() {
+    let show = |text: &str| dump::file(&parse(text).unwrap()).compact();
+    // 没有函数的文件印出来和以前一样；有函数时外面多一层 `(file …)`，函数按写的顺序排在前面。
+    assert_eq!(
+        show("fn first(a: Str, n: Int,) -> Option<Str> { None } check c() -> Finding { x } fn yes() -> Bool { true }"),
+        "(file (fn first (params (a Str) (n Int)) (-> (Option Str)) (block (value None))) (fn yes (params) (-> Bool) (block (value true))) (check c (-> Finding) (block (value x))))"
+    );
+    assert_eq!(show("fn yes() -> Bool { true } probe p(a: Str max 8) -> Bool { yes() }"), "(file (fn yes (params) (-> Bool) (block (value true))) (probe p (params (a 8)) (-> Bool) (block (value (call yes)))))");
+    // 调用自己定义的函数和调用标准库是同一种写法；是哪一个，类型检查时才分。
+    assert_eq!(expr("first(line, 2)"), "(call first line 2)");
+    let e = |src: &str| parse(src).unwrap_err();
+    let check = "check a() -> Finding { x }";
+    // `fn` 还是保留字：只有最外层能写，不能当名字。
+    assert!(err("fn inner() -> Int { 1 } x").msg.contains("函数只能写在文件的最外层"));
+    assert!(err("let fn = 1;").hint.is_some());
+    assert!(e("fn yes() -> Bool { true }").msg.contains("文件里只有函数，没有 check"));
+    assert!(e(&format!("fn yes() -> Bool {{ true }} {check} {check}")).msg.contains("一个文件只能有一项 check"));
+    assert!(e(&format!("{check} fn yes() -> Bool {{ true }} let")).msg.contains("check 已经在上面结束了"));
+    // 函数只有名字、参数、返回类型和函数体：不写契约，参数不写 max、不能改。
+    assert!(e(&format!("fn yes() {{ true }} {check}")).msg.contains("函数要写明返回类型"));
+    assert!(e(&format!("fn yes() -> Bool total {{ true }} {check}")).msg.contains("函数不写契约"));
+    assert!(e(&format!("fn yes(a: Str max 8) -> Bool {{ true }} {check}")).msg.contains("函数的参数不写 max"));
+    assert!(e(&format!("fn yes(mut a: Int) -> Bool {{ true }} {check}")).msg.contains("函数的参数不能改"));
+    assert!(e(&format!("fn yes(a) -> Bool {{ true }} {check}")).msg.contains("没有写类型"));
+    assert!(e(&format!("fn Yes() -> Bool {{ true }} {check}")).msg.contains("小写字母开头"));
+    // 别的定义还是没有。
+    assert!(e(&format!("struct A {{}} {check}")).msg.contains("现在还不支持 `struct`"));
 }
 
 #[test]

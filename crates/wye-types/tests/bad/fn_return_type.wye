@@ -1,0 +1,3 @@
+// 期望 2:33 return 后面要的是 Int，这里是 Str
+fn pick(a: Int) -> Int { return "x"; }
+check t() -> Finding total { if pick(1) == 1 { } Finding::pass() }

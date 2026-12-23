@@ -348,7 +348,12 @@ fn summary(file: &File) -> String {
 fn diag_json(diag: &Diag, src: &Source) -> String {
     let (from, to) = (src.pos(diag.span.start), src.pos(diag.span.end));
     let hint = diag.hint.as_deref().map_or("null".to_string(), quote);
-    format!("{{\"line\":{},\"col\":{},\"endLine\":{},\"endCol\":{},\"message\":{},\"hint\":{hint}}}", from.line, from.col, to.line, to.col, quote(&diag.msg))
+    // 错在函数里时，多一项：是照着哪一次调用算出来的。别的时候没有这一项。
+    let via = diag.via.map_or(String::new(), |call| {
+        let at = src.pos(call.start);
+        format!(",\"via\":{{\"line\":{},\"col\":{}}}", at.line, at.col)
+    });
+    format!("{{\"line\":{},\"col\":{},\"endLine\":{},\"endCol\":{},\"message\":{},\"hint\":{hint}{via}}}", from.line, from.col, to.line, to.col, quote(&diag.msg))
 }
 
 /// JSON 字符串。

@@ -39,6 +39,11 @@ struct Vm<'p, 's> {
     /// 两张表整次检查只取一次：前后看到的是同一份，也不会在循环里反复去取。
     listeners: Option<Rc<[Listener]>>,
     procs: Option<Rc<[Proc]>>,
+    /// 各个函数的变量从哪个编号开始。
+    starts: Vec<LocalId>,
+    /// 现在在第几个函数里（程序体算排在所有函数后面的那一个）。只能调用排在前面的：
+    /// 几丁核对过，这里再看一眼，所以就算几丁有错，也不会一层层调用到栈用光。
+    unit: usize,
 }
 
 pub fn run<'p>(program: &'p Program, system: &dyn System) -> Ran<'p> {
@@ -95,6 +100,8 @@ impl<'p, 's> Vm<'p, 's> {
         max_bytes: c.bytes.map_or(0, |l| l.value),
         listeners: None,
         procs: None,
+        starts: program.starts().unwrap_or_default(),
+        unit: program.funcs.len(),
         }
     }
 
@@ -313,6 +320,27 @@ impl<'p> Vm<'p, '_> {
                     (Func::FindingHit, Some(ExprKind::Str(s))) => Value::Finding(Finding::Hit(s)),
                     (Func::FindingSkipped, Some(ExprKind::Str(s))) => Value::Finding(Finding::Skipped(s)),
                     _ => self.call(*f, vals)?,
+                }
+            }
+            ExprKind::Invoke(k, args) => {
+                let k = *k as usize;
+                let vals = self.all(args)?;
+                let program = self.program;
+                let (Some(f), Some(start)) = (program.funcs.get(k), self.starts.get(k).copied()) else { return broken("没有这个函数") };
+                if k >= self.unit || vals.len() != f.params as usize {
+                    return broken("这个函数不能这样调用");
+                }
+                // 没有递归，一个函数同一时刻只在跑一次：参数直接放进它自己的那几个变量里。
+                for (id, v) in (start..).zip(vals) {
+                    self.set(id, v)?;
+                }
+                let outer = std::mem::replace(&mut self.unit, k);
+                let out = self.block(&f.body);
+                self.unit = outer;
+                match out {
+                    Ok(v) | Err(Exit::Return(v)) => v,
+                    Err(Exit::Stop(s)) => return Err(Exit::Stop(s)),
+                    Err(Exit::Break | Exit::Continue) => return broken("离开了不存在的循环"),
                 }
             }
             ExprKind::Make(v, args) => {

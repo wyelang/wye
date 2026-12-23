@@ -1,4 +1,4 @@
-// 期望 5:8 不能自己定义函数
+// 期望 5:8 没有 `is_bad` 这个函数
 check t() -> Finding
     total
 {

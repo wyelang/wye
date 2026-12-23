@@ -31,6 +31,12 @@ fn comment(text: &str) -> String {
     text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
 
+/// 这个探针在生成的文件里占了哪些函数名：它自己的，加上它定义的各个函数的。
+pub fn names(p: &Program) -> Vec<String> {
+    let e = Emit { p };
+    std::iter::once(p.name.clone()).chain((0..).take(p.funcs.len()).map(|k| e.helper(k))).collect()
+}
+
 pub fn probe(file: &str, admitted: &Admitted) -> R<String> {
     let p = admitted.program();
     let e = Emit { p };
@@ -42,6 +48,16 @@ pub fn probe(file: &str, admitted: &Admitted) -> R<String> {
         out += &format!("    if {}.len() > {max} {{\n        return Err(Refused::TooLong);\n    }}\n", e.var(i));
     }
     out += &format!("    Ok({})\n}}\n", e.block(&p.body, 1)?);
+    // 探针自己定义的函数：各写成一个不公开的函数，名字前面带着探针的名字（一个文件里可以有好几个探针）。
+    let starts = p.starts().ok_or("函数的变量个数和变量表对不上")?;
+    for ((k, f), start) in (0..).zip(&p.funcs).zip(starts) {
+        let mut params = Vec::new();
+        for id in start..start.saturating_add(f.params) {
+            let local = p.locals.get(id as usize).ok_or("函数的参数不在变量表里")?;
+            params.push(format!("{}: {}", e.var(id), ty(&local.ty)?));
+        }
+        out += &format!("\nfn {}<'a>({}) -> Result<{}, Refused> {{\n    Ok({})\n}}\n", e.helper(k), params.join(", "), ty(&f.ret)?, e.block(&f.body, 1)?);
+    }
     Ok(out)
 }
 
@@ -77,6 +93,14 @@ impl Emit<'_> {
         match self.p.locals.get(id as usize) {
             Some(l) if plain(&l.name) && !l.name.starts_with(|c: char| c.is_ascii_digit()) => format!("{}_{id}", l.name),
             _ => format!("v_{id}"),
+        }
+    }
+
+    /// 探针自己定义的第 `k` 个函数在 Rust 里叫什么。
+    fn helper(&self, k: u32) -> String {
+        match self.p.funcs.get(k as usize) {
+            Some(f) if plain(&f.name) => format!("{}__{}", self.p.name, f.name),
+            _ => format!("{}__f{k}", self.p.name),
         }
     }
 
@@ -143,6 +167,7 @@ impl Emit<'_> {
             ExprKind::Bool(b) => b.to_string(),
             ExprKind::Local(id) => self.var(*id),
             ExprKind::Call(f, args) => call(*f, &args.iter().map(sub).collect::<R<Vec<_>>>()?)?,
+            ExprKind::Invoke(k, args) => format!("{}({})?", self.helper(*k), all(args)?),
             ExprKind::Make(v, args) => {
                 let types = match &e.ty {
                     Ty::Option(t) => ty(t)?,

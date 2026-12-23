@@ -22,6 +22,7 @@ pub fn check(program: &Program) -> R<Card> {
 pub fn check_on_this_stack(program: &Program) -> R<Card> {
     let contract = &program.contract;
     rules::name(&program.name).map_err(|p| diag(program.at, p))?;
+    helpers(program)?;
     if program.is_probe() {
         return pure(program).map(|()| Card::new(program, Vec::new()));
     }
@@ -40,6 +41,23 @@ pub fn check_on_this_stack(program: &Program) -> R<Card> {
     }
     unused(contract, &seen)?;
     Ok(Card::new(program, seen.outcomes))
+}
+
+/// 函数什么都不碰，也不下结论：碰系统的调用、结论都只会出现在检查自己的程序体里，
+/// 所以下面核对权限时，函数里面没有要看的东西。
+fn helpers(program: &Program) -> R<()> {
+    let mut first: Option<Diag> = None;
+    for func in &program.funcs {
+        walk::exprs_in(&func.body, &mut |e| {
+            if let (None, ExprKind::Call(f, _)) = (&first, &e.kind) {
+                if f.needs().is_some() || f.concludes() {
+                    let what = if f.concludes() { "函数里不能下结论" } else { "函数里不能碰系统" };
+                    first = Some(Diag::new(span(e.at), format!("{what}：`{}` 里调用了 {}", func.name, f.name())).hint("函数只算给它的数据。读文件、看端口和进程、下结论都写在 check 里，把读到的内容当参数传给函数"));
+                }
+            }
+        });
+    }
+    first.map_or(Ok(()), Err)
 }
 
 /// 探针什么都不碰：契约里没有权限，程序里没有碰系统的调用，也不下结论。

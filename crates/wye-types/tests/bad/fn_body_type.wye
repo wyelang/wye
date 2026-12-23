@@ -1,0 +1,3 @@
+// 期望 2:26 函数 `pick` 最后要给出一个 Int，这里是 Bool
+fn pick(a: Int) -> Int { a > 1 }
+check t() -> Finding total { if pick(1) == 1 { } Finding::pass() }

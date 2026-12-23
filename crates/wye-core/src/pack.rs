@@ -10,11 +10,14 @@
 //! - **函数、变体、字段写名字，不写编号**。标准库以后增减、调换顺序，旧包里的意思不会悄悄变成另一个函数；不认识的名字直接拒。
 //! - **不带源文件里的位置，也不带变量的名字**。它们不影响程序做什么，几丁也不看；包里只有会被核对的东西。
 //!
+//! 版本有两个：没有自己定义函数的程序是版本 0，和加函数之前一个字节都不差，所以旧节点照样认；
+//! 有函数的是版本 1，变量表后面多一张函数表（不能是空的——空的就该写成版本 0）。旧节点不认版本 1，整包拒掉。
+//!
 //! 包可能是故意构造的：长度、套的层数都有上限，读到一半没了、多出来、不认识，一律是报错，不会崩。
 
 use std::fmt;
 
-use crate::ir::{Arm, At, BinOp, Block, Contract, Expr, ExprKind, Grant, Iter, Limit, Local, Pat, Program, Stmt, UnOp, VERSION};
+use crate::ir::{Arm, At, BinOp, Block, Contract, Expr, ExprKind, Function, Grant, Iter, Limit, Local, Pat, Program, Stmt, UnOp, VERSION, VERSION_WITH_FUNCS};
 use crate::stdlib::{Field, Func, Variant};
 use crate::ty::{Ty, MAX_TY_DEPTH};
 
@@ -56,13 +59,21 @@ pub fn encode(p: &Program) -> Option<Vec<u8>> {
         return None;
     }
     let mut w = Writer(MAGIC.to_vec());
-    w.num(u64::from(VERSION));
+    w.num(u64::from(p.version()));
     w.text(&p.name);
     w.contract(&p.contract);
     w.list(&p.locals, |w, l| {
         w.ty(&l.ty);
         w.flag(l.mutable);
     });
+    if !p.funcs.is_empty() {
+        w.list(&p.funcs, |w, f| {
+            w.num(u64::from(f.locals));
+            w.num(u64::from(f.params));
+            w.ty(&f.ret);
+            w.block(&f.body);
+        });
+    }
     w.block(&p.body);
     (w.0.len() <= MAX_PACK).then_some(w.0)
 }
@@ -214,6 +225,11 @@ impl Writer {
                 self.text(f.name());
                 self.list(args, Writer::expr);
             }
+            ExprKind::Invoke(k, args) => {
+                self.byte(17);
+                self.num(u64::from(*k));
+                self.list(args, Writer::expr);
+            }
             ExprKind::Make(v, args) => {
                 self.byte(5);
                 self.text(v.name());
@@ -315,7 +331,7 @@ impl Writer {
 
 /// 把一个包读成程序。读得出来只说明格式对，不说明程序守规矩——那是几丁的事。
 pub fn decode(bytes: &[u8]) -> R<Program> {
-    let mut r = Reader { bytes, at: 0, depth: 0 };
+    let mut r = Reader { bytes, at: 0, depth: 0, funcs: false };
     if bytes.len() > MAX_PACK {
         return r.bad(format!("程序包有 {} 字节，最多 {MAX_PACK}", bytes.len()));
     }
@@ -324,23 +340,30 @@ pub fn decode(bytes: &[u8]) -> R<Program> {
     }
     r.at = MAGIC.len();
     let version = r.num()?;
-    if version != u64::from(VERSION) {
-        return r.bad(format!("程序包是版本 {version} 的，这里只认版本 {VERSION}"));
+    if version != u64::from(VERSION) && version != u64::from(VERSION_WITH_FUNCS) {
+        return r.bad(format!("程序包是版本 {version} 的，这里只认版本 {VERSION} 和 {VERSION_WITH_FUNCS}"));
     }
+    r.funcs = version == u64::from(VERSION_WITH_FUNCS);
     let name = r.text()?.to_string();
     let contract = r.contract()?;
     let locals = r.list(|r| Ok(Local { name: String::new(), ty: r.ty(1)?, mutable: r.flag()? }))?;
+    let funcs = if r.funcs { r.list(|r| Ok(Function { name: String::new(), at: At::default(), locals: r.id()?, params: r.id()?, ret: r.ty(1)?, body: r.block()? }))? } else { Vec::new() };
+    if r.funcs && funcs.is_empty() {
+        return r.bad(format!("版本 {VERSION_WITH_FUNCS} 的程序包里至少要有一个函数：没有函数的程序要写成版本 {VERSION}"));
+    }
     let body = r.block()?;
     if r.at != bytes.len() {
         return r.bad("程序已经结束，后面还有多余的字节");
     }
-    Ok(Program { name, at: At::default(), params: Vec::new(), ret: Ty::Finding, contract, locals, body })
+    Ok(Program { name, at: At::default(), params: Vec::new(), ret: Ty::Finding, contract, locals, funcs, body })
 }
 
 struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
     depth: u32,
+    /// 这个包是带函数的那个版本：只有它里面可以有对函数的调用。
+    funcs: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -391,7 +414,7 @@ impl<'a> Reader<'a> {
     fn id(&mut self) -> R<u32> {
         match u32::try_from(self.num()?) {
             Ok(id) => Ok(id),
-            Err(_) => self.bad("变量编号太大"),
+            Err(_) => self.bad("编号太大"),
         }
     }
 
@@ -531,6 +554,7 @@ impl<'a> Reader<'a> {
             14 => ExprKind::Return(self.boxed()?),
             15 => ExprKind::Break,
             16 => ExprKind::Continue,
+            17 if self.funcs => ExprKind::Invoke(self.id()?, self.list(Self::expr)?),
             _ => return self.bad("不认识的表达式"),
         })
     }
@@ -576,7 +600,7 @@ mod tests {
     }
 
     fn reader(bytes: &[u8]) -> Reader<'_> {
-        Reader { bytes, at: 0, depth: 0 }
+        Reader { bytes, at: 0, depth: 0, funcs: false }
     }
 
     #[test]
@@ -599,7 +623,7 @@ mod tests {
 
     fn tiny() -> Program {
         let pass = Expr { ty: Ty::Finding, kind: ExprKind::Call(Func::FindingPass, Vec::new()), at: At::default() };
-        Program { name: "t".into(), at: At::default(), params: Vec::new(), ret: Ty::Finding, contract: Contract { steps: Some(Limit { value: 1, at: At::default() }), total: true, ..Contract::default() }, locals: Vec::new(), body: Block { stmts: Vec::new(), tail: Some(Box::new(pass)), ty: Ty::Finding } }
+        Program { name: "t".into(), at: At::default(), params: Vec::new(), ret: Ty::Finding, contract: Contract { steps: Some(Limit { value: 1, at: At::default() }), total: true, ..Contract::default() }, locals: Vec::new(), funcs: Vec::new(), body: Block { stmts: Vec::new(), tail: Some(Box::new(pass)), ty: Ty::Finding } }
     }
 
     /// 最小的一个包，逐个字节写出来：格式变了，这里会先知道。
@@ -626,6 +650,57 @@ mod tests {
         want.pop();
         want[4] = 9;
         assert!(decode(&want).unwrap_err().msg.contains("版本 9"));
+    }
+
+    /// 带一个函数的最小的包：`fn one() -> Int { 1 }`，程序体里调用它一次。
+    fn with_func() -> Program {
+        let at = At::default();
+        let int = |kind| Expr { ty: Ty::Int, kind, at };
+        let mut p = tiny();
+        p.funcs.push(Function { name: String::new(), at, locals: 0, params: 0, ret: Ty::Int, body: Block { stmts: Vec::new(), tail: Some(Box::new(int(ExprKind::Int(1)))), ty: Ty::Int } });
+        let cond = Expr { ty: Ty::Bool, kind: ExprKind::Binary(BinOp::Eq, Box::new(int(ExprKind::Invoke(0, Vec::new()))), Box::new(int(ExprKind::Int(1)))), at };
+        p.body.stmts.push(Stmt::Expr(Expr { ty: Ty::Unit, kind: ExprKind::If(Box::new(cond), Block { stmts: Vec::new(), tail: None, ty: Ty::Unit }, None), at }));
+        p
+    }
+
+    #[test]
+    fn functions_make_it_version_one() {
+        let p = with_func();
+        let bytes = encode(&p).unwrap();
+        let mut want = b"WYE\0".to_vec();
+        want.push(1); // 版本
+        want.extend([1, b't', 0, 0, 0, 0, 1, 1, 0, 1]); // 名字和契约，同上
+        want.push(0); // 没有变量
+        want.push(1); // 一个函数
+        want.extend([0, 0, 0]); // 0 个变量，0 个参数，交出 Int
+        want.extend([0, 0, 1, 0, 0, 2]); // 块：Int，没有语句，结尾是数字 1
+        want.extend([5, 1]); // 程序体：Finding，一句话
+        want.extend([5, 3, 11]); // 这句话是一个表达式：Unit，没有 else 的 if
+        want.extend([1, 8, 2, b'=', b'=']); // 条件：Bool，==
+        want.extend([0, 17, 0, 0]); // 左边：Int，调用第 0 个函数，没有参数
+        want.extend([0, 0, 2]); // 右边：数字 1
+        want.extend([3, 0, 0]); // if 的块：Unit，空的
+        want.extend([1, 5, 4, 13]);
+        want.extend(b"Finding::pass");
+        want.push(0);
+        assert_eq!(bytes, want);
+        assert_eq!(decode(&bytes), Ok(p));
+        for cut in 0..bytes.len() {
+            assert!(decode(&bytes[..cut]).is_err(), "{cut}");
+        }
+        // 同一串字节标成版本 0：没有函数表，多出来的读不通。
+        let mut old = bytes.clone();
+        old[4] = 0;
+        assert!(decode(&old).is_err());
+        // 版本 0 里不许有对函数的调用。
+        let mut p = with_func();
+        p.funcs.clear();
+        assert!(decode(&encode(&p).unwrap()).unwrap_err().msg.contains("不认识的表达式"));
+        // 版本 1 而函数表是空的：同一个程序的另一种写法，不收。
+        let mut empty = encode(&tiny()).unwrap();
+        empty[4] = 1;
+        empty.insert(15, 0);
+        assert!(decode(&empty).unwrap_err().msg.contains("至少要有一个函数"), "{:?}", decode(&empty));
     }
 
     #[test]

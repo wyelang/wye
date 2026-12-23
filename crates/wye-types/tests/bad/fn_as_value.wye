@@ -1,0 +1,3 @@
+// 期望 3:38 `pick` 是函数，要带括号调用
+fn pick(a: Int) -> Int { a }
+check t() -> Finding total { let f = pick; if f == 1 { } Finding::pass() }

@@ -1,0 +1,60 @@
+// 旧格式做不了；没有函数的时候也写得出来，只是“取第几段”“选项里有没有这一个”要各抄好几遍。
+// 检查 /etc/fstab 里 /tmp 和 /dev/shm 这两个谁都能写的目录，挂载时有没有同时带 nodev、nosuid、noexec。
+// 只看 /etc/fstab 里写了的；没有写进去的挂载点不在这项检查里。
+check tmp_mount_options() -> Finding
+    reads  "/etc/fstab"
+    budget steps 7_000_000, bytes 16K
+    total
+{
+    let Ok(text) = fs::read("/etc/fstab", max: 16K) else {
+        return Finding::skipped("读不到 /etc/fstab");
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with("#") {
+            continue;
+        }
+        // 设备、挂载点、文件系统、选项：挂载点是第 1 段，选项是第 3 段。
+        let (Some(dir), Some(options)) = (field(line, 1), field(line, 3)) else {
+            continue;
+        };
+        if dir == "/tmp" && !hardened(options) {
+            return Finding::hit("/tmp 挂载时没有同时带 nodev、nosuid、noexec");
+        }
+        if dir == "/dev/shm" && !hardened(options) {
+            return Finding::hit("/dev/shm 挂载时没有同时带 nodev、nosuid、noexec");
+        }
+    }
+    Finding::pass()
+}
+
+// 一行里用空格或 Tab 隔开的第 n 段（从 0 数起）；连着几个空白算一个。
+fn field(line: Str, n: Int) -> Option<Str> {
+    let mut at = 0;
+    for chunk in line.split(" ") {
+        for word in chunk.split("\t") {
+            if word.is_empty() {
+                continue;
+            }
+            if at == n {
+                return Some(word);
+            }
+            at += 1;
+        }
+    }
+    None
+}
+
+// 用逗号隔开的一串选项里有没有这一个。
+fn has_option(options: Str, name: Str) -> Bool {
+    for option in options.split(",") {
+        if option == name {
+            return true;
+        }
+    }
+    false
+}
+
+fn hardened(options: Str) -> Bool {
+    has_option(options, "nodev") && has_option(options, "nosuid") && has_option(options, "noexec")
+}

@@ -1,4 +1,4 @@
-//! `wye/examples/*.wye`：13 个样例都要解析通过；再拿它们当种子，确认解析器对任何输入都不会崩。
+//! `wye/examples/*.wye`：14 个样例都要解析通过；再拿它们当种子，确认解析器对任何输入都不会崩。
 
 use std::path::{Path, PathBuf};
 
@@ -20,7 +20,7 @@ fn examples() -> Vec<(String, String)> {
 #[test]
 fn all_examples_parse() {
     let all = examples();
-    assert_eq!(all.len(), 13, "六种旧检查各一个，再加七个旧格式做不了的");
+    assert_eq!(all.len(), 14, "六种旧检查各一个，七个旧格式做不了的，再加一个用函数的");
     for (name, text) in &all {
         let file = parse(text).unwrap_or_else(|d| panic!("{}", d.render(&Source::new(text), name)));
         let c = &file.check;

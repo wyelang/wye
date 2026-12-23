@@ -5,9 +5,15 @@
 
 use crate::ir::{Block, Expr, ExprKind, Iter, Program, Stmt};
 
-/// 对程序里的每个表达式调用一次 `f`。
+/// 对程序里的每个表达式调用一次 `f`：先是各个函数里的，再是程序体里的。
 pub fn exprs<'a>(program: &'a Program, f: &mut dyn FnMut(&'a Expr)) {
+    program.funcs.iter().for_each(|func| block(&func.body, f));
     block(&program.body, f);
+}
+
+/// 只走这一段代码（调用到的函数不跟进去）。
+pub fn exprs_in<'a>(body: &'a Block, f: &mut dyn FnMut(&'a Expr)) {
+    block(body, f);
 }
 
 fn block<'a>(b: &'a Block, f: &mut dyn FnMut(&'a Expr)) {
@@ -40,7 +46,7 @@ fn block<'a>(b: &'a Block, f: &mut dyn FnMut(&'a Expr)) {
 
 fn expr<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
     match &e.kind {
-        ExprKind::Call(_, items) | ExprKind::Make(_, items) | ExprKind::Tuple(items) => items.iter().for_each(|i| expr(i, f)),
+        ExprKind::Call(_, items) | ExprKind::Invoke(_, items) | ExprKind::Make(_, items) | ExprKind::Tuple(items) => items.iter().for_each(|i| expr(i, f)),
         ExprKind::Field(inner, _) | ExprKind::Unary(_, inner) | ExprKind::Return(inner) => expr(inner, f),
         ExprKind::Binary(_, a, b) => {
             expr(a, f);

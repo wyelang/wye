@@ -1,0 +1,6 @@
+// 期望 3:13 函数里不能下结论
+fn there(n: Int) -> Bool {
+    let _ = Finding::hit("x");
+    n > 0
+}
+check t() -> Finding total { if there(1) { } Finding::pass() }

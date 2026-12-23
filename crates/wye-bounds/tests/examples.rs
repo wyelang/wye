@@ -1,4 +1,4 @@
-//! `wye/examples/*.wye`：13 个样例四层都过，预算是按算出来的最坏情况写的，少给一步都过不了。
+//! `wye/examples/*.wye`：14 个样例四层都过，预算是按算出来的最坏情况写的，少给一步都过不了。
 
 use std::path::{Path, PathBuf};
 
@@ -29,7 +29,7 @@ fn sample_policy() -> Policy {
 /// 每个样例最坏要多少步、读进多少字节。价目表或者算法一变，这张表就会对不上：
 /// 那时要回头看的是 `wye_core::cost` 和 README 4.3，不是把新数字抄进来了事。
 /// 01、07、10 这三个数是对着价目表用手算过的（算式在 `rules.rs` 里同样写法的测试旁边）；其余的是钉在这里防止悄悄变化。
-const WORST: [(&str, u64, u64); 13] = [
+const WORST: [(&str, u64, u64); 14] = [
     ("01_file_exists.wye", 69, 0),
     ("02_file_contains.wye", 8_280, 256 << 10),
     ("03_file_lacks.wye", 8_285, 256 << 10),
@@ -43,12 +43,13 @@ const WORST: [(&str, u64, u64); 13] = [
     ("11_password_max_days.wye", 11_600_004, 256 << 10),
     ("12_root_password_ssh.wye", 16_113_895, 512 << 10),
     ("13_ssh_root_login_effective.wye", 9_056_602, 128 << 10),
+    ("14_tmp_mount_options.wye", 6_690_890, 16 << 10),
 ];
 
 #[test]
 fn every_example_has_a_worst_case_and_a_budget_that_covers_it() {
     let all = examples();
-    assert_eq!(all.len(), 13);
+    assert_eq!(all.len(), 14);
     let policy = sample_policy();
     for ((name, text), (want_name, steps, bytes)) in all.iter().zip(WORST) {
         assert_eq!(name, want_name);

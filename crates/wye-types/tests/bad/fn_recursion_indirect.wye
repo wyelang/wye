@@ -1,0 +1,8 @@
+// 期望 6:5 又调用了自己
+fn ping(n: Int) -> Int {
+    pong(n)
+}
+fn pong(n: Int) -> Int {
+    ping(n)
+}
+check t() -> Finding total { if ping(3) == 0 { } Finding::pass() }

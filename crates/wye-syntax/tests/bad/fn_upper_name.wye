@@ -1,0 +1,3 @@
+// 期望 2:4 要用小写字母开头
+fn Helper() -> Int { 1 }
+check f() -> Finding total { Finding::pass() }

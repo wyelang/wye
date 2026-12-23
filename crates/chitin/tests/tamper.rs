@@ -30,6 +30,10 @@ enum Part<'a> {
 /// 走遍程序，对每个部分调用一次 `f`。
 fn parts(p: &mut Program, f: &mut dyn FnMut(Part)) {
     p.locals.iter_mut().for_each(|l| f(Part::Ty(&mut l.ty)));
+    for func in &mut p.funcs {
+        f(Part::Ty(&mut func.ret));
+        block(&mut func.body, f);
+    }
     block(&mut p.body, f);
 }
 
@@ -64,7 +68,7 @@ fn expr(e: &mut Expr, f: &mut dyn FnMut(Part)) {
     f(Part::Ty(&mut e.ty));
     f(Part::Expr(e));
     match &mut e.kind {
-        ExprKind::Call(_, items) | ExprKind::Make(_, items) | ExprKind::Tuple(items) => items.iter_mut().for_each(|i| expr(i, f)),
+        ExprKind::Call(_, items) | ExprKind::Invoke(_, items) | ExprKind::Make(_, items) | ExprKind::Tuple(items) => items.iter_mut().for_each(|i| expr(i, f)),
         ExprKind::Field(inner, _) | ExprKind::Unary(_, inner) | ExprKind::Return(inner) => expr(inner, f),
         ExprKind::Binary(_, a, b) => {
             expr(a, f);
@@ -232,12 +236,15 @@ fn changing_any_permission_is_refused() {
         one(&name, &p, &|p| p.contract.stats.push(grant("/etc/other")));
         one(&name, &p, &|p| p.contract.ports = if p.contract.ports.is_some() { None } else { Some(Default::default()) });
         one(&name, &p, &|p| p.contract.procs = if p.contract.procs.is_some() { None } else { Some(Default::default()) });
-        // 程序里每一个写着路径的地方。
+        // 每一次碰系统的调用里写着的路径。（别处长得像路径的文字只是拿来比的，比如 14 里的 "/tmp"。）
         for changed in each_change(&p, &|part| match part {
-            Part::Expr(Expr { kind: ExprKind::Str(s), .. }) if wye_core::rules::readable(s).is_ok() => {
-                *s = "/etc/shadow-".into();
-                true
-            }
+            Part::Expr(Expr { kind: ExprKind::Call(f, args), .. }) if f.needs().is_some() => match args.first_mut() {
+                Some(Expr { kind: ExprKind::Str(s), .. }) => {
+                    *s = "/etc/shadow-".into();
+                    true
+                }
+                _ => false,
+            },
             _ => false,
         }) {
             tried.set(tried.get() + 1);
@@ -257,6 +264,71 @@ fn changing_any_permission_is_refused() {
         }
     }
     assert!(tried.get() > 90, "{}", tried.get());
+}
+
+/// 带函数的程序：调用指到别处、变量的段划错、函数多了少了换了位置、函数里碰系统或者下结论，一个都不放行。
+#[test]
+fn damaging_a_function_is_refused() {
+    let (_, p) = examples().into_iter().find(|(name, _)| name.starts_with("14_")).unwrap();
+    // 核心表示里被调用的排在前面：field、has_option 谁也不调用，hardened 调用 has_option。
+    assert_eq!(p.funcs.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["field", "has_option", "hardened"]);
+    assert!(check(p.clone()).is_ok());
+    let refused = |what: &str, p: Program, layer: Layer, why: &str| {
+        let refusal = check(p).expect_err(what);
+        assert!(refusal.layer == layer && refusal.msg.contains(why), "{what}: {refusal}");
+    };
+    // 每一处调用，改成调用别的每一个函数（包括不存在的）：参数对不上、调用了自己或者排在后面的、有函数没人调用了。
+    let mut tried = 0;
+    for other in 0..5u32 {
+        for changed in each_change(&p, &|part| match part {
+            Part::Expr(Expr { kind: ExprKind::Invoke(k, _), .. }) if *k != other => {
+                *k = other;
+                true
+            }
+            _ => false,
+        }) {
+            tried += 1;
+            assert_eq!(check(changed).expect_err("换了调用的函数").layer, Layer::Types);
+        }
+    }
+    // 程序里一共 7 处调用：check 里 4 处（field 两次、hardened 两次），hardened 里 3 处。每处有 4 个别的去处。
+    assert_eq!(tried, 7 * 4);
+    // 自己调用自己、调用排在后面的，说得出是为什么。
+    let mut q = p.clone();
+    q.funcs.swap(1, 2);
+    refused("两个函数换了位置", q, Layer::Types, "只能调用排在前面的");
+    // 每个函数的变量个数、参数个数多一个少一个：和变量表对不上，或者有变量落到了别人的段里。
+    for k in 0..p.funcs.len() {
+        for by in [1u32, u32::MAX] {
+            let mut q = p.clone();
+            q.funcs[k].locals = q.funcs[k].locals.wrapping_add(by);
+            assert_eq!(check(q).expect_err("变量个数").layer, Layer::Types, "{k}");
+            let mut q = p.clone();
+            q.funcs[k].params = q.funcs[k].params.wrapping_add(by);
+            assert_eq!(check(q).expect_err("参数个数").layer, Layer::Types, "{k}");
+        }
+    }
+    // 少一个函数、多一个没人调用的函数。
+    let mut q = p.clone();
+    q.funcs.pop();
+    assert_eq!(check(q).expect_err("少一个函数").layer, Layer::Types);
+    let mut q = p.clone();
+    q.funcs.push(q.funcs[0].clone());
+    assert_eq!(check(q).expect_err("多一个函数").layer, Layer::Types);
+    let mut q = p.clone();
+    q.funcs.clear();
+    assert_eq!(check(q).expect_err("没有函数").layer, Layer::Types);
+    // 函数里碰系统：哪怕契约里声明了也不行。函数里下结论也不行。
+    let text = |s: &str| Expr { ty: Ty::Str, kind: ExprKind::Str(s.into()), at: Default::default() };
+    let mut q = p.clone();
+    q.contract.stats.push(Grant { path: "/etc/fstab".into(), at: Default::default() });
+    let tail = q.funcs[1].body.tail.as_mut().unwrap();
+    assert_eq!(tail.kind, ExprKind::Bool(false));
+    tail.kind = ExprKind::Call(Func::FsExists, vec![text("/etc/fstab")]);
+    refused("函数里碰系统", q, Layer::Perms, "函数里调用了 fs::exists");
+    let mut q = p.clone();
+    q.funcs[1].body.stmts.insert(0, Stmt::Let { pat: Pat::Wild, init: Expr { ty: Ty::Finding, kind: ExprKind::Call(Func::FindingHit, vec![text("x")]), at: Default::default() }, else_: None });
+    refused("函数里下结论", q, Layer::Perms, "函数里调用了 Finding::hit");
 }
 
 /// 预算少一步、少一个字节、不写、去掉 `total`，读取的上限改大：一个都不放行。正好够的放行。

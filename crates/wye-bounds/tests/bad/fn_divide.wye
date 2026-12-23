@@ -1,0 +1,9 @@
+// 期望 3:13 除数可能是 0
+fn share(total: Int, parts: Int) -> Int {
+    total / parts
+}
+check t() -> Finding reads "/etc/motd" budget steps 1000, bytes 64 total {
+    let Ok(text) = fs::read("/etc/motd", max: 64) else { return Finding::skipped("读不了"); };
+    let Some(n) = text.trim().parse_int() else { return Finding::skipped("不是数字"); };
+    if share(100, n) > 10 { Finding::hit("太多") } else { Finding::pass() }
+}

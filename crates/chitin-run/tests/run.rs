@@ -20,6 +20,16 @@ fn compile(contract: &str, body: &str) -> Admitted {
     chitin::admit(&pack::encode(&program).unwrap()).unwrap()
 }
 
+/// 同上，前面带着几个函数。
+fn compile_with(fns: &str, body: &str) -> Admitted {
+    let text = format!("{fns} check t() -> Finding budget steps 1 total {{ {body} }}");
+    let mut program = wye_types::check_source(&text).unwrap_or_else(|d| panic!("{}：{text}", d.msg));
+    wye_perms::check(&program).unwrap_or_else(|d| panic!("{}：{text}", d.msg));
+    let worst = wye_bounds::measure_on_this_stack(&program).unwrap_or_else(|d| panic!("{}：{text}", d.msg));
+    program.contract.steps = Some(Limit { value: worst.steps, at: Default::default() });
+    chitin::admit(&pack::encode(&program).unwrap()).unwrap()
+}
+
 fn with_file(content: &[u8]) -> Sandbox {
     let mut s = Sandbox::default();
     s.files.insert("/t".into(), (content.to_vec(), 0o644));
@@ -244,6 +254,38 @@ fn steps_add_up() {
     }
 }
 
+/// 调用自己定义的函数。步数照价目表手算：调用 1 步，参数照算，函数体走到哪算到哪。
+#[test]
+fn calling_a_function() {
+    let ask = |fns: &str, cond: &str| {
+        let admitted = compile_with(fns, &format!("if {cond} {{ Finding::hit(\"y\") }} else {{ Finding::pass() }}"));
+        let ran = run_on_this_stack(&admitted, &Sandbox::default());
+        assert!(ran.steps <= admitted.steps(), "{cond}");
+        (ran.outcome == Ok(Finding::Hit("y")), ran.steps)
+    };
+    // if 1、比较 1、调用 1、参数 1；函数体：加 1、两个变量 2；数 1；走进去的那一支 2。
+    assert_eq!(ask("fn twice(n: Int) -> Int { n + n }", "twice(4) == 8"), (true, 10));
+    assert_eq!(ask("fn twice(n: Int) -> Int { n + n }", "twice(4) == 9"), (false, 10));
+    // 提前 return：后面的不走。函数体：语句 1、if 1、比较 3、语句 1、return 1、数 1 = 8；外面 if 1、比较 1、调用 1、参数 1、数 1、那一支 2。
+    let clamp = "fn clamp(n: Int) -> Int { if n > 9 { return 9; } n }";
+    assert_eq!(ask(clamp, "clamp(50) == 9"), (true, 7 + 8));
+    // 没有提前离开：语句 1、if 1、比较 3、最后的 n 1 = 6。
+    assert_eq!(ask(clamp, "clamp(5) == 5"), (true, 7 + 6));
+    // 函数在循环里 return：离开的是函数，不是 check。
+    // for 的头 3；i 从 0 到 3 每圈 8（圈 1、模式 1、if 1、比较 1、乘 1、三个变量 3）；i 是 4 的那一圈再加 3（语句、return、变量）。
+    assert_eq!(ask("fn root(n: Int) -> Int { for i in 0..10 { if i * i > n { return i; } } 10 }", "root(10) == 4"), (true, 7 + 3 + 4 * 8 + 11));
+    // 一圈都没有离开：走满 10 圈，再加最后的 10。
+    assert_eq!(ask("fn root(n: Int) -> Int { for i in 0..10 { if i * i > n { return i; } } 10 }", "root(99) == 10"), (true, 7 + 3 + 10 * 8 + 1));
+    // 函数里调用函数，参数是文字。on：match 1、split_once 1、变量 1、文字 1、扫 8 个字节 1；模式 4 个节点（Some、元组、_、v）；
+    // 调用 is_yes 1、参数 1；is_yes：比 1、trim 1、变量 1、扫 1、文字 1、扫 1。外面 if 1、调用 1、参数 1、那一支 2。
+    let yes = "fn is_yes(v: Str) -> Bool { v.trim().eq_ignore_case(\"yes\") } fn on(line: Str) -> Bool { match line.split_once(\"=\") { Some((_, v)) => is_yes(v), None => false } }";
+    assert_eq!(ask(yes, "on(\"a= YES \")"), (true, 5 + 5 + 4 + 2 + 6));
+    // 没有等号：match 1、split_once 3、扫 1；试 Some 1、试 None 1；false 1。
+    assert_eq!(ask(yes, "on(\"a\")"), (false, 5 + 5 + 2 + 1));
+    // 同一个函数调用两次，各用各的参数；前一次的不会留到后一次。
+    assert_eq!(ask(clamp, "clamp(50) + clamp(3) == 12"), (true, 7 + 1 + 8 + 2 + 6));
+}
+
 #[test]
 fn traps_are_not_shown_and_long_tables_are_not_cut() {
     let admitted = compile("sees ports", "for l in host::listeners() { if l.port == 23 { return Finding::hit(\"y\"); } } Finding::pass()");
@@ -315,7 +357,7 @@ fn example(name: &str) -> Admitted {
     chitin::check(wye_types::check_source(&text).unwrap()).unwrap_or_else(|e| panic!("{e} {:?}", program.0.name))
 }
 
-/// 十三个样例，各在有问题和没问题的环境里跑一遍；要读文件的，再试一次读不到。
+/// 十四个样例，各在有问题和没问题的环境里跑一遍；要读文件的，再试一次读不到。
 #[test]
 fn the_examples_say_what_they_should() {
     let hit = |m| Ok(Finding::Hit(m));
@@ -325,6 +367,7 @@ fn the_examples_say_what_they_should() {
     let root = hit("sshd 允许 root 用密码登录");
     let (d, inc) = ("/etc/ssh/sshd_config.d/", "Include /etc/ssh/sshd_config.d/*.conf");
     let included = format!("{sshd} {inc}\\nPermitRootLogin yes\\n");
+    let fstab = "file /etc/fstab";
     let cases: Vec<(&str, String, Result<Finding, Stop>)> = vec![
         ("01_file_exists", "file /etc/ld.so.preload x".into(), hit("存在 /etc/ld.so.preload")),
         ("01_file_exists", "".into(), pass.clone()),
@@ -372,6 +415,15 @@ fn the_examples_say_what_they_should() {
         ("13_ssh_root_login_effective", format!("{included}\nfile {d}50.conf Include /etc/x"), skipped("被引入的文件又引入了别的文件")),
         ("13_ssh_root_login_effective", format!("{included}\nfile {d}50.conf/x y"), skipped("sshd_config.d 里有读不了的文件")),
         ("13_ssh_root_login_effective", format!("{sshd} Include /etc/x\\nPermitRootLogin yes"), skipped("sshd_config 引入了别处的文件")),
+        ("14_tmp_mount_options", format!("{fstab} UUID=1 / ext4 defaults 0 1\\ntmpfs /tmp tmpfs defaults,nosuid 0 0\\n"), hit("/tmp 挂载时没有同时带 nodev、nosuid、noexec")),
+        // 隔开各段的可以是几个空格，也可以是 Tab；注释掉的行不算。
+        ("14_tmp_mount_options", format!("{fstab} #tmpfs /tmp tmpfs defaults 0 0\\n  tmpfs   /tmp\\ttmpfs \\t rw,nodev,nosuid,noexec 0 0\\ntmpfs /dev/shm tmpfs nodev,noexec 0 0"), hit("/dev/shm 挂载时没有同时带 nodev、nosuid、noexec")),
+        ("14_tmp_mount_options", format!("{fstab} tmpfs /tmp tmpfs noexec,nodev,nosuid 0 0\\ntmpfs /dev/shm tmpfs nosuid,size=1G,nodev,noexec 0 0"), pass.clone()),
+        // 选项要整个词对上：nodevice 不是 nodev。
+        ("14_tmp_mount_options", format!("{fstab} tmpfs /tmp tmpfs nodevice,nosuid,noexec 0 0"), hit("/tmp 挂载时没有同时带 nodev、nosuid、noexec")),
+        // 没写进 fstab 的、写不全的行，不在这项检查里。
+        ("14_tmp_mount_options", format!("{fstab} UUID=1 / ext4 defaults 0 1\\ntmpfs /tmp\\n/tmp\\n\\n"), pass.clone()),
+        ("14_tmp_mount_options", "".into(), skipped("读不到 /etc/fstab")),
     ];
     for (name, facts, want) in &cases {
         let admitted = example(name);
@@ -381,7 +433,7 @@ fn the_examples_say_what_they_should() {
     }
     let mut covered: Vec<_> = cases.iter().map(|c| c.0).collect();
     covered.dedup();
-    assert_eq!(covered.len(), 13);
+    assert_eq!(covered.len(), 14);
 }
 
 /// 算出来的上界离真的最坏情况有多远：给样例喂上专门为难它的文件。

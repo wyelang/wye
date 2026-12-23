@@ -1,9 +1,14 @@
 //! 第一层：每个表达式上写的类型都对，每个变量用在它活着的地方。
 //!
 //! 核心表示里类型全部写明了，所以这里不推导：由各个部分的类型算出整个表达式该是什么类型，和写着的比，不一样就拒。
+//!
+//! 程序自己定义的函数也在这里核对：它只收数据、只交数据；只能调用排在它前面的函数（所以没有递归）；
+//! 每个函数的变量在表里占连着的一段，别的函数和程序体碰不到；把调用都展开以后，程序不会太大、套得不会太深。
 
 use wye_core::cost::{MAX_INPUT, MAX_PARAMS};
+use wye_core::expand;
 use wye_core::ir::{BinOp, Block, Expr, ExprKind, Iter, LocalId, Pat, Program, Stmt, UnOp};
+use wye_core::rules::MAX_FUNCS;
 use wye_core::stdlib;
 use wye_core::ty::{Ty, MAX_TUPLE};
 
@@ -29,10 +34,25 @@ struct Cx<'a> {
     /// 现在在几层循环里面。
     loops: u32,
     fuel: u64,
+    /// 各个函数的变量从哪个编号开始。
+    starts: Vec<LocalId>,
+    /// 现在核对的这一段代码：它的变量是哪一段编号；`return` 后面要什么类型；
+    /// 它是第几个函数（程序体算排在所有函数后面的那一个）。
+    own: std::ops::Range<LocalId>,
+    ret: Ty,
+    unit: usize,
+    /// 第几个函数被调用过。
+    called: Vec<bool>,
 }
 
 pub fn check(p: &Program) -> R<()> {
-    let mut cx = Cx { program: p, life: vec![Life::Unborn; p.locals.len()], live: Vec::new(), loops: 0, fuel: cover::FUEL };
+    if p.funcs.len() > MAX_FUNCS {
+        return Err(format!("函数超过了 {MAX_FUNCS} 个"));
+    }
+    let Some(starts) = p.starts() else { return Err("各个函数的变量个数和变量表对不上".into()) };
+    // 程序体自己的变量排在最前面，到第一个函数的变量为止。
+    let main = starts.first().copied().unwrap_or(p.locals.len() as LocalId);
+    let mut cx = Cx { program: p, life: vec![Life::Unborn; p.locals.len()], live: Vec::new(), loops: 0, fuel: cover::FUEL, starts, own: 0..0, ret: Ty::Never, unit: 0, called: vec![false; p.funcs.len()] };
     for (i, l) in p.locals.iter().enumerate() {
         well_formed(&l.ty).map_err(|e| format!("变量 ${i}：{e}"))?;
     }
@@ -42,6 +62,10 @@ pub fn check(p: &Program) -> R<()> {
         (1..=MAX_PARAMS, t) if t.is_data() => well_formed(t).map_err(|e| format!("返回类型：{e}"))?,
         (n, t) => return Err(format!("{n} 个参数、给出 {t} 的程序，既不是检查也不是探针")),
     }
+    for k in 0..p.funcs.len() {
+        cx.function(k)?;
+    }
+    (cx.own, cx.ret, cx.unit) = (0..main, p.ret.clone(), p.funcs.len());
     for (i, max) in p.params.iter().enumerate() {
         if *max == 0 || *max > MAX_INPUT {
             return Err(format!("参数 ${i} 的上限不对"));
@@ -53,10 +77,14 @@ pub fn check(p: &Program) -> R<()> {
         want(&p.body.ty, &p.ret, "程序最后")?;
     }
     // 表里每个变量都恰好被声明了一次。
-    match cx.life.iter().position(|l| *l == Life::Unborn) {
-        Some(i) => Err(format!("变量 ${i} 在表里，程序里却没有声明它")),
-        None => Ok(()),
+    if let Some(i) = cx.life.iter().position(|l| *l == Life::Unborn) {
+        return Err(format!("变量 ${i} 在表里，程序里却没有声明它"));
     }
+    // 每个函数都有人调用：没人调用的函数，后面算上界时走不到，等于没有核对过。
+    if let Some(k) = cx.called.iter().position(|c| !c) {
+        return Err(format!("第 {k} 个函数没有被调用过"));
+    }
+    expand::check(p).map(|_| ()).map_err(|(_, e)| e.msg)
 }
 
 /// 一个值的类型：不太大，元组是 2 到 8 个成员，里面没有 `Never`。
@@ -100,6 +128,34 @@ fn merge<'t>(tys: impl Iterator<Item = &'t Ty>) -> R<Ty> {
 }
 
 impl Cx<'_> {
+    /// 第 `k` 个函数：头几个变量是参数，收的和交的都只能是数据。
+    fn function(&mut self, k: usize) -> R<()> {
+        let (f, start) = (&self.program.funcs[k], self.starts[k]);
+        if f.params as usize > MAX_PARAMS {
+            return Err(format!("第 {k} 个函数的参数超过了 {MAX_PARAMS} 个"));
+        }
+        well_formed(&f.ret).map_err(|e| format!("第 {k} 个函数的返回类型：{e}"))?;
+        if !f.ret.is_data() {
+            return Err(format!("第 {k} 个函数交出来的是 {}，不是数据", f.ret));
+        }
+        // `starts` 算出来了，说明这一段在表里面。
+        (self.own, self.ret, self.unit) = (start..start + f.locals, f.ret.clone(), k);
+        for id in start..start + f.params {
+            let ty = &self.program.locals[id as usize].ty;
+            if !ty.is_data() {
+                return Err(format!("第 {k} 个函数的参数是 {ty}，不是数据"));
+            }
+            self.declare(id, ty, false)?;
+        }
+        self.block(&f.body)?;
+        if f.body.ty != Ty::Never {
+            want(&f.body.ty, &f.ret, "函数最后")?;
+        }
+        // 参数也到头了：这个函数的变量，别处一个都用不了。
+        self.leave(0);
+        Ok(())
+    }
+
     fn leave(&mut self, mark: usize) {
         for id in self.live.split_off(mark) {
             self.life[id as usize] = Life::Gone;
@@ -111,6 +167,9 @@ impl Cx<'_> {
         let Some(l) = self.program.locals.get(id as usize) else { return Err(format!("没有变量 ${id}")) };
         if self.life[id as usize] != Life::Unborn {
             return Err(format!("变量 ${id} 声明了两次"));
+        }
+        if !self.own.contains(&id) {
+            return Err(format!("变量 ${id} 不是这一段代码的"));
         }
         want(&l.ty, ty, &format!("变量 ${id} "))?;
         if l.mutable && !plain {
@@ -254,6 +313,23 @@ impl Cx<'_> {
                 }
                 f.ret(recv)
             }
+            ExprKind::Invoke(k, args) => {
+                let k = *k as usize;
+                // 只能调用排在前面的：函数之间不会绕成圈，也就没有递归。
+                if k >= self.unit {
+                    return Err(format!("这里调用不了第 {k} 个函数：只能调用排在前面的"));
+                }
+                args.iter().try_for_each(|a| self.value(a))?;
+                let (f, start) = (&self.program.funcs[k], self.starts[k] as usize);
+                if f.params as usize != args.len() {
+                    return Err(format!("第 {k} 个函数的参数个数不对"));
+                }
+                for (param, a) in self.program.locals[start..].iter().zip(args) {
+                    want(&a.ty, &param.ty, "函数的参数")?;
+                }
+                self.called[k] = true;
+                f.ret.clone()
+            }
             ExprKind::Make(v, args) => {
                 args.iter().try_for_each(|a| self.value(a))?;
                 // `None`、`Ok(…)` 的完整类型看不出来，以写着的为准；写着的要真有这个变体，成员也要对得上。
@@ -339,7 +415,8 @@ impl Cx<'_> {
                 merge(arms.iter().map(|a| &a.body.ty))?
             }
             ExprKind::Return(inner) => {
-                self.typed(inner, &self.program.ret, "return ")?;
+                let ret = self.ret.clone();
+                self.typed(inner, &ret, "return ")?;
                 Ty::Never
             }
             ExprKind::Break | ExprKind::Continue if self.loops > 0 => Ty::Never,

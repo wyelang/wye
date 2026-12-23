@@ -1,0 +1,31 @@
+// 读懂 /etc/fstab 里的一行：给出（挂载点，选项）。注释、空行、写不全的行是 None。
+probe fstab_line(line: Str max 4K) -> Option<(Str, Str)>
+    budget steps 410_000
+    total
+{
+    let line = line.trim();
+    if line.starts_with("#") {
+        return None;
+    }
+    match (field(line, 1), field(line, 3)) {
+        (Some(dir), Some(options)) => Some((dir, options)),
+        _ => None,
+    }
+}
+
+// 一行里用空格或 Tab 隔开的第 n 段（从 0 数起）；连着几个空白算一个。
+fn field(line: Str, n: Int) -> Option<Str> {
+    let mut at = 0;
+    for chunk in line.split(" ") {
+        for word in chunk.split("\t") {
+            if word.is_empty() {
+                continue;
+            }
+            if at == n {
+                return Some(word);
+            }
+            at += 1;
+        }
+    }
+    None
+}

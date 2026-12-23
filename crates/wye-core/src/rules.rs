@@ -19,6 +19,9 @@ pub const MAX_OUTCOMES: usize = 8;
 /// 检查的名字最多这么多字节。
 pub const MAX_NAME: usize = 64;
 
+/// 一个程序最多自己定义这么多个函数。
+pub const MAX_FUNCS: usize = 32;
+
 /// 哪里不合规矩，怎么改。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Problem {

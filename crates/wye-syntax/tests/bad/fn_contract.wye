@@ -1,0 +1,3 @@
+// 期望 2:27 函数不写契约
+fn longer(a: Str) -> Bool total { a.is_empty() }
+check f() -> Finding total { if longer("x") { } Finding::pass() }

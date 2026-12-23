@@ -6,7 +6,10 @@
 //! 和前面几层一样，输入只有核心表示，而且整个过程是照着程序的结构算下来的，没有搜索、没有猜：
 //! 几丁将来要照同样的办法再算一遍。
 //!
-//! 会停，靠的是三件事：语法里没有 `while` 和递归（S1）；每个 `for` 遍历的东西都有上界（这里核对）；
+//! 函数没有单独的账：每个调用它的地方，都拿这一次给的参数把函数体重新走一遍（参数多长、在什么范围里，各处不一样）。
+//! 所以逐行处理的账照样摊得开——把一行文字传进函数，函数里按它的长度记的账，出了循环还是换成整个文件的长度。
+//!
+//! 会停，靠的是三件事：语法里没有 `while`，函数不能调用自己（S1、S9）；每个 `for` 遍历的东西都有上界（这里核对）；
 //! 标准库里没有不会停的函数。不崩溃，靠的是：没有下标和 `unwrap`（S1、S2）；
 //! 除数不会是 0、算术不会溢出（这里核对）。
 
@@ -18,7 +21,7 @@ use wye_core::walk;
 use wye_syntax::{Diag, Span};
 
 use crate::form::Cost;
-use crate::value::{join, strip, Abs, Count, Range, Text};
+use crate::value::{join, reroot, strip, strip_if, Abs, Count, Range, Text};
 
 type R<T> = Result<T, Diag>;
 
@@ -122,12 +125,16 @@ struct Cx<'a> {
     times: u128,
     /// 各次读取的上限加起来。
     bytes: u128,
+    /// 各个函数的变量从哪个编号开始。
+    starts: Vec<LocalId>,
+    /// 正在走的每一层函数调用一项：它里面的 `return` 到现在为止交出过什么样的值。
+    returned: Vec<Option<Abs>>,
 }
 
 impl<'a> Cx<'a> {
     fn new(program: &'a Program, longest: u64, ranges: Vec<Range>, quiet: bool) -> Cx<'a> {
         let n = program.locals.len();
-        Cx { program, quiet, longest, vals: vec![None; n], ranges, seen: vec![Seen::default(); n], root_max: vec![0; n], roots: Vec::new(), undo: Vec::new(), times: 1, bytes: 0 }
+        Cx { program, quiet, longest, vals: vec![None; n], ranges, seen: vec![Seen::default(); n], root_max: vec![0; n], roots: Vec::new(), undo: Vec::new(), times: 1, bytes: 0, starts: program.starts().unwrap_or_default(), returned: Vec::new() }
     }
 
     /// 探针的参数：一开始就有值，最长多少写在参数上。
@@ -450,6 +457,10 @@ impl<'a> Cx<'a> {
         self.times = outer.saturating_mul(rounds);
         let body = self.block(body);
         self.times = outer;
+        // 函数在循环里 `return` 出去的那一段：它是从整段文字里切出来的，出了循环就记在整段文字名下。
+        if let (Some((id, whole)), Some(Some(seen))) = (own, self.returned.last_mut()) {
+            reroot(seen, id, whole.root);
+        }
         // 转一圈的账：这一圈本身、对一次模式、循环体。
         let mut round = body?.1;
         round.add_fixed(NODE + pat_cost(pat));
@@ -494,6 +505,7 @@ impl<'a> Cx<'a> {
             ExprKind::Break | ExprKind::Continue => (Abs::Nothing, Cost::default()),
             ExprKind::Local(id) => (self.read(*id), Cost::default()),
             ExprKind::Call(func, args) => self.call(*func, args, e)?,
+            ExprKind::Invoke(k, args) => self.invoke(*k, args, e)?,
             ExprKind::Make(variant, args) => {
                 let (mut vals, cost) = self.all(args)?;
                 let one = vals.pop().unwrap_or(Abs::Nothing);
@@ -591,8 +603,48 @@ impl<'a> Cx<'a> {
                 cost.add(&worst);
                 (out.unwrap_or_else(|| self.top(&e.ty)), cost)
             }
-            ExprKind::Return(inner) => (Abs::Nothing, self.expr(inner)?.1),
+            ExprKind::Return(inner) => {
+                let (abs, cost) = self.expr(inner)?;
+                // 在函数里：这也是函数可能交出来的值。
+                if let Some(slot) = self.returned.pop() {
+                    let all = match slot {
+                        Some(earlier) => join(earlier, abs).unwrap_or_else(|| self.top(&inner.ty)),
+                        None => abs,
+                    };
+                    self.returned.push(Some(all));
+                }
+                (Abs::Nothing, cost)
+            }
         })
+    }
+
+    /// 调用程序自己定义的函数：拿这一次的参数，把函数体走一遍。
+    fn invoke(&mut self, k: u32, args: &[Expr], e: &Expr) -> R<(Abs, Cost)> {
+        let (vals, mut cost) = self.all(args)?;
+        let program = self.program;
+        let (Some(func), Some(start)) = (program.funcs.get(k as usize), self.starts.get(k as usize).copied()) else { return Ok((self.top(&e.ty), cost)) };
+        let mark = self.roots.len();
+        // 参数拿到值。传进来的文字要是从调用方的某个变量里切出来的，账还是记在那个变量头上；不是的话，参数自己当根。
+        for (i, abs) in vals.into_iter().take(func.params as usize).enumerate() {
+            self.set(start.saturating_add(i as LocalId), abs);
+        }
+        self.returned.push(None);
+        let body = self.block(&func.body);
+        let early = self.returned.pop().flatten();
+        let (tail, mut inside) = match body {
+            Ok(done) => done,
+            Err(diag) => return Err(diag.via(span(e.at))),
+        };
+        let mut abs = match early {
+            Some(early) => join(tail, early).unwrap_or_else(|| self.top(&func.ret)),
+            None => tail,
+        };
+        self.leave(mark, &mut [&mut inside], &mut abs);
+        // 函数自己的变量都不在了：交出来的值里不能再提它们（`return` 交出来的值没有经过块的结尾，这里一起收拾）。
+        let own = start..start.saturating_add(func.locals);
+        strip_if(&mut abs, &|r| own.contains(&r));
+        cost.add(&inside);
+        Ok((abs, cost))
     }
 
     fn all(&mut self, items: &[Expr]) -> R<(Vec<Abs>, Cost)> {

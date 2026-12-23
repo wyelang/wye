@@ -8,6 +8,7 @@
 //! 再加上契约里的路径和结论里的文字必须守的规矩（[`rules`]）、一步是什么（[`cost`]），以及下发给节点用的编码（[`pack`]）。
 
 pub mod cost;
+pub mod expand;
 pub mod ir;
 pub mod pack;
 pub mod print;

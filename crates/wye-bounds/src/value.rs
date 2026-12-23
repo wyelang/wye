@@ -97,24 +97,55 @@ pub(crate) fn join(a: Abs, b: Abs) -> Option<Abs> {
 
 /// 这些变量出了作用域：值里面不能再提到它们，只留下“最长多少”。
 pub(crate) fn strip(abs: &mut Abs, gone: &[LocalId]) {
+    strip_if(abs, &|r| gone.contains(&r));
+}
+
+/// 同上，出了作用域的是 `gone` 说“是”的那些变量。
+pub(crate) fn strip_if(abs: &mut Abs, gone: &dyn Fn(LocalId) -> bool) {
     let forget = |t: &mut Text| {
-        if t.root.is_some_and(|r| gone.contains(&r)) {
+        if t.root.is_some_and(gone) {
             t.root = None;
         }
     };
     match abs {
         Abs::Nothing | Abs::Plain | Abs::Int(_) => {}
         Abs::Str(t) => forget(t),
-        Abs::Opt(x) => strip(x, gone),
+        Abs::Opt(x) => strip_if(x, gone),
         Abs::Res(x, e) => {
-            strip(x, gone);
-            strip(e, gone);
+            strip_if(x, gone);
+            strip_if(e, gone);
         }
-        Abs::Tuple(items) => items.iter_mut().for_each(|i| strip(i, gone)),
+        Abs::Tuple(items) => items.iter_mut().for_each(|i| strip_if(i, gone)),
         Abs::Seq(x, count) => {
-            strip(x, gone);
+            strip_if(x, gone);
             if let Some(t) = &mut count.text {
                 forget(t);
+            }
+        }
+    }
+}
+
+/// 循环变量 `piece` 是从一段文字里切出来的一段，那段文字记在 `whole` 名下：值里提到 `piece` 的地方改成提 `whole`。
+/// 切出来的一段不会比整段长，所以这样说还是对的。函数在循环里 `return` 出去的值靠这一条留住来历。
+pub(crate) fn reroot(abs: &mut Abs, piece: LocalId, whole: Option<LocalId>) {
+    let swap = |t: &mut Text| {
+        if t.root == Some(piece) {
+            t.root = whole;
+        }
+    };
+    match abs {
+        Abs::Nothing | Abs::Plain | Abs::Int(_) => {}
+        Abs::Str(t) => swap(t),
+        Abs::Opt(x) => reroot(x, piece, whole),
+        Abs::Res(x, e) => {
+            reroot(x, piece, whole);
+            reroot(e, piece, whole);
+        }
+        Abs::Tuple(items) => items.iter_mut().for_each(|i| reroot(i, piece, whole)),
+        Abs::Seq(x, count) => {
+            reroot(x, piece, whole);
+            if let Some(t) = &mut count.text {
+                swap(t);
             }
         }
     }
@@ -156,5 +187,11 @@ mod tests {
         strip(&mut v, &[2]);
         let bare = Text { root: None, max: 100 };
         assert_eq!(v, Abs::Tuple(vec![Abs::Opt(Box::new(Abs::Str(bare))), Abs::Seq(Box::new(Abs::Str(bare)), Count { max: 101, text: Some(bare) }), Abs::Str(Text { root: Some(5), max: 9 })]));
+        // 从循环里带出去的一段：改成记在整段文字名下，最长多少不变；别的不动。
+        let mut v = Abs::Tuple(vec![Abs::Opt(Box::new(Abs::Str(line))), Abs::Str(Text { root: Some(5), max: 9 })]);
+        reroot(&mut v, 5, Some(2));
+        assert_eq!(v, Abs::Tuple(vec![Abs::Opt(Box::new(Abs::Str(line))), Abs::Str(Text { root: Some(2), max: 9 })]));
+        reroot(&mut v, 2, None);
+        assert_eq!(v, Abs::Tuple(vec![Abs::Opt(Box::new(Abs::Str(bare))), Abs::Str(Text { root: None, max: 9 })]));
     }
 }

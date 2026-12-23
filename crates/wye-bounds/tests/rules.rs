@@ -39,6 +39,117 @@ fn from_grains(grains: u64) -> u64 {
     grains.div_ceil(64)
 }
 
+/// 前面带着几个函数。
+fn with_fns(fns: &str, contract: &str, body: &str) -> Result<Measured, Diag> {
+    let text = format!("{fns} {}", program(contract, body));
+    let core = wye_types::check_source(&text).unwrap_or_else(|d| panic!("{text}\n前两层就没过：{}", d.msg));
+    wye_perms::check(&core).unwrap_or_else(|d| panic!("{text}\n权限没过：{}", d.msg));
+    measure(&core)
+}
+
+/// 调用一次函数：调用本身 1 步，各个参数照算，再加上函数体这一次的账。
+#[test]
+fn a_call_costs_its_arguments_and_the_body() {
+    let steps = |fns: &str, body: &str| with_fns(fns, "", body).unwrap_or_else(|d| panic!("{body}\n{}", d.msg)).steps;
+    let twice = "fn twice(n: Int) -> Int { n + n }";
+    // 语句 1 + if 1 + 比较 1 + 调用 1 + 参数 1 + 函数体 3（加 1、两个变量 2）+ 数字 1；最后的结论 1。
+    assert_eq!(steps(twice, &format!("if twice(1) > 0 {{ }} {PASS}")), 9 + 1);
+    // 调用两次收两次：语句 1 + if 1 + && 1 + 两边各 7；结论 1。
+    assert_eq!(steps(twice, &format!("if twice(1) > 0 && twice(2) > 0 {{ }} {PASS}")), 3 + 2 * 7 + 1);
+    // 函数体里的语句照算，两条路按贵的算：语句 1 + if 1 + 比较 3 + 离开的那一支 3（语句、return、数字）+ 最后的 n 1 = 9。
+    assert_eq!(steps("fn clamp(n: Int) -> Int { if n > 9 { return 9; } n }", &format!("if clamp(1) > 0 {{ }} {PASS}")), 6 + 9 + 1);
+    // 函数里再调用函数：four 的函数体是 调用 1 +（参数：调用 1 + 参数 1 + 函数体 3）+ 函数体 3 = 9。
+    assert_eq!(steps(&format!("{twice} fn four(n: Int) -> Int {{ twice(twice(n)) }}"), &format!("if four(1) > 0 {{ }} {PASS}")), 6 + 9 + 1);
+    // 参数是一段写在程序里的文字：比的时候按它的长度扫（63 + 3 + 2 粒）。语句 1 + if 1 + 调用 1 + 参数 2 + 函数体 3；结论 1。
+    assert_eq!(steps("fn same(a: Str, b: Str) -> Bool { a == b }", &format!("if same(\"abc\", \"de\") {{ }} {PASS}")), from_grains(8 * 64 + 63 + 5 + 64));
+    // 一个调用前一个两次：f(k) 是 加 1 + 两个调用各 1 + 两份 f(k-1)，也就是 4 × 2^k - 3 步。十七层是五十多万步，照样算得出来。
+    let doubling = |n: u32| {
+        let fns: String = (1..=n).map(|k| format!("fn f{k}() -> Int {{ f{}() + f{}() }} ", k - 1, k - 1)).collect();
+        steps(&format!("fn f0() -> Int {{ 1 }} {fns}"), &format!("if f{n}() > 0 {{ }} {PASS}"))
+    };
+    for n in [0, 3, 17] {
+        assert_eq!(doubling(n), 5 + (4 * (1u64 << n) - 3) + 1, "{n}");
+    }
+}
+
+/// 函数没有自己的账：在哪里调用、给的是什么值，就照那一次来算。
+#[test]
+fn a_function_is_measured_where_it_is_called() {
+    let share = "fn share(total: Int, parts: Int) -> Int { total / parts }";
+    // 除数是 4：没问题。
+    assert!(with_fns(share, "", &format!("if share(100, 4) > 0 {{ }} {PASS}")).is_ok());
+    // 除数是文件里读出来的数：可能是 0。错报在函数里那个除法上，还带着是哪一次调用。
+    let body = format!("{READ} {NUM} if share(100, n) > 0 {{ }} {PASS}");
+    let d = with_fns(share, READS, &body).unwrap_err();
+    assert!(d.msg.contains("除数可能是 0"), "{}", d.msg);
+    let text = format!("{share} {}", program(READS, &body));
+    assert_eq!(d.span.start as usize, text.find("parts }").unwrap());
+    assert_eq!(d.via.map(|call| call.start as usize), text.find("share(100, n)"));
+    // 调用之前限住了，就没问题。
+    assert!(with_fns(share, READS, &format!("{READ} {NUM} if n < 1 || n > 1000 {{ return Finding::skipped(\"太大\"); }} if share(100, n) > 0 {{ }} {PASS}")).is_ok());
+
+    // 圈数跟着参数走。函数体：let 3 + for 的头 3 + 每圈 6（圈 1、模式 1、语句 1、加 3）+ 最后的 s 1 = 7 + 6n。
+    let count = "fn count(n: Int) -> Int { let mut s = 0; for _ in 0..n { s += 1; } s }";
+    let steps = |body: &str| with_fns(count, "", body).unwrap_or_else(|d| panic!("{body}\n{}", d.msg)).steps;
+    // 语句 1 + if 1 + 比较 1 + 调用 1 + 参数 1 + 函数体 + 数字 1；最后的结论 1。
+    assert_eq!(steps(&format!("if count(3) > 0 {{ }} {PASS}")), 6 + 7 + 6 * 3 + 1);
+    assert_eq!(steps(&format!("if count(10) > 0 {{ }} {PASS}")), 6 + 7 + 6 * 10 + 1);
+    // 同一个程序里调用两次，各算各的。
+    assert_eq!(steps(&format!("if count(3) > 0 && count(10) > 0 {{ }} {PASS}")), 3 + (4 + 7 + 6 * 3) + (4 + 7 + 6 * 10) + 1);
+    // 没限住的数拿来当圈数：算不出来。
+    let d = with_fns(count, READS, &format!("{READ} {NUM} if count(n) > 0 {{ }} {PASS}")).unwrap_err();
+    assert!(d.msg.contains("算不出来") && d.via.is_some(), "{}", d.msg);
+
+    // 函数交回来的数有范围：各个 return 和最后那个值合起来。这里是 0 到 100，所以能拿来当圈数。
+    let clamp = "fn clamp(n: Int) -> Int { if n < 0 { return 0; } if n > 100 { return 100; } n }";
+    let steps = |body: &str| with_fns(clamp, READS, body).unwrap_or_else(|d| panic!("{body}\n{}", d.msg)).steps;
+    let looped = |top: &str| steps(&format!("{READ} {NUM} if clamp(n) == 0 {{ }} for i in 0..{top} {{ if i > 5 {{ {HIT} }} }} {PASS}"));
+    // 比直接写 100 多出来的：调用 1 + 参数 1 + 函数体 17（两个 if 各 8：语句 1、if 1、比较 3、离开的那一支 3；最后的 n 1），少一个数字。
+    assert_eq!(looped("clamp(n)") - looped("100"), 1 + 1 + 17 - 1);
+}
+
+/// 一行文字交给函数去看，账还是摊在整个文件上：和 `walking_a_file_line_by_line_is_linear` 是同一个程序，
+/// 只是循环体挪进了函数。每圈多 2 步（调用 1、参数 1）：总共 6484 + 1371·m + 128·(m + 1) 粒。
+#[test]
+fn a_line_handed_to_a_function_is_still_paid_for_once() {
+    let weak = "fn weak(line: Str) -> Bool { let line = line.trim(); line.starts_with(\"PasswordAuthentication\") && line.ends_with(\"yes\") }";
+    for (max, m) in [("1K", 1u64 << 10), ("64K", 64 << 10), ("16M", 16 << 20)] {
+        let body = format!(
+            "let Ok(text) = fs::read(\"/etc/x\", max: {max}) else {{ return Finding::skipped(\"读不到文件\"); }};
+             for line in text.lines() {{
+                 if weak(line) {{ return Finding::hit(\"sshd 允许密码登录\"); }}
+             }}
+             {PASS}"
+        );
+        assert_eq!(with_fns(weak, READS, &body).unwrap(), Measured { steps: from_grains(6612 + 1499 * m), bytes: m }, "{max}");
+    }
+}
+
+/// 函数在循环里 `return` 出去的那一段文字，还记得自己是从哪一行里切出来的：拿它去比，账也摊在整个文件上。
+/// 总共 7105 + 2631·m 粒：
+///   函数体：for 1 步 + split 3 步 + 63 + 1 粒 + 这一行的长度；每圈 10 步（圈 1、模式 1、if 1、非 1、调用 1、变量 1、离开的那一支 4），
+///   最多“行长 + 1”圈；最后的 None 1 步。合起来 1024 + 641·行长。
+///   外层每圈：圈 1、模式 1、match 1、调用 1、参数 1、三个模式节点 3、条件 3、最贵的那一支 3，一共 14 步；
+///   比一次 63 + 4 粒外加那个词的长度（不超过这一行）；加上函数体：1987 粒，外加每个字节 642 粒。
+///   外层整个：1 步 + lines（2 步 + 63 + m）+ 1987·(m + 1) + 642·m；读 74 步 + 63 + m；最后 1 步。
+#[test]
+fn text_returned_out_of_a_loop_remembers_where_it_was_cut_from() {
+    let first = "fn first(line: Str) -> Option<Str> { for word in line.split(\" \") { if !word.is_empty() { return Some(word); } } None }";
+    for (max, m) in [("1K", 1u64 << 10), ("64K", 64 << 10), ("16M", 16 << 20)] {
+        let body = format!(
+            "let Ok(text) = fs::read(\"/etc/x\", max: {max}) else {{ return Finding::skipped(\"读不到文件\"); }};
+             for line in text.lines() {{
+                 match first(line) {{
+                     Some(w) if w == \"root\" => return Finding::hit(\"有\"),
+                     _ => {{}}
+                 }}
+             }}
+             {PASS}"
+        );
+        assert_eq!(with_fns(first, READS, &body).unwrap(), Measured { steps: from_grains(7105 + 2631 * m), bytes: m }, "{max}");
+    }
+}
+
 /// 探针的参数按它的 `max` 算，和一段读进来那么长的文字一样。
 #[test]
 fn a_probe_pays_for_the_longest_input() {

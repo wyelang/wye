@@ -1,0 +1,35 @@
+// 期望 34:4 最多 32 个函数
+fn f0() -> Int { 0 }
+fn f1() -> Int { 1 }
+fn f2() -> Int { 2 }
+fn f3() -> Int { 3 }
+fn f4() -> Int { 4 }
+fn f5() -> Int { 5 }
+fn f6() -> Int { 6 }
+fn f7() -> Int { 7 }
+fn f8() -> Int { 8 }
+fn f9() -> Int { 9 }
+fn f10() -> Int { 10 }
+fn f11() -> Int { 11 }
+fn f12() -> Int { 12 }
+fn f13() -> Int { 13 }
+fn f14() -> Int { 14 }
+fn f15() -> Int { 15 }
+fn f16() -> Int { 16 }
+fn f17() -> Int { 17 }
+fn f18() -> Int { 18 }
+fn f19() -> Int { 19 }
+fn f20() -> Int { 20 }
+fn f21() -> Int { 21 }
+fn f22() -> Int { 22 }
+fn f23() -> Int { 23 }
+fn f24() -> Int { 24 }
+fn f25() -> Int { 25 }
+fn f26() -> Int { 26 }
+fn f27() -> Int { 27 }
+fn f28() -> Int { 28 }
+fn f29() -> Int { 29 }
+fn f30() -> Int { 30 }
+fn f31() -> Int { 31 }
+fn f32() -> Int { 32 }
+check t() -> Finding total { Finding::pass() }

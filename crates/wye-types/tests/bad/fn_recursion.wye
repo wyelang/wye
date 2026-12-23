@@ -1,0 +1,5 @@
+// 期望 3:28 调用了自己
+fn count(n: Int) -> Int {
+    if n <= 0 { 0 } else { count(n - 1) }
+}
+check t() -> Finding total { if count(3) == 0 { } Finding::pass() }

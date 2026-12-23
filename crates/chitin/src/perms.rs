@@ -32,6 +32,15 @@ impl fmt::Display for Right<'_> {
 pub fn check(p: &Program) -> R<()> {
     let c = &p.contract;
     rules::name(&p.name).map_err(|e| e.msg)?;
+    // 函数什么都不碰，也不下结论：下面要核对的调用，只会出现在程序体里。
+    for func in &p.funcs {
+        let mut bad = None;
+        walk::exprs_in(&func.body, &mut |e| match &e.kind {
+            ExprKind::Call(f, _) if f.needs().is_some() || f.concludes() => bad = Some(format!("函数里调用了 {}", f.name())),
+            _ => {}
+        });
+        bad.map_or(Ok(()), Err)?;
+    }
     if p.is_probe() {
         return pure(p);
     }

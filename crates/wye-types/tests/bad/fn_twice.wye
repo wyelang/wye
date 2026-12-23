@@ -1,0 +1,4 @@
+// 期望 3:4 定义了两次
+fn same(n: Int) -> Int { n }
+fn same(n: Int) -> Int { n }
+check t() -> Finding total { if same(1) == 1 { } Finding::pass() }

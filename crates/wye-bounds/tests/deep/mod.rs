@@ -1,9 +1,19 @@
-//! 嵌套到上限的程序，20 种写法。前端和几丁、解释器的栈测试共用。
+//! 嵌套到上限的程序，21 种写法。前端和几丁、解释器的栈测试共用。
 
 const PASS: &str = "Finding::pass()";
 
+/// 带函数的那一种里，每个函数里面套几层。
+const INSIDE: usize = 5;
+
 pub fn shape(name: &str, n: usize) -> String {
     let body = match name {
+        // n 个函数一个调用一个，每个里面都套着几层：语法上不深，把调用展开以后却一直深到程序包的上限。
+        // 预算那一层、几丁、解释器都要顺着调用一路走进去。函数写在 check 的后面。
+        "fn" => {
+            let (open, close) = ("(match !(1 > 0) { _ => { if true { 0 } else { -(".repeat(INSIDE), ") } } })".repeat(INSIDE));
+            let funcs: String = (0..n).map(|k| format!(" fn f{k}() -> Int {{ {open}{}{close} }}", if k == 0 { "1".to_string() } else { format!("f{}()", k - 1) })).collect();
+            return format!("check t() -> Finding budget steps 100_000 total {{ if f{}() > 0 {{ }} {PASS} }}{funcs}", n - 1);
+        }
         "paren" => format!("let a = {}1{}; if a > 0 {{ }} {PASS}", "(".repeat(n), ")".repeat(n)),
         "block" => format!("{}{} {PASS}", "{".repeat(n), "}".repeat(n)),
         "not" => format!("let a = {}true; if a {{ }} {PASS}", "!".repeat(n)),
@@ -40,7 +50,7 @@ pub fn shape(name: &str, n: usize) -> String {
     format!("check t() -> Finding {grants}budget steps 100_000 total {{ {body} }}")
 }
 
-pub const SHAPES: [&str; 20] = ["lets", "paren", "block", "not", "chain", "sum", "type", "some", "gap", "tuple", "if", "ifelse", "match", "for", "letelse", "mixed", "call", "lines", "cond", "narrow"];
+pub const SHAPES: [&str; 21] = ["fn", "lets", "paren", "block", "not", "chain", "sum", "type", "some", "gap", "tuple", "if", "ifelse", "match", "for", "letelse", "mixed", "call", "lines", "cond", "narrow"];
 
 /// 这种形状最深能写到几层（再深就被“太深了”拒掉）。
 pub fn deepest(name: &str) -> usize {
@@ -48,6 +58,13 @@ pub fn deepest(name: &str) -> usize {
     if name == "lets" {
         assert!(wye_types::check_source(&shape(name, wye_core::ty::MAX_TY_DEPTH)).unwrap_err().msg.contains("类型太大了"));
         return wye_core::ty::MAX_TY_DEPTH - 1;
+    }
+    // 这一种是被“展开以后套得太深”拦住的：最多能写几个函数。
+    if name == "fn" {
+        let why = |n: usize| wye_types::check_source(&shape(name, n)).err().map(|d| d.msg).filter(|m| m.contains("太深"));
+        let deepest = (1..30).rev().find(|&n| why(n).is_none()).unwrap();
+        assert!(why(deepest + 1).is_some_and(|m| m.contains("展开以后套得太深")) && deepest >= 4, "{name}: {deepest}");
+        return deepest;
     }
     let too_deep = |n: usize| matches!(wye_syntax::parse(&shape(name, n)), Err(d) if d.msg.contains("太深了"));
     assert!(too_deep(70), "{name}: 70 层居然没有被拒");

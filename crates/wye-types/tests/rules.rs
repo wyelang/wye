@@ -23,6 +23,96 @@ fn err(stmts: &str) -> Diag {
 
 const PASS: &str = "Finding::pass()";
 
+/// 前面带着几个函数。
+fn with(fns: &str, stmts: &str) -> String {
+    format!("{fns} check t() -> Finding total {{ {stmts} }}")
+}
+
+/// 核心表示里被调用的函数排在调用它的前面，变量各占一段。
+#[test]
+fn functions_are_laid_out_callees_first() {
+    // 写的顺序是 outer、check、inner。
+    let program = check_source("fn outer(a: Int) -> Int { let b = inner(a, 1); b + 1 } check t() -> Finding total { let x = outer(2); if x > 0 { } Finding::pass() } fn inner(p: Int, q: Int) -> Int { p + q }").unwrap();
+    assert_eq!(program.version(), 1);
+    let funcs: Vec<_> = program.funcs.iter().map(|f| (f.name.as_str(), f.params, f.locals)).collect();
+    assert_eq!(funcs, [("inner", 2, 2), ("outer", 1, 2)]);
+    // 变量表：check 自己的在最前面，然后每个函数一段，参数在每一段的开头。
+    let locals: Vec<_> = program.locals.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(locals, ["x", "p", "q", "a", "b"]);
+    assert_eq!(program.starts(), Some(vec![1, 3]));
+    let text = print::program(&program).compact();
+    assert!(text.contains("(fn #0 inner (params $1 $2) Int (block Int (value (+ $1 $2))))"), "{text}");
+    assert!(text.contains("(fn #1 outer (params $3) Int (block Int (let $4 (invoke #0 $3 1)) (value (+ $4 1))))"), "{text}");
+    assert!(text.contains("(let $0 (invoke #1 2))"), "{text}");
+    // 没有函数的程序还是版本 0，和以前一个字节都不差。
+    assert_eq!(check_source(&source(PASS)).unwrap().version(), 0);
+}
+
+#[test]
+fn functions_take_and_give_data_only() {
+    let ok = |fns: &str, stmts: &str| drop(check_source(&with(fns, stmts)).unwrap_or_else(|d| panic!("{fns}: {} / {:?}", d.msg, d.hint)));
+    let no = |fns: &str, stmts: &str| check_source(&with(fns, stmts)).expect_err(fns).msg;
+    // 数字、布尔、文字，和它们拼成的 Option、Result、元组，进出都行；参数的类型写明了，`None` 不用再标注。
+    ok(
+        "fn both(a: Option<(Str, Int)>, b: Result<Str, Int>) -> (Bool, Str) { match (a, b) { (Some((s, _)), Ok(_)) => (true, s), _ => (false, \"\") } }",
+        "match both(None, Err(3)) { (true, name) if name.is_empty() => {} _ => {} } Finding::pass()",
+    );
+    // 没有参数也行；一个函数可以调用好几次。
+    ok("fn limit() -> Int { 1024 }", "if limit() > 1 && limit() < 9 { } Finding::pass()");
+    // 函数和变量各有各的名字：同名不打架，带括号的是函数。
+    ok("fn size(n: Int) -> Int { n }", "let size = size(1); if size > 0 { } Finding::pass()");
+    // 函数里可以提前 return，交出来的得是写明的那种类型。
+    ok("fn first(t: Str) -> Option<Str> { for l in t.lines() { if !l.is_empty() { return Some(l); } } None }", "match first(\"a\") { Some(_) => {} None => {} } Finding::pass()");
+    assert!(no("fn first(t: Str) -> Option<Str> { if t.is_empty() { return 1; } None }", "match first(\"a\") { Some(_) => {} None => {} } Finding::pass()").contains("return 后面要的是 Option<Str>，这里是 Int"));
+    // 一串值、结论、系统里的东西不能进出函数。
+    assert!(no("fn count(ls: Seq<Str>) -> Int { 0 }", PASS).contains("函数的参数不能是 Seq<Str>"));
+    assert!(no("fn why(e: Result<Str, FsError>) -> Int { 0 }", PASS).contains("函数的参数不能是 Result<Str, FsError>"));
+    assert!(no("fn verdict() -> Finding { Finding::pass() }", PASS).contains("函数交不出 Finding"));
+    assert!(no("fn lines(t: Str) -> Seq<Str> { t.lines() }", PASS).contains("函数交不出 Seq<Str>"));
+    // 函数里看不到 check 的变量，也看不到别的函数的。
+    assert!(no("fn peek() -> Int { secret }", "let secret = 1; if peek() > secret { } Finding::pass()").contains("没有 `secret` 这个变量"));
+    assert!(no("fn a(n: Int) -> Int { n } fn b() -> Int { n }", "if a(1) > b() { } Finding::pass()").contains("没有 `n` 这个变量"));
+    // 不能转着圈调用：那样就说不出它会不会停了。
+    assert!(no("fn a(n: Int) -> Int { a(n) }", "if a(1) > 0 { } Finding::pass()").contains("函数 `a` 调用了自己"));
+    assert!(no("fn a(n: Int) -> Int { b(n) } fn b(n: Int) -> Int { c(n) } fn c(n: Int) -> Int { a(n) }", "if a(1) > 0 { } Finding::pass()").contains("绕了一圈又调用了自己"));
+    // 写了就得用上。
+    assert!(no("fn spare() -> Int { 1 }", PASS).contains("函数 `spare` 没有被调用过"));
+    // 调用的地方：个数、类型都要对；交回来的值和别的值一样不能丢。
+    assert!(no("fn one(n: Int) -> Int { n }", "one(1); Finding::pass()").contains("算出了一个 Int，却没有用它"));
+    assert!(no("fn one(n: Int) -> Int { n }", "if one() > 0 { } Finding::pass()").contains("`one` 要 1 个参数，这里给了 0 个"));
+    assert!(no("fn one(n: Int) -> Int { n }", "if one(true) > 0 { } Finding::pass()").contains("`one` 的参数 `n` 要的是 Int，这里是 Bool"));
+    assert!(no("fn one(n: Int) -> Int { n }", "if one(1) { } Finding::pass()").contains("Bool"));
+    // 没定义过的函数：告诉他可以自己定义。
+    let d = check_source(&with("", "if two(1) > 0 { } Finding::pass()")).unwrap_err();
+    assert!(d.msg.contains("没有 `two` 这个函数") && d.hint.is_some_and(|h| h.contains("fn two(")), "{}", d.msg);
+}
+
+/// 把调用都展开以后，程序不能太大、也不能套得太深：预算那一层、几丁和解释器是照着展开以后的样子走的。
+#[test]
+fn a_program_is_as_big_as_it_is_with_every_call_expanded() {
+    use wye_core::expand::{self, MAX_EXPANDED};
+    let doubling = |n: usize| {
+        let fns: String = (1..=n).map(|k| format!("fn f{k}() -> Int {{ f{}() + f{}() }} ", k - 1, k - 1)).collect();
+        check_source(&format!("fn f0() -> Int {{ 1 }} {fns} check t() -> Finding total {{ if f{n}() == 0 {{ }} Finding::pass() }}"))
+    };
+    // f0 是 1 个表达式；f(k) 是“加”1 个、两个调用各 1 个，再加上两份 f(k-1)：4 × 2^k - 3。
+    // 程序体：if、比较、调用、0、结论 5 个，加上一份 f(n)。
+    let size = |k: u32| 4 * (1u64 << k) - 3;
+    for n in [0, 1, 5, 17] {
+        let program = doubling(n as usize).unwrap_or_else(|d| panic!("{n}: {}", d.msg));
+        assert_eq!(expand::check(&program).map(|s| s.nodes).map_err(|e| e.1.msg), Ok(5 + size(n)), "{n}");
+    }
+    // f18 自己还装得下，加上程序体那 5 个就超了上限（2^20）：报在程序上。
+    assert!(size(18) <= MAX_EXPANDED && size(18) + 5 > MAX_EXPANDED);
+    let d = doubling(18).unwrap_err();
+    assert!(d.msg.contains("展开以后太大") && !d.msg.contains("函数 `f"), "{}", d.msg);
+    // f19 自己就超了：报在它上面。
+    let d = doubling(19).unwrap_err();
+    assert!(d.msg.contains("函数 `f19` ") && d.msg.contains("展开以后太大"), "{}", d.msg);
+    // 50 个函数照样翻倍：数字不会绕回去，算的时候也不会真的去展开。
+    assert!(doubling(50).unwrap_err().msg.contains("最多 32 个函数"));
+}
+
 #[test]
 fn names_become_numbers_and_every_variable_has_a_type() {
     // 同名的变量各有各的编号；初值里用到的是前一个。

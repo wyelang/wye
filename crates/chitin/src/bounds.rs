@@ -4,6 +4,9 @@
 //! 分支取贵的，循环当作转满。价目表在 `wye_core::cost`。前端没有给任何提示，这里从头算。
 //!
 //! 类型那一层已经核对过，所以值的样子和类型一定对得上；万一对不上，拒掉，不猜。
+//!
+//! 函数没有单独的账：走到一处调用，就拿这一次的参数把函数体走一遍。类型那一层核对过函数之间不会绕成圈、
+//! 展开以后不会太大，所以这样走一定走得完。
 
 use wye_core::cost::{GRAIN, MAX_FILES, MAX_FILE_NAME, MAX_LISTENERS, MAX_MODE, MAX_NAME, MAX_PID, MAX_PORT, MAX_PROCS, SYSTEM};
 use wye_core::ir::{BinOp, Block, Expr, ExprKind, Iter, LocalId, Pat, Program, Stmt, UnOp};
@@ -127,9 +130,9 @@ fn join(a: Val, b: Val) -> R<Val> {
     })
 }
 
-/// 这些变量出了作用域：值里不再提它们，只留下“最长多少”。
-fn forget(v: &mut Val, gone: &[LocalId]) {
-    let cut = |t: &mut Text| t.from = t.from.filter(|f| !gone.contains(f));
+/// `gone` 说“是”的变量出了作用域：值里不再提它们，只留下“最长多少”。
+fn forget(v: &mut Val, gone: &dyn Fn(LocalId) -> bool) {
+    let cut = |t: &mut Text| t.from = t.from.filter(|f| !gone(*f));
     match v {
         Val::Void | Val::Any | Val::Int(_) => {}
         Val::Str(t) => cut(t),
@@ -142,6 +145,29 @@ fn forget(v: &mut Val, gone: &[LocalId]) {
         Val::Seq(x, _, t) => {
             forget(x, gone);
             t.iter_mut().for_each(cut);
+        }
+    }
+}
+
+/// 值里提到 `piece` 的地方改成提 `whole`。`piece` 是从 `whole` 名下那段文字里切出来的一段，不会比它长。
+fn adopt(v: &mut Val, piece: LocalId, whole: Option<LocalId>) {
+    let swap = |t: &mut Text| {
+        if t.from == Some(piece) {
+            t.from = whole;
+        }
+    };
+    match v {
+        Val::Void | Val::Any | Val::Int(_) => {}
+        Val::Str(t) => swap(t),
+        Val::Opt(x) => adopt(x, piece, whole),
+        Val::Res(x, e) => {
+            adopt(x, piece, whole);
+            adopt(e, piece, whole);
+        }
+        Val::Tup(items) => items.iter_mut().for_each(|i| adopt(i, piece, whole)),
+        Val::Seq(x, _, t) => {
+            adopt(x, piece, whole);
+            t.iter_mut().for_each(swap);
         }
     }
 }
@@ -220,12 +246,16 @@ struct Run<'a> {
     /// 现在这一句最多执行几次。
     times: u128,
     bytes: u128,
+    /// 各个函数的变量从哪个编号开始。
+    starts: Vec<LocalId>,
+    /// 正在走的每一层函数调用一项：它里面的 `return` 到现在为止交出过什么样的值。
+    returned: Vec<Val>,
 }
 
 impl<'a> Run<'a> {
     fn new(program: &'a Program, longest: u64, spans: Vec<Span>, strict: bool) -> Run<'a> {
         let n = program.locals.len();
-        Run { program, longest, spans, strict, vals: vec![None; n], len: vec![0; n], sources: Vec::new(), set: vec![None; n], pushed: vec![(0, 0); n], undo: Vec::new(), times: 1, bytes: 0 }
+        Run { program, longest, spans, strict, vals: vec![None; n], len: vec![0; n], sources: Vec::new(), set: vec![None; n], pushed: vec![(0, 0); n], undo: Vec::new(), times: 1, bytes: 0, starts: program.starts().unwrap_or_default(), returned: Vec::new() }
     }
 
     /// 探针的参数一开始就有值，最长多少写在参数上。
@@ -334,7 +364,7 @@ impl<'a> Run<'a> {
         for b in bills {
             self.settle(&gone, b);
         }
-        forget(v, &gone);
+        forget(v, &|id| gone.contains(&id));
     }
 
     /// 把这几段文字扫一遍。
@@ -477,6 +507,10 @@ impl<'a> Run<'a> {
         let round = self.block(body);
         self.times = outer;
         let mut round = round?.1;
+        // 函数在循环里 `return` 出去的那一段，出了循环记在整段文字名下。
+        if let (Some(piece), Some(seen)) = (piece, self.returned.last_mut()) {
+            adopt(seen, piece, whole.and_then(|t| t.from));
+        }
         round.pay(STEP + pat_cost(pat));
         self.leave(mark, [&mut round, &mut Bill::default()], &mut Val::Any);
         // 按“这一段的长度”记的账：各圈的长度加起来不超过整段文字。
@@ -547,6 +581,7 @@ impl<'a> Run<'a> {
                 (v, Bill::default())
             }
             ExprKind::Call(f, args) => self.call(*f, args)?,
+            ExprKind::Invoke(k, args) => self.invoke(*k, args)?,
             ExprKind::Make(v, args) => {
                 let (mut vals, bill) = self.all(args)?;
                 let mut one = || Box::new(vals.pop().unwrap_or(Val::Void));
@@ -639,9 +674,40 @@ impl<'a> Run<'a> {
                 bill.add(dearest);
                 (out, bill)
             }
-            ExprKind::Return(inner) => (Val::Void, self.expr(inner)?.1),
+            ExprKind::Return(inner) => {
+                let (v, bill) = self.expr(inner)?;
+                // 在函数里：这也是函数可能交出来的值。
+                if let Some(seen) = self.returned.pop() {
+                    self.returned.push(join(seen, v)?);
+                }
+                (Val::Void, bill)
+            }
         };
         bill.pay(STEP);
+        Ok((val, bill))
+    }
+
+    /// 调用程序自己定义的函数：拿这一次的参数，把函数体走一遍。
+    fn invoke(&mut self, k: u32, args: &[Expr]) -> R<(Val, Bill)> {
+        let (vals, mut bill) = self.all(args)?;
+        let (Some(f), Some(start)) = (self.program.funcs.get(k as usize), self.starts.get(k as usize).copied()) else { return Err(format!("没有第 {k} 个函数")) };
+        if vals.len() != f.params as usize {
+            return Err(SHAPE.into());
+        }
+        let mark = self.sources.len();
+        // 传进来的文字要是从调用方的某个变量里切出来的，账还记在那个变量头上；不是的话，从参数起记。
+        for (id, v) in (start..).zip(vals) {
+            self.bind(id, v)?;
+        }
+        self.returned.push(Val::Void);
+        let (tail, mut inside) = self.block(&f.body)?;
+        let early = self.returned.pop().unwrap_or(Val::Void);
+        let mut val = join(tail, early)?;
+        self.leave(mark, [&mut inside, &mut Bill::default()], &mut val);
+        // 函数自己的变量都不在了（`return` 交出来的值没有经过块的结尾，这里一起收拾）。
+        let own = start..start.saturating_add(f.locals);
+        forget(&mut val, &|id| own.contains(&id));
+        bill.add(inside);
         Ok((val, bill))
     }
 

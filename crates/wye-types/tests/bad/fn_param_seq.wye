@@ -1,0 +1,3 @@
+// 期望 2:17 函数的参数不能是 Seq<Str>
+fn count(lines: Seq<Str>) -> Int { 0 }
+check t() -> Finding total { Finding::pass() }

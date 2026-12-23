@@ -72,8 +72,19 @@ impl S {
     }
 }
 
+/// 没有函数的文件印出来就是那一项检查（和加函数之前一样）；有的话外面多一层 `(file 函数… 检查)`。
 pub fn file(f: &File) -> S {
-    let c = &f.check;
+    if f.funcs.is_empty() {
+        return check(&f.check);
+    }
+    let funcs = f.funcs.iter().map(|d| {
+        let params = list("params", d.params.iter().map(|p| list(&p.name.name, [ty(&p.ty)])));
+        list("fn", [atom(&d.name.name), params, list("->", [ty(&d.ret)]), block(&d.body)])
+    });
+    S::List(std::iter::once(atom("file")).chain(funcs).chain([check(&f.check)]).collect())
+}
+
+fn check(c: &Check) -> S {
     let params = (!c.params.is_empty()).then(|| list("params", c.params.iter().map(|p| list(&p.name.name, [atom(p.max.to_string())]))));
     list(if c.probe { "probe" } else { "check" }, [atom(&c.name.name)].into_iter().chain(params).chain([list("->", [ty(&c.ret)])]).chain(c.contract.iter().map(clause)).chain([block(&c.body)]))
 }

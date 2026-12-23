@@ -46,6 +46,17 @@ struct Var {
     wild: bool,
 }
 
+/// 程序自己定义的一个函数：名字，各个参数的类型，交出来的类型，被调用过没有。
+struct Helper {
+    name: String,
+    params: Vec<T>,
+    ret: T,
+    called: bool,
+}
+
+/// 能进出函数、能由探针交出来的类型，和它们的写法。
+const DATA: [(T, &str); 7] = [(T::Int, "Int"), (T::Bool, "Bool"), (T::Str, "Str"), (T::OptInt, "Option<Int>"), (T::OptStr, "Option<Str>"), (T::OptPair, "Option<(Str, Str)>"), (T::Pair, "(Str, Int)")];
+
 pub const FILES: [&str; 3] = ["/etc/a", "/etc/b", "/etc/c"];
 pub const DIR: &str = "/etc/d/";
 
@@ -54,6 +65,8 @@ pub struct Gen {
     rng: Rng,
     /// 造的是探针的话，它交出来的是什么。
     probe: Option<T>,
+    /// 已经造好的函数：后面的代码可以调用它们。
+    helpers: Vec<Helper>,
     vars: Vec<Var>,
     count: usize,
     loops: u32,
@@ -104,6 +117,14 @@ impl Gen {
             }
         }
         let d = depth.saturating_sub(1);
+        // 有交出这种类型的函数：调用它。
+        if depth > 0 && !self.helpers.is_empty() && self.rng.chance(15) {
+            let found: Vec<usize> = (0..self.helpers.len()).filter(|k| self.helpers[*k].ret == ty).collect();
+            if !found.is_empty() {
+                let k = found[self.rng.below(found.len())];
+                return self.invoke(k, d.min(2));
+            }
+        }
         // 任何类型都可以套一层 if 或者块。
         if depth > 0 && self.rng.chance(6) {
             return match self.rng.below(3) {
@@ -168,6 +189,58 @@ impl Gen {
             // 只能从表里来；没有的话由调用方避开。
             T::Listener | T::Proc | T::Files | T::File | T::Content => self.var(ty).unwrap_or_default(),
         }
+    }
+
+    /// 调用第 `k` 个函数。
+    fn invoke(&mut self, k: usize, depth: u32) -> String {
+        self.helpers[k].called = true;
+        let (name, params) = (self.helpers[k].name.clone(), self.helpers[k].params.clone());
+        let args: Vec<String> = params.iter().map(|ty| self.expr(*ty, depth)).collect();
+        format!("{name}({})", args.join(", "))
+    }
+
+    /// 造几个函数，给出它们的源文本。纯计算：不碰系统、不下结论；后造的可以调用先造的。
+    fn helpers(&mut self) -> String {
+        let mut out = String::new();
+        if self.rng.chance(50) {
+            return out;
+        }
+        for k in 0..1 + self.rng.below(3) {
+            let (ret, ret_text) = DATA[self.rng.below(DATA.len())];
+            let params: Vec<(String, T, &str)> = (0..self.rng.below(4)).map(|_| (self.fresh(), DATA[self.rng.below(DATA.len())])).map(|(v, (ty, text))| (v, ty, text)).collect();
+            // 函数体里只看得到参数；和探针一样，最后交出一个值，`return` 也交这种值。
+            self.probe = Some(ret);
+            params.iter().for_each(|(v, ty, _)| self.declare(v, *ty, false, false));
+            let mut body = String::new();
+            for _ in 0..self.rng.below(4) {
+                body += &self.stmt(2);
+            }
+            let last = self.finding();
+            body += &self.close(0);
+            self.probe = None;
+            let list: Vec<String> = params.iter().map(|(v, _, text)| format!("{v}: {text}")).collect();
+            out += &format!("fn f{k}({}) -> {ret_text} {{ {body}{last} }} ", list.join(", "));
+            self.helpers.push(Helper { name: format!("f{k}"), params: params.iter().map(|p| p.1).collect(), ret, called: false });
+        }
+        out
+    }
+
+    /// 还没有被调用过的函数，各调用一次（写了不用是不许的）。
+    fn call_the_rest(&mut self) -> String {
+        let mut out = String::new();
+        for k in (0..self.helpers.len()).rev() {
+            if !self.helpers[k].called {
+                let (call, v, ty) = (self.invoke(k, 2), self.fresh(), self.helpers[k].ret);
+                self.declare(&v, ty, false, false);
+                out += &format!("let {v} = {call}; ");
+            }
+        }
+        out
+    }
+
+    /// 函数写在前面还是后面都行。
+    fn place(&mut self, helpers: String, main: String) -> String {
+        if self.rng.chance(50) { format!("{helpers}{main}") } else { format!("{main} {helpers}") }
     }
 
     fn file(&mut self, stat: bool) -> &'static str {
@@ -349,7 +422,7 @@ impl Gen {
     }
 
     fn new(seed: u64) -> Gen {
-        let mut g = Gen { probe: None, rng: Rng(seed | 1), vars: Vec::new(), count: 0, loops: 0, reads: [false; 3], stats: [false; 3], dir: false, ports: false, procs: false };
+        let mut g = Gen { probe: None, helpers: Vec::new(), rng: Rng(seed | 1), vars: Vec::new(), count: 0, loops: 0, reads: [false; 3], stats: [false; 3], dir: false, ports: false, procs: false };
         (0..20).for_each(|_| _ = g.rng.below(2));
         g
     }
@@ -357,9 +430,9 @@ impl Gen {
     /// 一个探针：两段文字进去，`name` 当名字。各最长多少字节也给出来。
     #[allow(dead_code)]
     pub fn probe(seed: u64, name: &str) -> (String, [usize; 2]) {
-        const TYPES: [(T, &str); 7] = [(T::Int, "Int"), (T::Bool, "Bool"), (T::Str, "Str"), (T::OptInt, "Option<Int>"), (T::OptStr, "Option<Str>"), (T::OptPair, "Option<(Str, Str)>"), (T::Pair, "(Str, Int)")];
         let mut g = Gen::new(seed);
-        let (ty, ret) = TYPES[g.rng.below(TYPES.len())];
+        let helpers = g.helpers();
+        let (ty, ret) = DATA[g.rng.below(DATA.len())];
         let max = [0; 2].map(|_| [1, 3, 64, 65, 200][g.rng.below(5)]);
         g.probe = Some(ty);
         g.declare("p", T::Str, false, false);
@@ -368,18 +441,22 @@ impl Gen {
         for _ in 0..2 + g.rng.below(5) {
             body += &g.stmt(3);
         }
+        body += &g.call_the_rest();
         let last = g.finding();
         body += &g.close(0);
-        (format!("probe {name}(p: Str max {}, q: Str max {}) -> {ret} budget steps 1 total {{ {body}{last} }}", max[0], max[1]), max)
+        let main = format!("probe {name}(p: Str max {}, q: Str max {}) -> {ret} budget steps 1 total {{ {body}{last} }}", max[0], max[1]);
+        (g.place(helpers, main), max)
     }
 
     #[allow(dead_code)]
     pub fn program(seed: u64) -> String {
         let mut g = Gen::new(seed);
+        let helpers = g.helpers();
         let mut body = String::new();
         for _ in 0..2 + g.rng.below(5) {
             body += &g.stmt(3);
         }
+        body += &g.call_the_rest();
         body += &g.close(0);
         body += &g.finding();
         let mut contract = String::new();
@@ -395,6 +472,7 @@ impl Gen {
         }
         contract += if g.ports { "sees ports " } else { "" };
         contract += if g.procs { "sees procs " } else { "" };
-        format!("check t() -> Finding {contract}budget steps 1 total {{ {body} }}")
+        let main = format!("check t() -> Finding {contract}budget steps 1 total {{ {body} }}");
+        g.place(helpers, main)
     }
 }

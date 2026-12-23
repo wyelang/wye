@@ -4,7 +4,25 @@ use crate::span::Span;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct File {
+    /// 文件里自己定义的函数，按写的先后。写在 check 前面还是后面都一样。
+    pub funcs: Vec<FnDef>,
     pub check: Check,
+}
+
+/// 一个函数：`fn 名字(a: Str, n: Int) -> 类型 { … }`。没有契约：它碰不了系统，花的步数算在调用它的地方。
+#[derive(Clone, Debug, PartialEq)]
+pub struct FnDef {
+    pub name: Ident,
+    pub params: Vec<FnParam>,
+    pub ret: Type,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FnParam {
+    pub name: Ident,
+    pub ty: Type,
 }
 
 #[derive(Clone, Debug, PartialEq)]

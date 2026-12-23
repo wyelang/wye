@@ -1,0 +1,3 @@
+// 期望 3:33 要 2 个参数，这里给了 1 个
+fn pick(a: Int, b: Int) -> Int { if a > b { a } else { b } }
+check t() -> Finding total { if pick(1) == 1 { } Finding::pass() }
