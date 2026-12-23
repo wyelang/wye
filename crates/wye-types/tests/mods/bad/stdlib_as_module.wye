@@ -1,0 +1,5 @@
+// 期望 2:5 `fs` 是标准库，不是模块
+use fs::{exists};
+check t() -> Finding budget steps 1000 total {
+    Finding::pass()
+}

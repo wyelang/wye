@@ -72,16 +72,26 @@ impl S {
     }
 }
 
-/// 没有函数的文件印出来就是那一项检查（和加函数之前一样）；有的话外面多一层 `(file 函数… 检查)`。
+/// 没有函数、也没有引入的文件印出来就是那一项检查（和加函数之前一样）；有的话外面多一层 `(file 引入… 函数… 检查)`。
 pub fn file(f: &File) -> S {
-    if f.funcs.is_empty() {
+    if f.funcs.is_empty() && f.uses.is_empty() {
         return check(&f.check);
     }
-    let funcs = f.funcs.iter().map(|d| {
-        let params = list("params", d.params.iter().map(|p| list(&p.name.name, [ty(&p.ty)])));
-        list("fn", [atom(&d.name.name), params, list("->", [ty(&d.ret)]), block(&d.body)])
-    });
-    S::List(std::iter::once(atom("file")).chain(funcs).chain([check(&f.check)]).collect())
+    S::List(std::iter::once(atom("file")).chain(f.uses.iter().map(use_)).chain(f.funcs.iter().map(func)).chain([check(&f.check)]).collect())
+}
+
+/// 模块：`(module 名字 引入… 函数…)`。
+pub fn module(m: &Module) -> S {
+    S::List([atom("module"), atom(&m.name)].into_iter().chain(m.uses.iter().map(use_)).chain(m.funcs.iter().map(func)).collect())
+}
+
+fn use_(u: &Use) -> S {
+    list("use", std::iter::once(atom(&u.module.name)).chain(u.names.iter().map(|n| atom(&n.name))))
+}
+
+fn func(d: &FnDef) -> S {
+    let params = list("params", d.params.iter().map(|p| list(&p.name.name, [ty(&p.ty)])));
+    list("fn", [atom(&d.name.name), params, list("->", [ty(&d.ret)]), block(&d.body)])
 }
 
 fn check(c: &Check) -> S {

@@ -1,0 +1,41 @@
+// 模块：只放函数的文件。文件名去掉 .wye 就是它的名字，别的文件用 use text::{field}; 引入。
+// 这里是切文字的几个小函数：它们只算给它们的文字，不碰系统，也不下结论。
+
+// 一行里用空格或 Tab 隔开的第 n 段（从 0 数起）；连着几个空白算一个。
+fn field(line: Str, n: Int) -> Option<Str> {
+    let mut at = 0;
+    for chunk in line.split(" ") {
+        for word in chunk.split("\t") {
+            if word.is_empty() {
+                continue;
+            }
+            if at == n {
+                return Some(word);
+            }
+            at += 1;
+        }
+    }
+    None
+}
+
+// 一行设置：名字和值用空白隔开。空行、注释掉的行、只有名字没有值的行，都是 None。
+fn key_value(line: Str) -> Option<(Str, Str)> {
+    let line = line.trim();
+    if line.starts_with("#") {
+        return None;
+    }
+    let (Some(key), Some(value)) = (field(line, 0), field(line, 1)) else {
+        return None;
+    };
+    Some((key, value))
+}
+
+// 用逗号隔开的一串选项里有没有这一个。
+fn has_option(options: Str, name: Str) -> Bool {
+    for option in options.split(",") {
+        if option == name {
+            return true;
+        }
+    }
+    false
+}

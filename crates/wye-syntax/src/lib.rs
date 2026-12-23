@@ -11,10 +11,12 @@ pub mod ast;
 pub mod diag;
 pub mod dump;
 pub mod lexer;
+pub mod modules;
 pub mod parser;
 pub mod span;
 pub mod stack;
 
 pub use diag::Diag;
-pub use parser::parse;
-pub use span::{Pos, Source, Span};
+pub use modules::{Find, Found};
+pub use parser::{parse, parse_any, parse_module};
+pub use span::{Pos, Source, Sources, Span};

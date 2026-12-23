@@ -20,24 +20,67 @@ pub const MAX_INPUT: u64 = 1 << 20;
 /// 契约里现在能写的词。
 const CONTRACT_WORDS: &str = "reads、stats、sees、budget、total";
 
-/// 解析一个源文件。在自己开的栈上跑（见 [`crate::stack`]），调用方的栈有多大都不会崩。
+/// 解析一个程序：一项 check（或者一个探针），加上它用到的函数。在自己开的栈上跑（见 [`crate::stack`]），调用方的栈有多大都不会崩。
 pub fn parse(text: &str) -> Result<File, Diag> {
     crate::stack::on_own_stack(|| parse_on_this_stack(text))
 }
 
 /// 就在当前线程的栈上解析。嵌套到上限要用掉一两 MB 的栈，只有确定栈够大时才直接用它。
 pub fn parse_on_this_stack(text: &str) -> Result<File, Diag> {
-    if text.len() > MAX_SOURCE {
-        return Err(Diag::new(Span::new(0, 0), format!("源文件有 {} 字节，超过了 {} KB 的上限", text.len(), MAX_SOURCE / 1024)));
+    match top(text, 0, Want::Program)? {
+        Parsed::Program(file) => Ok(file),
+        Parsed::Module(_) => unreachable!("要的是程序"),
     }
-    let mut p = Parser { toks: lex(text)?, i: 0, depth: 0 };
-    p.file()
+}
+
+/// 解析一个模块：只有函数的文件。`name` 是它的名字（文件名去掉 `.wye`）。
+pub fn parse_module(name: &str, text: &str) -> Result<Module, Diag> {
+    crate::stack::on_own_stack(|| parse_module_on_this_stack(name, text, 0))
+}
+
+/// 同上，就在当前线程的栈上。`base` 是这个文件排在数轴上的哪里（见 [`crate::span::Sources`]）：读出来的位置都从它数起。
+pub fn parse_module_on_this_stack(name: &str, text: &str, base: u32) -> Result<Module, Diag> {
+    match top(text, base, Want::Module)? {
+        Parsed::Module(module) => Ok(Module { name: name.to_string(), ..module }),
+        Parsed::Program(_) => unreachable!("要的是模块"),
+    }
+}
+
+/// 不知道是程序还是模块：有 check（或探针）的是程序，只有函数的是模块。`name` 只有读出来是模块时用得上。
+pub fn parse_any(name: &str, text: &str) -> Result<Parsed, Diag> {
+    crate::stack::on_own_stack(|| {
+        Ok(match top(text, 0, Want::Any)? {
+            Parsed::Module(module) => Parsed::Module(Module { name: name.to_string(), ..module }),
+            program => program,
+        })
+    })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Want {
+    Program,
+    Module,
+    Any,
+}
+
+fn top(text: &str, base: u32, want: Want) -> Result<Parsed, Diag> {
+    let shift = |span: Span| Span { start: span.start.saturating_add(base), end: span.end.saturating_add(base) };
+    if text.len() > MAX_SOURCE {
+        return Err(Diag::new(shift(Span::new(0, 0)), format!("源文件有 {} 字节，超过了 {} KB 的上限", text.len(), MAX_SOURCE / 1024)));
+    }
+    // 记号的位置都挪到这个文件在数轴上的那一段；语法树里的位置全是从记号上来的。
+    let mut toks = lex(text).map_err(|d| Diag { span: shift(d.span), via: d.via.map(shift), ..d })?;
+    toks.iter_mut().for_each(|t| t.span = shift(t.span));
+    let mut p = Parser { toks, i: 0, depth: 0, base };
+    p.file(want)
 }
 
 struct Parser {
     toks: Vec<Token>,
     i: usize,
     depth: u32,
+    /// 这个文件的开头在数轴上的哪里。
+    base: u32,
 }
 
 type R<T> = Result<T, Diag>;
@@ -64,7 +107,7 @@ impl Parser {
     /// 上一个记号的结尾：报“这里少了什么”时指在这里，而不是指到下一行去。
     fn prev_end(&self) -> Span {
         if self.i == 0 {
-            Span::new(0, 0)
+            Span { start: self.base, end: self.base }
         } else {
             self.toks[self.i - 1].span.after()
         }
@@ -166,21 +209,43 @@ impl Parser {
 
     // ── 文件和 check ────────────────────────────────────────
 
-    fn file(&mut self) -> R<File> {
+    fn file(&mut self, want: Want) -> R<Parsed> {
+        const NO_FUNCS: &str = "模块是只放函数的文件：fn 名字(a: Str, n: Int) -> 类型 { … }，给别的文件用 use 引入";
         if self.at(&Tok::Eof) {
-            return Err(Diag::new(self.span(), "文件里没有 check").hint("一个 .wye 文件写一项检查：check 名字() -> Finding … { … }"));
+            return Err(match want {
+                Want::Module => Diag::new(self.span(), "模块里没有函数").hint(NO_FUNCS),
+                _ => Diag::new(self.span(), "文件里没有 check").hint("一个 .wye 文件写一项检查：check 名字() -> Finding … { … }"),
+            });
+        }
+        let mut uses = Vec::new();
+        while self.at_use() {
+            uses.push(self.use_()?);
         }
         let mut funcs = Vec::new();
         while self.at_fn() {
             funcs.push(self.func()?);
         }
         if self.at(&Tok::Eof) {
-            return Err(Diag::new(self.prev_end(), "文件里只有函数，没有 check").hint("函数是给检查用的：再写一项 check 名字() -> Finding … { … }，在里面调用它们"));
+            return match want {
+                _ if funcs.is_empty() && want != Want::Module => Err(Diag::new(self.prev_end(), "文件里没有 check").hint("use 只是把函数引进来。再写一项检查：check 名字() -> Finding … { … }")),
+                _ if funcs.is_empty() => Err(Diag::new(self.prev_end(), "模块里没有函数").hint(NO_FUNCS)),
+                Want::Program => Err(Diag::new(self.prev_end(), "文件里只有函数，没有 check").hint("函数是给检查用的：再写一项 check 名字() -> Finding … { … }，在里面调用它们")),
+                _ => Ok(Parsed::Module(Module { name: String::new(), uses, funcs })),
+            };
         }
         // `probe` 不是保留字，只在文件的最外层有这个意思。
         let probe = matches!(self.peek(), Tok::Ident(word) if word == "probe");
+        if want == Want::Module {
+            return Err(match self.peek() {
+                _ if self.at_use() => self.late_use(),
+                _ if probe || self.at(&Tok::Check) => Diag::new(self.span(), format!("模块里只能有函数，这里却是一{}", if probe { "个探针" } else { "项 check" })).hint("被别的文件 use 的文件是模块，只放函数（fn）。check 写在另一个文件里，把要用的函数 use 进去"),
+                Tok::Reserved(word) => reserved(word, self.span()),
+                _ => Diag::new(self.span(), format!("模块里只能有 use 和 fn，却是{}", self.got())).hint("检查一下花括号是不是多了一个 `}`"),
+            });
+        }
         if !probe && !self.at(&Tok::Check) {
             return Err(match self.peek() {
+                _ if self.at_use() => self.late_use(),
                 Tok::Reserved(word) => reserved(word, self.span()),
                 _ => Diag::new(self.span(), format!("文件要以 check 或 fn 开头，却是{}", self.got())).hint("一个文件里只有一项 check，加上它用到的函数（fn），不能有别的定义"),
             });
@@ -190,8 +255,9 @@ impl Parser {
             funcs.push(self.func()?);
         }
         match self.peek() {
-            Tok::Eof => Ok(File { funcs, check }),
+            Tok::Eof => Ok(Parsed::Program(File { uses, funcs, check })),
             Tok::Check if !probe => Err(Diag::new(self.span(), "一个文件只能有一项 check").hint("一件工具只做一项检查；另一项放到另一个文件里")),
+            _ if self.at_use() => Err(self.late_use()),
             Tok::Reserved(word) => Err(reserved(word, self.span())),
             _ if probe => Err(Diag::new(self.span(), format!("probe 已经在上面结束了，后面却还有{}", self.got())).hint("一个文件只写一个探针；也检查一下花括号是不是多了一个 `}`")),
             _ => Err(Diag::new(self.span(), format!("check 已经在上面结束了，后面却还有{}", self.got())).hint("检查一下花括号是不是多了一个 `}`")),
@@ -221,6 +287,63 @@ impl Parser {
 
     fn at_fn(&self) -> bool {
         matches!(self.peek(), Tok::Reserved("fn"))
+    }
+
+    fn at_use(&self) -> bool {
+        matches!(self.peek(), Tok::Reserved("use"))
+    }
+
+    fn late_use(&self) -> Diag {
+        Diag::new(self.span(), "use 要写在文件的最前面").hint("把它挪到第一个 fn 和 check 的前面：读程序的人先看到用了别的文件里的哪些函数")
+    }
+
+    /// `use 模块名::{函数名, 函数名};` 或者 `use 模块名::函数名;`。`use` 只在文件的最前面有这个意思，别处还是保留字。
+    fn use_(&mut self) -> R<Use> {
+        const SHAPE: &str = "写成 use 模块名::{函数名, 函数名};";
+        let start = self.bump().span;
+        let module = self.ident("模块的名字")?;
+        if module.name.contains(|c: char| c.is_ascii_uppercase()) {
+            // 有的文件系统不分大小写：不限制的话，同一个程序在一台机器上找得到模块，换一台就找不到。
+            return Err(Diag::new(module.span, format!("模块的名字 `{}` 里不能有大写字母", module.name)).hint("模块名就是文件名去掉 .wye，只用小写字母、数字和下划线：text.wye 是模块 text"));
+        }
+        if matches!(self.peek(), Tok::Slash | Tok::Dot | Tok::DotDot | Tok::Minus) {
+            return Err(Diag::new(self.span(), "模块的名字是一个词，不是路径").hint("模块只能是同一个目录下的文件，名字是文件名去掉 .wye：只用小写字母、数字和下划线"));
+        }
+        if !self.at(&Tok::ColonColon) {
+            return Err(Diag::new(self.prev_end(), format!("没有写要从 `{}` 引入哪个函数", module.name)).hint(SHAPE));
+        }
+        self.bump();
+        let names = match self.peek() {
+            Tok::LBrace => {
+                let open = self.bump().span;
+                let names = self.list(Tok::RBrace, " `}`", Self::use_name)?;
+                if names.is_empty() {
+                    return Err(Diag::new(open.to(self.prev_end()), "花括号里没有写引入哪个函数").hint(SHAPE));
+                }
+                names
+            }
+            Tok::Star => return Err(Diag::new(self.span(), "不能用 `*` 把整个模块引进来").hint("用到哪个函数就写哪个：use text::{field, key_value}; 读程序的人要能一眼看出每个函数是从哪里来的")),
+            _ => vec![self.use_name()?],
+        };
+        if self.at(&Tok::ColonColon) {
+            return Err(Diag::new(self.span(), "模块不分层").hint("只有 模块名::函数名 这一层。模块就是同一个目录下的一个文件"));
+        }
+        if !self.at(&Tok::Semi) {
+            return Err(Diag::new(self.prev_end(), "use 这一句后面少了分号 `;`").hint(SHAPE));
+        }
+        let end = self.bump().span;
+        Ok(Use { span: start.to(end), module, names })
+    }
+
+    fn use_name(&mut self) -> R<Ident> {
+        let name = self.ident("要引入的函数的名字")?;
+        if starts_upper(&name.name) {
+            return Err(Diag::new(name.span, format!("能引入的只有函数，`{}` 是大写开头的", name.name)).hint("类型和变体（Option、Some、Finding 这些）是语言自带的，不用引入"));
+        }
+        if matches!(self.peek(), Tok::Reserved("as")) {
+            return Err(Diag::new(self.span(), "引入的函数不能改名").hint("去掉 as 和后面的名字。两个模块里有同名的函数时，只能引入其中一个"));
+        }
+        Ok(name)
     }
 
     /// `fn 名字(a: Str, n: Int) -> 类型 { … }`。`fn` 只在文件的最外层有这个意思，别处还是保留字。
@@ -899,7 +1022,10 @@ fn reserved(word: &str, span: Span) -> Diag {
         "while" | "loop" => (format!("阶段一没有 `{word}` 循环"), "每个循环都要有上界，几丁才能算出它一定会停。用 for：for line in text.lines() { … } 或 for i in 0..10 { … }"),
         "fn" => ("函数只能写在文件的最外层".to_string(), "把这个 fn 挪到 check 的外面，写在它前面或者后面；函数里面也不能再定义函数"),
         "unsafe" | "extern" => (format!("Wye 没有 `{word}`"), "不留后门：不能绕过检查，也不能内嵌别的语言"),
-        "struct" | "enum" | "impl" | "trait" | "type" | "mod" | "use" | "pub" | "const" | "static" => (format!("现在还不支持 `{word}`"), "一个文件里只有一项 check 和它用到的函数（fn）；这个词留给以后的版本"),
+        "use" => ("use 只能写在文件的最前面".to_string(), "引入别的文件里的函数：use 模块名::{函数名}; 写在第一个 fn 和 check 的前面"),
+        "mod" => ("Wye 里不用 `mod`".to_string(), "只放函数的文件就是模块，文件名去掉 .wye 就是它的名字；要用它的函数，在文件的最前面写 use 模块名::{函数名};"),
+        "pub" => ("Wye 里不用 `pub`".to_string(), "模块里的函数都能被别的文件引入，不用标出来。去掉 pub"),
+        "struct" | "enum" | "impl" | "trait" | "type" | "const" | "static" => (format!("现在还不支持 `{word}`"), "一个文件里只有一项 check 和它用到的函数（fn）；这个词留给以后的版本"),
         "as" => ("阶段一没有 `as` 类型转换".to_string(), "数字只有一种整数类型，不需要转换"),
         _ => (format!("`{word}` 是保留字，不能用"), "这个词留给以后的版本；如果是想当变量名，换一个名字"),
     };

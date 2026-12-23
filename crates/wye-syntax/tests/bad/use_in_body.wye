@@ -1,0 +1,5 @@
+// 期望 3:5 use 只能写在文件的最前面
+check t() -> Finding total {
+    use text::{field};
+    Finding::pass()
+}

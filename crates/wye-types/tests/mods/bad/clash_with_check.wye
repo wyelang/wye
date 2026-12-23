@@ -1,0 +1,5 @@
+// 期望 2:12 引入的函数不能和检查同名
+use text::{field};
+check field() -> Finding budget steps 1000 total {
+    Finding::pass()
+}

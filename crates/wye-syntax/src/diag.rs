@@ -3,7 +3,7 @@
 //! 读报错的多半是模型（它会被原样回给模型重写），所以每条都要说人话，
 //! 能给出改法的就给出改法。
 
-use crate::span::{Source, Span};
+use crate::span::{Source, Sources, Span};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diag {
@@ -30,8 +30,30 @@ impl Diag {
         self
     }
 
-    /// 渲染成带源码和箭头的几行文字。
+    /// 渲染成带源码和箭头的几行文字。只有一个文件的时候用。
     pub fn render(&self, src: &Source, file: &str) -> String {
+        let mut out = self.body(src, file);
+        if let Some(call) = self.via {
+            out += &via(src.pos(self.span.start).line, file, src.pos(call.start));
+        }
+        out
+    }
+
+    /// 同上，程序带着它引入的模块：报错在哪个文件里，就印哪个文件的那一行。
+    pub fn render_in(&self, sources: &Sources) -> String {
+        let (file, start) = sources.locate(self.span.start);
+        let src = Source::new(&file.text);
+        let here = Diag { span: Span { start, end: self.span.end.saturating_sub(file.base).max(start) }, msg: self.msg.clone(), hint: self.hint.clone(), via: None };
+        let mut out = here.body(&src, &file.name);
+        if let Some(call) = self.via {
+            // 调用的地方可能在另一个文件里。
+            let (caller, at) = sources.pos(call.start);
+            out += &via(src.pos(start).line, &caller.name, at);
+        }
+        out
+    }
+
+    fn body(&self, src: &Source, file: &str) -> String {
         let pos = src.pos(self.span.start);
         let line = src.line_text(pos.line);
         let gutter = pos.line.to_string().len().max(2);
@@ -59,12 +81,14 @@ impl Diag {
         if let Some(hint) = &self.hint {
             out += &format!("{:gutter$} = 提示：{hint}\n", "");
         }
-        if let Some(call) = self.via {
-            let at = src.pos(call.start);
-            out += &format!("{:gutter$} = 函数是照着调用它的地方给的值来算的，这一次是 {file}:{}:{} 的调用\n", "", at.line, at.col);
-        }
         out
     }
+}
+
+/// 报错在函数里时多出来的那一行：是照着哪一处调用算的。`line` 是报错那一行的行号，只用来对齐。
+fn via(line: u32, file: &str, at: crate::span::Pos) -> String {
+    let gutter = line.to_string().len().max(2);
+    format!("{:gutter$} = 函数是照着调用它的地方给的值来算的，这一次是 {file}:{}:{} 的调用\n", "", at.line, at.col)
 }
 
 /// 报错里一行源码最多印这么多个字符。
@@ -114,6 +138,25 @@ mod tests {
         // 短的一行不受影响；报错正好在很长一行的末尾也不越界。
         let end = Diag::new(Span::new(text.len(), text.len()), "到头了").render(&src, "t.wye");
         assert!(end.lines().nth(3).unwrap().starts_with(" 1 | …") && end.contains('^'), "{end}");
+    }
+
+    #[test]
+    fn an_error_inside_a_module_shows_the_module_and_the_call_that_led_there() {
+        let mut all = Sources::new("main.wye", "use m::{f};\ncheck t() {}\n    f(1)\n");
+        let base = all.add("lib/m.wye", "fn f(n: Int) -> Int {\n    n * 2\n}\n") as usize;
+        let at = base + all.files()[1].text.find("n * 2").unwrap();
+        let call = all.main().text.find("f(1)").unwrap();
+        let diag = Diag::new(Span::new(at, at + 5), "可能溢出").via(Span::new(call, call + 4));
+        let out = diag.render_in(&all);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[1], "  --> lib/m.wye:2:5", "{out}");
+        assert_eq!(lines[3], " 2 |     n * 2");
+        assert_eq!(lines[4], "   |     ^^^^^");
+        assert_eq!(lines[5], "   = 函数是照着调用它的地方给的值来算的，这一次是 main.wye:3:5 的调用");
+        // 只有一个文件时，两种印法一样。
+        let alone = Sources::new("t.wye", "let x = 1");
+        let d = Diag::new(Span::new(4, 5), "没用过").hint("删掉").via(Span::new(0, 3));
+        assert_eq!(d.render_in(&alone), d.render(&Source::new("let x = 1"), "t.wye"));
     }
 
     #[test]

@@ -1,0 +1,7 @@
+// 模块也可以用别的模块里的函数。
+use text::{has_option};
+
+// 谁都能写的目录，挂载时该带的三个选项是不是都带了。
+fn hardened(options: Str) -> Bool {
+    has_option(options, "nodev") && has_option(options, "nosuid") && has_option(options, "noexec")
+}

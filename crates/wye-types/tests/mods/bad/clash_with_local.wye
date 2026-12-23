@@ -1,0 +1,10 @@
+// 期望 2:12 `field` 在这个文件里已经定义了
+use text::{field};
+check t() -> Finding budget steps 1000 total {
+    if field("a b") == "b" { }
+    Finding::pass()
+}
+
+fn field(line: Str) -> Str {
+    line.trim()
+}

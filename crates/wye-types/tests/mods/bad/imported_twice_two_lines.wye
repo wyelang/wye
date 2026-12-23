@@ -1,0 +1,7 @@
+// 期望 3:12 `field` 引入了两次
+use text::{field};
+use text::{field};
+check t() -> Finding budget steps 1000 total {
+    match field("a b", 1) { Some(_) => {} None => {} }
+    Finding::pass()
+}

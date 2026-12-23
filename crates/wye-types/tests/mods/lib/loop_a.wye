@@ -1,0 +1,5 @@
+use loop_b::{pong};
+
+fn ping(n: Int) -> Int {
+    pong(n)
+}

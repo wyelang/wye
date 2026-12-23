@@ -1,0 +1,5 @@
+use text::{field, has_option};
+
+fn second(line: Str) -> Option<Str> {
+    field(line, 1)
+}

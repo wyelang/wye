@@ -1,0 +1,5 @@
+use selfish::{one};
+
+fn one() -> Int {
+    1
+}

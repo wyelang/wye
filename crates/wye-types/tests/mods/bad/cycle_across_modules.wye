@@ -1,0 +1,6 @@
+// 期望 loop_b.wye:4:5 函数 `loop_a::ping` 绕了一圈又调用了自己（经过 `loop_b::pong`）
+use loop_a::{ping};
+check t() -> Finding budget steps 1000 total {
+    if ping(1) > 0 { }
+    Finding::pass()
+}

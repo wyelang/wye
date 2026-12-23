@@ -206,3 +206,75 @@ fn a_probe_becomes_rust_and_never_a_package() {
         assert_eq!(wye(args).0, 2, "{args:?}");
     }
 }
+
+/// 程序用别的文件里的函数：模块是同一个目录下的 `名字.wye`。
+#[test]
+fn a_program_can_use_functions_from_another_file() {
+    // 目录里两个模块、两项检查。模块没有契约，查到权限为止；检查四层都查，引入的函数算在它的账上。
+    let (code, out, err) = wye(&["check", "examples/modules"]);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    assert_eq!((out.matches("通过（语法、类型、权限、预算）  ").count(), out.matches("通过（语法、类型、权限）  ").count()), (2, 2), "{out}");
+    assert!(out.contains("  module text　3 个函数：field、key_value、has_option（花多少步，在用到它们的程序里算）"), "{out}");
+    assert!(out.contains("  check tmp_mount_options　读 /etc/fstab；4 种结论；最坏 6,690,890 步（预算 7,000,000）；读进 16 KB（预算 16 KB）；一定终止"), "{out}");
+    // 政策只管有契约的。
+    let (code, out, _) = wye(&["check", "--policy", "examples/sample.policy", "examples/modules"]);
+    assert_eq!((code, out.matches("通过（语法、类型、权限、预算、示例的政策）  ").count(), out.matches("通过（语法、类型、权限）  ").count()), (0, 2, 2), "{out}");
+
+    let (code, out, _) = wye(&["check", "--json", "examples/modules/text.wye", "examples/modules/weak_password_hash.wye"]);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(code, 0);
+    assert!(lines[0].ends_with("\"ok\":true,\"module\":\"text\",\"passed\":[\"syntax\",\"types\",\"perms\"]}"), "{out}");
+    assert!(lines[1].contains("\"ok\":true,\"check\":\"weak_password_hash\",\"passed\":[\"syntax\",\"types\",\"perms\",\"bounds\"],\"worst\":{\"steps\":7747291,\"bytes\":32768}"), "{out}");
+
+    let (code, out, _) = wye(&["parse", "--ast", "examples/modules/mount.wye"]);
+    assert!(code == 0 && out.contains("module mount　1 个函数：hardened") && out.contains("(module") && out.contains("(use text has_option)"), "{out}");
+
+    // 打出来的包里没有模块：和函数写在自己文件里的那一份一字不差。
+    let (apart, together) = (scratch("modules_apart.pkg", b""), scratch("modules_together.pkg", b""));
+    let (code, out, err) = wye(&["build", "examples/modules/tmp_mount_options.wye", "-o", &apart]);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    assert_eq!(wye(&["build", "examples/14_tmp_mount_options.wye", "-o", &together]).0, 0);
+    let bytes = std::fs::read(&apart).unwrap();
+    assert!(!bytes.is_empty() && bytes == std::fs::read(&together).unwrap());
+    // 模块自己打不成包。
+    let (code, _, err) = wye(&["build", "examples/modules/text.wye", "-o", &apart]);
+    assert!(code == 1 && err.contains("文件里只有函数，没有 check"), "{err}");
+}
+
+/// 错在引入的模块里：说的是模块那个文件的哪一行；给程序读的结果里多一项 `file`。
+#[test]
+fn an_error_in_a_module_names_the_module_file() {
+    let lib = scratch("cli_lib.wye", "fn twice(n: Int) -> Int {\n    n.trim()\n}\n".as_bytes());
+    let main = scratch("cli_main.wye", "use cli_lib::{twice};\ncheck t() -> Finding budget steps 100 total {\n    if twice(1) > 0 { }\n    Finding::pass()\n}\n".as_bytes());
+    let (code, out, err) = wye(&["check", &main]);
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert!(err.contains(&format!("--> {lib}:2:")) && err.contains(" 2 |     n.trim()"), "{err}");
+    let (code, out, _) = wye(&["check", "--json", &main]);
+    assert_eq!(code, 1);
+    assert!(out.contains("\"ok\":false,\"layer\":\"types\",\"error\":{\"file\":") && out.contains("cli_lib.wye\",\"line\":2,"), "{out}");
+    // 单独查这个模块，是同一个错，在它自己的文件里：没有 `file` 这一项。
+    let (code, out, _) = wye(&["check", "--json", &lib]);
+    assert!(code == 1 && out.contains("\"layer\":\"types\",\"error\":{\"line\":2,"), "{out}");
+    // 打包也一样拦得住，报的也是模块的文件。
+    let (code, _, err) = wye(&["build", &main, "-o", &scratch("cli_main.pkg", b"")]);
+    assert!(code == 1 && err.contains(&format!("--> {lib}:2:")), "{err}");
+
+    // 错在函数里、是照着某一次调用算出来的：模块的文件和行列，加上程序里的那一次调用。
+    let share = scratch("cli_share.wye", "fn share(total: Int, parts: Int) -> Int {\n    total / parts\n}\n".as_bytes());
+    let text = "use cli_share::{share};\ncheck t() -> Finding reads \"/etc/x\" budget steps 100_000, bytes 1K total {\n    let Ok(text) = fs::read(\"/etc/x\", max: 1K) else { return Finding::skipped(\"读不了\"); };\n    let Some(n) = text.trim().parse_int() else { return Finding::skipped(\"不是数字\"); };\n    if share(100, n) > 0 { }\n    Finding::pass()\n}\n";
+    let main = scratch("cli_divides.wye", text.as_bytes());
+    let (code, _, err) = wye(&["check", &main]);
+    assert!(code == 1 && err.contains(&format!("--> {share}:2:13")) && err.contains(&format!("这一次是 {main}:5:8 的调用")), "{err}");
+    let (_, out, _) = wye(&["check", "--json", &main]);
+    assert!(out.contains("\"layer\":\"bounds\"") && out.contains("cli_share.wye\",\"line\":2,\"col\":13,") && out.contains("\"via\":{\"line\":5,\"col\":8}"), "{out}");
+
+    // 找不到模块：说文件该放在哪。
+    let main = scratch("cli_lost.wye", "use cli_nowhere::{f};\ncheck t() -> Finding budget steps 100 total {\n    if f() > 0 { }\n    Finding::pass()\n}\n".as_bytes());
+    let (code, _, err) = wye(&["check", &main]);
+    assert!(code == 1 && err.contains("找不到模块 `cli_nowhere`") && err.contains("cli_nowhere.wye") && err.contains(&format!("--> {main}:1:5")), "{err}");
+
+    // 只有函数的文件是模块，文件名就是它的名字：起了一个写不进 use 的名字，要说出来。
+    let odd = scratch("07-cli.wye", b"fn one() -> Int { 1 }\n");
+    let (code, out, _) = wye(&["check", "--json", &odd]);
+    assert!(code == 1 && out.contains("\"layer\":\"syntax\"") && out.contains("不能当模块的名字"), "{out}");
+}

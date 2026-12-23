@@ -33,16 +33,29 @@ pub mod perms;
 pub mod policy;
 
 pub use card::{Card, Kind, Outcome};
-pub use perms::{check, check_on_this_stack};
+pub use perms::{check, check_on_this_stack, functions};
 pub use policy::Policy;
 
 use wye_core::ir::Program;
-use wye_syntax::Diag;
+use wye_syntax::{Diag, Find, Sources};
 
 /// 解析、类型检查、权限检查；给了政策的话再对一遍政策。都在同一条自己开的线程上做完。
 pub fn check_source(text: &str, policy: Option<&Policy>) -> Result<(Program, Card), Diag> {
     wye_syntax::stack::on_own_stack(|| {
         let program = wye_types::check_source(text)?;
+        let card = check(&program)?;
+        if let Some(policy) = policy {
+            policy.check(&program.contract)?;
+        }
+        Ok((program, card))
+    })
+}
+
+/// 同上，程序可以引入模块（见 `wye_types::check_sources`）。
+/// 引入的函数接进程序以后和写在程序文件里的一样查：它们不能碰系统，也不能下结论。
+pub fn check_sources(sources: &mut Sources, find: Find, policy: Option<&Policy>) -> Result<(Program, Card), Diag> {
+    wye_syntax::stack::on_own_stack(|| {
+        let program = wye_types::check_sources(sources, find)?;
         let card = check(&program)?;
         if let Some(policy) = policy {
             policy.check(&program.contract)?;

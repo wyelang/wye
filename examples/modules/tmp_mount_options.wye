@@ -1,0 +1,31 @@
+// 和 ../14_tmp_mount_options.wye 是同一项检查，只是函数不写在这个文件里，是从两个模块引入的。
+// 打出来的程序包和那一个一字不差：模块只存在于写程序的这一侧，节点看不到。
+use text::{field};
+use mount::{hardened};
+
+check tmp_mount_options() -> Finding
+    reads  "/etc/fstab"
+    budget steps 7_000_000, bytes 16K
+    total
+{
+    let Ok(text) = fs::read("/etc/fstab", max: 16K) else {
+        return Finding::skipped("读不到 /etc/fstab");
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with("#") {
+            continue;
+        }
+        // 设备、挂载点、文件系统、选项：挂载点是第 1 段，选项是第 3 段。
+        let (Some(dir), Some(options)) = (field(line, 1), field(line, 3)) else {
+            continue;
+        };
+        if dir == "/tmp" && !hardened(options) {
+            return Finding::hit("/tmp 挂载时没有同时带 nodev、nosuid、noexec");
+        }
+        if dir == "/dev/shm" && !hardened(options) {
+            return Finding::hit("/dev/shm 挂载时没有同时带 nodev、nosuid、noexec");
+        }
+    }
+    Finding::pass()
+}

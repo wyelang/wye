@@ -1,0 +1,3 @@
+// 期望 2:18 use 这一句后面少了分号
+use text::{field}
+check t() -> Finding total { Finding::pass() }

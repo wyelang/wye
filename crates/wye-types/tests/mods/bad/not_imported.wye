@@ -1,0 +1,7 @@
+// 期望 4:8 在文件的最前面写 use text::{has_option};
+use text::{field};
+check t() -> Finding budget steps 1000 total {
+    if has_option("a,b", "b") { }
+    match field("a b", 1) { Some(_) => {} None => {} }
+    Finding::pass()
+}

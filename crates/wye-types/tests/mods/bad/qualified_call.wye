@@ -1,0 +1,7 @@
+// 期望 4:8 `text` 是模块：它的函数要先引入，再直接用名字调用
+use text::{field};
+check t() -> Finding budget steps 1000 total {
+    if text::has_option("a,b", "b") { }
+    match field("a b", 1) { Some(_) => {} None => {} }
+    Finding::pass()
+}

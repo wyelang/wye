@@ -3,8 +3,8 @@
 use std::process::ExitCode;
 
 use wye_perms::Policy;
-use wye_syntax::ast::{BudgetKind, ClauseKind, File};
-use wye_syntax::{dump, Diag, Source};
+use wye_syntax::ast::{BudgetKind, ClauseKind, File, Parsed};
+use wye_syntax::{dump, modules, Diag, Found, Sources};
 
 const USAGE: &str = "\
 Wye（Y 语言）命令行
@@ -23,6 +23,9 @@ Wye（Y 语言）命令行
 
   加 --json：结果印成 JSON（每个文件一行），给程序读
   给的是目录时，检查里面（不含子目录）所有的 .wye 文件
+
+  程序可以用别的文件里的函数：在最前面写 use text::{field}; 用的是同一个目录下 text.wye 里的函数 field。
+  只放函数的文件是模块，单独 check 它只查到语法、类型、权限：函数花多少步，在用到它的程序里算
 
 现在做到语法、类型、权限、预算这四层。通过说明：写法合语法、类型对得上、只调用了标准库里有的函数、
 程序碰的文件和事实来源都写在契约里、结论只有卡片上列出的那几种；
@@ -68,7 +71,7 @@ fn main() -> ExitCode {
 
 /// 一个文件通过之后要印的东西。
 struct Passed {
-    /// `check` 或者 `probe`。
+    /// `check`、`probe`，或者 `module`（只放函数的文件）。
     kind: &'static str,
     check: String,
     /// 一行话的说明。
@@ -84,16 +87,62 @@ struct Passed {
 /// 不通过的话是（哪一层，报错）。
 type Outcome = Result<Passed, (&'static str, Diag)>;
 
-fn inspect(mode: Mode, text: &str, options: &Options) -> Outcome {
+/// 模块的找法：和 `main` 同一个目录下的 `名字.wye`。名字是 `use` 里的一个词，出不了这个目录。
+fn beside(main: &str) -> impl Fn(&str) -> Option<Found> + Sync {
+    // 照着给的路径原样接：报错里印出来的，和用户写的是同一种写法。
+    let dir = main.rfind(['/', '\\']).map_or(String::new(), |i| main[..=i].to_string());
+    move |name| {
+        let file = format!("{dir}{name}.wye");
+        // 只读普通文件（Windows 上 `con`、`nul` 这样的名字是设备）。
+        if !std::path::Path::new(&file).is_file() {
+            return None;
+        }
+        // 不是 UTF-8 的照样交出去：让解析器指着那个读不懂的字报错，比说“找不到”明白。
+        let text = String::from_utf8_lossy(&std::fs::read(&file).ok()?).into_owned();
+        Some(Found { file, text: text.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(text) })
+    }
+}
+
+/// 文件名去掉目录和 `.wye`：这个文件是模块的话，这就是它的名字。
+fn stem(path: &str) -> &str {
+    let file = path.rfind(['/', '\\']).map_or(path, |i| &path[i + 1..]);
+    file.strip_suffix(".wye").unwrap_or(file)
+}
+
+/// 检查一个文件。它引入的模块读进 `sources` 里，报错时印得出是哪个文件的哪一行。
+fn inspect(mode: Mode, sources: &mut Sources, options: &Options) -> Outcome {
+    let path = sources.main().name.clone();
+    let find = beside(&path);
     // 解析、检查、把树印成文字都是递归的：整段放到 Wye 自己开的栈上做，不用主线程那 1 MB。
-    let work = || {
-        let file = wye_syntax::parse(text).map_err(|d| ("syntax", d))?;
+    let mut work = || {
+        let file = match wye_syntax::parse_any(stem(&path), &sources.main().text).map_err(|d| ("syntax", d))? {
+            Parsed::Program(file) => file,
+            Parsed::Module(module) => {
+                let name = module.name.clone();
+                if !modules::is_name(&name) {
+                    let d = Diag::new(module.funcs[0].span, format!("这个文件只有函数，是一个模块；可是 `{name}` 不能当模块的名字")).hint("模块的名字就是文件名去掉 .wye：小写字母开头，只用小写字母、数字和下划线。改一下文件名；要是本来想写一项检查，加上 check");
+                    return Err(("syntax", d));
+                }
+                let names: Vec<&str> = module.funcs.iter().map(|f| f.name.name.as_str()).collect();
+                let listed = format!("{} 个函数：{}", names.len(), names.join("、"));
+                if mode == Mode::Parse {
+                    return Ok(Passed { kind: "module", check: name, line: listed, card: None, worst: None, tree: options.tree.then(|| dump::module(&module).pretty(100)) });
+                }
+                let others = modules::load(&module.uses, sources, &find).map_err(|d| ("syntax", d))?;
+                let funcs = wye_types::check_module(&module, &others).map_err(|d| ("types", d))?;
+                wye_perms::functions(&funcs).map_err(|d| ("perms", d))?;
+                // 模块没有自己的核心表示：它的函数是接进用到它的程序里的。
+                return Ok(Passed { kind: "module", check: name, line: format!("{listed}（花多少步，在用到它们的程序里算）"), card: None, worst: None, tree: None });
+            }
+        };
         let check = file.check.name.name.clone();
         let kind = if file.check.probe { "probe" } else { "check" };
         if mode == Mode::Parse {
             return Ok(Passed { kind, check, line: summary(&file), card: None, worst: None, tree: options.tree.then(|| dump::file(&file).pretty(100)) });
         }
-        let core = wye_types::check(&file).map_err(|d| ("types", d))?;
+        // 模块里的语法错也算语法这一层。
+        let loaded = modules::load(&file.uses, sources, &find).map_err(|d| ("syntax", d))?;
+        let core = wye_types::check_with(&file, &loaded).map_err(|d| ("types", d))?;
         let card = wye_perms::check(&core).map_err(|d| ("perms", d))?;
         let bounds = wye_bounds::check(&core).map_err(|d| ("bounds", d))?;
         if let Some(policy) = &options.policy {
@@ -135,8 +184,9 @@ fn build(args: &[String]) -> ExitCode {
     let done = (|| {
         let policy = policy.map(|p| read(p).and_then(|t| Policy::parse(&t).map_err(|e| format!("{p}：{e}")))).transpose()?;
         let text = read(input)?;
-        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-        let (program, card, bounds) = wye_bounds::check_source(text, policy.as_ref()).map_err(|d| d.render(&Source::new(text), input))?;
+        let mut sources = Sources::new(input.as_str(), text.strip_prefix('\u{feff}').unwrap_or(&text));
+        // 引入的函数接进程序里再打包：包里没有“模块”，节点看到的和把函数写在这个文件里是一样的。
+        let (program, card, bounds) = wye_bounds::check_sources(&mut sources, &beside(input), policy.as_ref()).map_err(|d| d.render_in(&sources))?;
         if program.is_probe() {
             return Err(format!("{} 是探针，打不成程序包：程序包是下发给节点的，里面只能是 check。探针用 wye rust 写成 Rust，编进程序里", program.name));
         }
@@ -180,8 +230,8 @@ fn rust(args: &[String]) -> ExitCode {
         let (mut admitted, mut lines) = (Vec::new(), Vec::new());
         for input in &inputs {
             let text = std::fs::read_to_string(input).map_err(|e| format!("读不了 {input}：{e}"))?;
-            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-            let (program, card, bounds) = wye_bounds::check_source(text, None).map_err(|d| d.render(&Source::new(text), input))?;
+            let mut sources = Sources::new(input.as_str(), text.strip_prefix('\u{feff}').unwrap_or(&text));
+            let (program, card, bounds) = wye_bounds::check_sources(&mut sources, &beside(input), None).map_err(|d| d.render_in(&sources))?;
             lines.push(format!("  probe {}　{}", program.name, wye_bounds::line(&card, &bounds)));
             admitted.push(chitin::check(program).map_err(|e| format!("前端放行了，几丁却没有。这是检查器的错，不是程序的错，请报告：{e}"))?);
         }
@@ -245,6 +295,8 @@ fn run(mode: Mode, args: &[String]) -> ExitCode {
     if files.is_empty() {
         return usage_error("没有给出要检查的文件".to_string());
     }
+    // 模块没有契约：预算和政策都轮不到它。
+    const MODULE: (&str, &str) = ("通过（语法、类型、权限）", "[\"syntax\",\"types\",\"perms\"]");
     let (passed, layers) = match (mode, &options.policy) {
         (Mode::Parse, _) => ("语法通过".to_string(), "[\"syntax\"]"),
         (Mode::Check, None) => ("通过（语法、类型、权限、预算）".to_string(), "[\"syntax\",\"types\",\"perms\",\"bounds\"]"),
@@ -266,7 +318,13 @@ fn run(mode: Mode, args: &[String]) -> ExitCode {
                 continue;
             }
         };
-        match inspect(mode, &text, &options) {
+        let mut sources = Sources::new(name.as_str(), text);
+        let outcome = inspect(mode, &mut sources, &options);
+        let (passed, layers) = match &outcome {
+            Ok(p) if p.kind == "module" && mode == Mode::Check => (MODULE.0, MODULE.1),
+            _ => (passed.as_str(), layers),
+        };
+        match outcome {
             Ok(p) if options.json => {
                 let card = p.card.as_deref().map_or(String::new(), |c| format!(",\"card\":{}", quote(c)));
                 let worst = p.worst.map_or(String::new(), |(steps, bytes)| format!(",\"worst\":{{\"steps\":{steps},\"bytes\":{bytes}}}"));
@@ -283,11 +341,10 @@ fn run(mode: Mode, args: &[String]) -> ExitCode {
             }
             Err((layer, diag)) => {
                 failed = true;
-                let src = Source::new(&text);
                 if options.json {
-                    println!("{{\"file\":{},\"ok\":false,\"layer\":\"{layer}\",\"error\":{}}}", quote(name), diag_json(&diag, &src));
+                    println!("{{\"file\":{},\"ok\":false,\"layer\":\"{layer}\",\"error\":{}}}", quote(name), diag_json(&diag, &sources));
                 } else {
-                    eprintln!("{}", diag.render(&src, name));
+                    eprintln!("{}", diag.render_in(&sources));
                 }
             }
         }
@@ -345,15 +402,17 @@ fn summary(file: &File) -> String {
     format!("声明（只看了语法，没有核对）：{contract}")
 }
 
-fn diag_json(diag: &Diag, src: &Source) -> String {
-    let (from, to) = (src.pos(diag.span.start), src.pos(diag.span.end));
+fn diag_json(diag: &Diag, sources: &Sources) -> String {
+    let ((file, from), (_, to)) = (sources.pos(diag.span.start), sources.pos(diag.span.end));
+    // 错在引入的模块里时，多一项：是哪个文件。错在程序自己的文件里时没有这一项，行列说的就是它。
+    let other = |offset: u32, name: &str| if sources.in_main(offset) { String::new() } else { format!("\"file\":{},", quote(name)) };
     let hint = diag.hint.as_deref().map_or("null".to_string(), quote);
     // 错在函数里时，多一项：是照着哪一次调用算出来的。别的时候没有这一项。
     let via = diag.via.map_or(String::new(), |call| {
-        let at = src.pos(call.start);
-        format!(",\"via\":{{\"line\":{},\"col\":{}}}", at.line, at.col)
+        let (caller, at) = sources.pos(call.start);
+        format!(",\"via\":{{{}\"line\":{},\"col\":{}}}", other(call.start, &caller.name), at.line, at.col)
     });
-    format!("{{\"line\":{},\"col\":{},\"endLine\":{},\"endCol\":{},\"message\":{},\"hint\":{hint}{via}}}", from.line, from.col, to.line, to.col, quote(&diag.msg))
+    format!("{{{}\"line\":{},\"col\":{},\"endLine\":{},\"endCol\":{},\"message\":{},\"hint\":{hint}{via}}}", other(diag.span.start, &file.name), from.line, from.col, to.line, to.col, quote(&diag.msg))
 }
 
 /// JSON 字符串。

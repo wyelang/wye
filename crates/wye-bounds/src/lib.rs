@@ -35,7 +35,7 @@ pub use bounds::{measure, measure_on_this_stack, Measured};
 use wye_core::ir::{At, Program};
 use wye_perms::card::{size, thousands};
 use wye_perms::{Card, Policy};
-use wye_syntax::{Diag, Span};
+use wye_syntax::{Diag, Find, Sources, Span};
 
 /// 核对过的上限。只能从 [`check`] 里拿到：拿得到，说明最坏情况不超过契约里的预算。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +123,38 @@ pub fn check_on_this_stack(program: &Program) -> Result<Bounds, Diag> {
 pub fn check_source(text: &str, policy: Option<&Policy>) -> Result<(Program, Card, Bounds), Diag> {
     wye_syntax::stack::on_own_stack(|| {
         let program = wye_types::check_source(text)?;
+        let card = wye_perms::check_on_this_stack(&program)?;
+        let bounds = check_on_this_stack(&program)?;
+        if let Some(policy) = policy {
+            policy.check(&program.contract)?;
+        }
+        Ok((program, card, bounds))
+    })
+}
+
+/// 同上，程序可以引入模块：`find` 按名字找模块，读进来的文件加到 `sources` 里。
+///
+/// 引入的函数接进程序以后，和写在程序文件里的没有两样：步数照每一处调用给的值来算，
+/// 得到的核心表示里没有“模块”——把这些函数直接抄进程序文件，算出来的是同一个数。
+///
+/// ```
+/// use wye_syntax::{Found, Sources};
+/// let lib = |name: &str| (name == "text").then(|| Found { file: "text.wye".into(), text: "fn begins(a: Str, b: Str) -> Bool { a.trim().starts_with(b) }".into() });
+/// let main = "use text::{begins};
+/// check f() -> Finding budget steps 100 total {
+///     if begins(\" ab\", \"a\") { Finding::hit(\"是\") } else { Finding::pass() }
+/// }";
+/// let mut sources = Sources::new("f.wye", main);
+/// let (_, _, with_module) = wye_bounds::check_sources(&mut sources, &lib, None).unwrap();
+/// let flat = main.replace("use text::{begins};", "fn begins(a: Str, b: Str) -> Bool { a.trim().starts_with(b) }");
+/// let (_, _, written_here) = wye_bounds::check_source(&flat, None).unwrap();
+/// assert_eq!(with_module.steps(), written_here.steps());
+/// // 没有模块可用的地方（`check_source`），写了 use 就是错。
+/// assert_eq!(wye_bounds::check_source(main, None).unwrap_err().msg, "找不到模块 `text`");
+/// ```
+pub fn check_sources(sources: &mut Sources, find: Find, policy: Option<&Policy>) -> Result<(Program, Card, Bounds), Diag> {
+    wye_syntax::stack::on_own_stack(|| {
+        let program = wye_types::check_sources(sources, find)?;
         let card = wye_perms::check_on_this_stack(&program)?;
         let bounds = check_on_this_stack(&program)?;
         if let Some(policy) = policy {

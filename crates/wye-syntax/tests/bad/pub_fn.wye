@@ -1,0 +1,3 @@
+// 期望 2:1 Wye 里不用 `pub`
+pub fn yes() -> Bool { true }
+check t() -> Finding total { Finding::pass() }

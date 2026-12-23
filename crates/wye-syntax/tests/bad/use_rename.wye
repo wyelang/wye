@@ -1,0 +1,3 @@
+// 期望 2:18 引入的函数不能改名
+use text::{field as f};
+check t() -> Finding total { Finding::pass() }

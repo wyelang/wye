@@ -1,0 +1,6 @@
+// 期望 2:13 是 relay 自己从别的模块引入的，不能转手
+use relay::{field};
+check t() -> Finding budget steps 1000 total {
+    match field("a b", 1) { Some(_) => {} None => {} }
+    Finding::pass()
+}

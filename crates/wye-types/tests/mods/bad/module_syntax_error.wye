@@ -1,0 +1,6 @@
+// 期望 syntax_error.wye:3:1
+use syntax_error::{broken};
+check t() -> Finding budget steps 1000 total {
+    if broken(1) > 0 { }
+    Finding::pass()
+}

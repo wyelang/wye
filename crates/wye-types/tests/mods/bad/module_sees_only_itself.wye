@@ -1,0 +1,10 @@
+// 期望 private.wye:3:5 没有 `helper` 这个函数
+use private::{peek};
+check t() -> Finding budget steps 1000 total {
+    if peek() > helper() { }
+    Finding::pass()
+}
+
+fn helper() -> Int {
+    1
+}

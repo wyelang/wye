@@ -46,8 +46,13 @@ pub fn check_on_this_stack(program: &Program) -> R<Card> {
 /// 函数什么都不碰，也不下结论：碰系统的调用、结论都只会出现在检查自己的程序体里，
 /// 所以下面核对权限时，函数里面没有要看的东西。
 fn helpers(program: &Program) -> R<()> {
+    functions(&program.funcs)
+}
+
+/// 同一条规矩，只给一串函数：单独查一个模块时用（模块没有程序体，也没有契约）。
+pub fn functions(funcs: &[wye_core::ir::Function]) -> R<()> {
     let mut first: Option<Diag> = None;
-    for func in &program.funcs {
+    for func in funcs {
         walk::exprs_in(&func.body, &mut |e| {
             if let (None, ExprKind::Call(f, _)) = (&first, &e.kind) {
                 if f.needs().is_some() || f.concludes() {

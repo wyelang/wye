@@ -1,0 +1,4 @@
+// 和 text 里的 field 同名的另一个函数。
+fn field(line: Str) -> Str {
+    line.trim()
+}

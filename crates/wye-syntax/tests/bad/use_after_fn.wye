@@ -1,0 +1,4 @@
+// 期望 3:1 use 要写在文件的最前面
+fn yes() -> Bool { true }
+use text::{field};
+check t() -> Finding total { Finding::pass() }

@@ -96,10 +96,11 @@ impl Emit<'_> {
         }
     }
 
-    /// 探针自己定义的第 `k` 个函数在 Rust 里叫什么。
+    /// 探针用到的第 `k` 个函数在 Rust 里叫什么：它自己定义的是“探针名__函数名”，
+    /// 从模块引入的是“探针名__模块名__函数名”。
     fn helper(&self, k: u32) -> String {
         match self.p.funcs.get(k as usize) {
-            Some(f) if plain(&f.name) => format!("{}__{}", self.p.name, f.name),
+            Some(f) if f.name.split("::").all(plain) => format!("{}__{}", self.p.name, f.name.replace("::", "__")),
             _ => format!("{}__f{k}", self.p.name),
         }
     }

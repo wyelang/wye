@@ -1,0 +1,6 @@
+// 期望 4:24 `field` 的参数 `n` 要的是 Int，这里是 Str
+use text::{field};
+check t() -> Finding budget steps 1000 total {
+    match field("a b", "1") { Some(_) => {} None => {} }
+    Finding::pass()
+}

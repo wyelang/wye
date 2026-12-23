@@ -26,28 +26,156 @@ fn too_big(span: Span) -> Diag {
 const CALLABLE: &str = "能调用的只有：fs::read、fs::exists、fs::mode、host::listeners、host::procs、Finding::pass、Finding::hit、Finding::skipped";
 const TYPES: &str = "阶段一的类型：Int、Bool、Str、Option<T>、Result<T, E>、Seq<T>、Finding、FsError、Listener、Proc，以及元组";
 
-/// 类型检查。在自己开的栈上跑（见 `wye_syntax::stack`），调用方的栈有多大都不会崩。
+/// 类型检查，没有模块可用：程序里写了 `use` 就报错。在自己开的栈上跑（见 `wye_syntax::stack`），调用方的栈有多大都不会崩。
 pub fn check(file: &ast::File) -> R<ir::Program> {
     wye_syntax::stack::on_own_stack(|| check_on_this_stack(file))
 }
 
 /// 就在当前线程的栈上检查。只有确定栈够大时才直接用它。
 pub fn check_on_this_stack(file: &ast::File) -> R<ir::Program> {
+    program(file, &[], false)
+}
+
+/// 类型检查，`modules` 是读进来的模块（`wye_syntax::modules::load` 给的）。
+/// 程序用到的函数接进核心表示里；没用到的不带。模块里的函数不管用没用到，都要查得过。
+pub fn check_with(file: &ast::File, modules: &[ast::Module]) -> R<ir::Program> {
+    wye_syntax::stack::on_own_stack(|| check_with_on_this_stack(file, modules))
+}
+
+pub fn check_with_on_this_stack(file: &ast::File, modules: &[ast::Module]) -> R<ir::Program> {
+    program(file, modules, true)
+}
+
+/// 单独查一个模块：它的每个函数类型都对、不绕圈调用、引入的都找得到也都用到了。`others` 是它引入的模块。
+/// 给出它的函数（被调用的排在前面）。步数不在这里算：函数花多少步，要看调用它的地方给了什么。
+pub fn check_module(module: &ast::Module, others: &[ast::Module]) -> R<Vec<ir::Function>> {
+    wye_syntax::stack::on_own_stack(|| check_module_on_this_stack(module, others))
+}
+
+pub fn check_module_on_this_stack(module: &ast::Module, others: &[ast::Module]) -> R<Vec<ir::Function>> {
+    // 它引入的模块又引入了它自己的话，读进来的那一份不要：就是眼前这一个。
+    let mut files = vec![Source { module: Some(&module.name), uses: &module.uses, funcs: &module.funcs }];
+    files.extend(others.iter().filter(|m| m.name != module.name).map(|m| Source { module: Some(&m.name), uses: &m.uses, funcs: &m.funcs }));
+    let (mut cx, first) = prepare(&files, None, true)?;
+    let mut units = helpers(&mut cx, &files, &first)?;
+    for (j, f) in module.funcs.iter().enumerate() {
+        units[j] = Some(cx.function(f, j)?);
+    }
+    cx.unused_imports()?;
+    // 没有程序体：一个空壳，只为了把函数照平常的办法排好、量一遍大小。
+    let shell = ir::Program { name: module.name.clone(), at: At::default(), params: Vec::new(), ret: Ty::Finding, contract: ir::Contract::default(), locals: Vec::new(), funcs: Vec::new(), body: ir::Block { stmts: Vec::new(), tail: None, ty: Ty::Unit } };
+    Ok(link(shell, units.into_iter().flatten().collect(), Vec::new(), &cx.sigs, module.funcs.len(), false)?.funcs)
+}
+
+/// 一起查的一个文件：程序自己，或者一个模块。
+struct Source<'a> {
+    /// 模块的名字；程序自己没有。
+    module: Option<&'a str>,
+    uses: &'a [ast::Use],
+    funcs: &'a [ast::FnDef],
+}
+
+fn program(file: &ast::File, modules: &[ast::Module], available: bool) -> R<ir::Program> {
     let c = &file.check;
-    let mut cx = Cx { locals: Vec::new(), vars: Vec::new(), scopes: Vec::new(), loops: 0, fuel: exhaust::FUEL, ret: Ty::Finding, sigs: Vec::new(), calls: Vec::new(), params: 0 };
-    cx.sigs = signatures(&cx, file)?;
-    // 照着写的先后查，报出来的就是文件里最靠前的那个错。
+    let mut files = vec![Source { module: None, uses: &file.uses, funcs: &file.funcs }];
+    files.extend(modules.iter().map(|m| Source { module: Some(&m.name), uses: &m.uses, funcs: &m.funcs }));
+    let (mut cx, first) = prepare(&files, Some(c), available)?;
+    // 先查模块：它们有错，用它们的程序也好不了。
+    let mut units = helpers(&mut cx, &files, &first)?;
+    // 程序自己的文件照着写的先后查，报出来的就是文件里最靠前的那个错。
     let split = file.funcs.iter().position(|f| f.span.start > c.span.start).unwrap_or(file.funcs.len());
-    let mut units = Vec::new();
     for (k, f) in file.funcs.iter().enumerate().take(split) {
-        units.push(cx.function(f, k)?);
+        units[k] = Some(cx.function(f, k)?);
     }
     let program = main(&mut cx, c)?;
     let calls = std::mem::take(&mut cx.calls);
     for (k, f) in file.funcs.iter().enumerate().skip(split) {
-        units.push(cx.function(f, k)?);
+        units[k] = Some(cx.function(f, k)?);
     }
-    link(program, units, calls, &cx.sigs)
+    cx.unused_imports()?;
+    link(program, units.into_iter().flatten().collect(), calls, &cx.sigs, file.funcs.len(), true)
+}
+
+/// 各个文件里的函数叫什么、收什么、交什么，和每个文件里看得见哪些函数。函数体还没看。
+/// 第 0 个文件是要查的那个（程序，或者单独查的模块），它的函数排在总表的最前面。
+/// 给出的 `Cx` 里，看得见的是第 0 个文件的那些。
+fn prepare(files: &[Source], check: Option<&ast::Check>, available: bool) -> R<(Cx, Vec<usize>)> {
+    let mut cx = Cx { locals: Vec::new(), vars: Vec::new(), scopes: Vec::new(), loops: 0, fuel: exhaust::FUEL, ret: Ty::Finding, sigs: Vec::new(), calls: Vec::new(), params: 0, visible: Vec::new(), waiting: Vec::new(), modules: files.iter().filter_map(|f| f.module.map(str::to_string)).collect() };
+    let mut first = Vec::new();
+    for (i, file) in files.iter().enumerate() {
+        first.push(cx.sigs.len());
+        let sigs = signatures(&cx, file, check.filter(|_| i == 0))?;
+        cx.sigs.extend(sigs);
+    }
+    let mut scopes = Vec::new();
+    for i in 0..files.len() {
+        scopes.push(imports(files, &first, i, check.filter(|_| i == 0), available)?);
+    }
+    cx.visible = scopes.remove(0);
+    cx.waiting = scopes;
+    Ok((cx, first))
+}
+
+/// 查各个模块里的函数。给出的表按总表的编号排，第 0 个文件的位置先空着。
+fn helpers(cx: &mut Cx, files: &[Source], first: &[usize]) -> R<Vec<Option<Unit>>> {
+    let mut units: Vec<Option<Unit>> = cx.sigs.iter().map(|_| None).collect();
+    let mine = std::mem::take(&mut cx.visible);
+    let waiting = std::mem::take(&mut cx.waiting);
+    for ((file, first), scope) in files.iter().zip(first).skip(1).zip(waiting) {
+        cx.visible = scope;
+        for (j, f) in file.funcs.iter().enumerate() {
+            units[first + j] = Some(cx.function(f, first + j)?);
+        }
+        cx.unused_imports()?;
+    }
+    cx.visible = mine;
+    Ok(units)
+}
+
+/// 一个文件里看得见的函数：它自己定义的，加上 `use` 引入的。
+fn imports(files: &[Source], first: &[usize], i: usize, check: Option<&ast::Check>, available: bool) -> R<Vec<Visible>> {
+    let me = &files[i];
+    let mut scope: Vec<Visible> = me.funcs.iter().enumerate().map(|(j, f)| Visible { name: f.name.name.clone(), k: first[i] + j, imported: None, used: false }).collect();
+    for u in me.uses {
+        let module = u.module.name.as_str();
+        if let Some(theirs) = stdlib::functions().into_iter().find(|f| f.split("::").next() == Some(module)) {
+            return Err(Diag::new(u.module.span, format!("`{module}` 是标准库，不是模块")).hint(format!("标准库里的函数不用引入，直接调用，比如 {theirs}(…)。去掉这一行")));
+        }
+        if me.module == Some(module) {
+            return Err(Diag::new(u.module.span, format!("模块 `{module}` 不用引入自己")).hint("同一个文件里的函数直接调用。去掉这一行"));
+        }
+        let Some(j) = files.iter().position(|f| f.module == Some(module)) else {
+            let hint = if available { format!("模块就是同一个目录下的另一个文件：{module}.wye，里面只放函数（fn）") } else { "这里没有模块可用。把要用的函数直接写在这个文件里：fn 名字(…) -> 类型 { … }".to_string() };
+            return Err(Diag::new(u.module.span, format!("找不到模块 `{module}`")).hint(hint));
+        };
+        let them = &files[j];
+        for name in &u.names {
+            let Some(at) = them.funcs.iter().position(|f| f.name.name == name.name) else {
+                let handed_on = them.uses.iter().any(|u| u.names.iter().any(|n| n.name == name.name));
+                let hint = if handed_on {
+                    format!("`{}` 是 {module} 自己从别的模块引入的，不能转手。直接从定义它的那个模块引入", name.name)
+                } else {
+                    let theirs: Vec<&str> = them.funcs.iter().take(12).map(|f| f.name.name.as_str()).collect();
+                    format!("{module} 里有：{}{}", theirs.join("、"), if them.funcs.len() > theirs.len() { "……" } else { "" })
+                };
+                return Err(Diag::new(name.span, format!("模块 `{module}` 里没有函数 `{}`", name.name)).hint(hint));
+            };
+            let k = first[j] + at;
+            if let Some(seen) = scope.iter().find(|v| v.name == name.name) {
+                let (msg, hint) = match seen.imported {
+                    None => (format!("`{}` 在这个文件里已经定义了", name.name), "自己定义的和引入的不能同名：去掉一个，或者给自己定义的那个换个名字"),
+                    Some(_) if seen.k == k => (format!("`{}` 引入了两次", name.name), "去掉一个"),
+                    Some(_) => (format!("已经从另一个模块引入了一个 `{}`", name.name), "两个模块里同名的函数只能引入一个：没有改名的写法"),
+                };
+                return Err(Diag::new(name.span, msg).hint(hint));
+            }
+            if let Some(c) = check.filter(|c| c.name.name == name.name) {
+                return Err(Diag::new(name.span, format!("引入的函数不能和{}同名：`{}`", if c.probe { "探针" } else { "检查" }, name.name)).hint(format!("给{}换一个名字", if c.probe { "探针" } else { "检查" })));
+            }
+            scope.push(Visible { name: name.name.clone(), k, imported: Some(name.span), used: false });
+        }
+    }
+    Ok(scope)
 }
 
 /// 文件里的那一项检查或者探针。
@@ -79,16 +207,16 @@ fn main(cx: &mut Cx, c: &ast::Check) -> R<ir::Program> {
 /// 函数和探针能收、能交的东西。
 const DATA: &str = "只能是数据：Int、Bool、Str，和由它们拼成的 Option、Result、元组";
 
-/// 每个函数的名字、参数和交出来的类型。函数体还没看。
-fn signatures(cx: &Cx, file: &ast::File) -> R<Vec<Sig>> {
+/// 一个文件里每个函数的名字、参数和交出来的类型。函数体还没看。
+fn signatures(cx: &Cx, file: &Source, check: Option<&ast::Check>) -> R<Vec<Sig>> {
     if let Some(extra) = file.funcs.get(MAX_FUNCS) {
         return Err(Diag::new(extra.name.span, format!("一个文件最多 {MAX_FUNCS} 个函数")).hint("只用了一次的函数，把它的内容直接写到调用的地方"));
     }
     let mut out: Vec<Sig> = Vec::new();
-    for f in &file.funcs {
+    for f in file.funcs {
         let name = &f.name.name;
-        if *name == file.check.name.name {
-            return Err(Diag::new(f.name.span, format!("函数不能和{}同名：`{name}`", if file.check.probe { "探针" } else { "检查" })).hint("给函数换一个名字"));
+        if let Some(c) = check.filter(|c| c.name.name == *name) {
+            return Err(Diag::new(f.name.span, format!("函数不能和{}同名：`{name}`", if c.probe { "探针" } else { "检查" })).hint("给函数换一个名字"));
         }
         if out.iter().any(|s| s.name == *name) {
             return Err(Diag::new(f.name.span, format!("函数 `{name}` 定义了两次")).hint("两个函数不能同名；内容一样的话删掉一个"));
@@ -119,28 +247,47 @@ fn signatures(cx: &Cx, file: &ast::File) -> R<Vec<Sig>> {
                 _ => format!("交出来的{DATA}"),
             }));
         }
-        out.push(Sig { name: name.clone(), span: f.name.span, params, ret });
+        out.push(Sig { name: name.clone(), module: file.module.map(str::to_string), span: f.name.span, params, ret });
     }
     Ok(out)
 }
 
 /// 把查完的函数接到程序上：排好先后（被调用的在前），变量和函数的编号改成整个程序里的。
-fn link(mut program: ir::Program, units: Vec<Unit>, calls: Vec<(usize, Span)>, sigs: &[Sig]) -> R<ir::Program> {
+///
+/// `units` 按总表的编号排，最前面的 `own` 个是这个文件自己定义的，后面是读进来的模块里的。
+/// 模块里的函数只带用得到的。`whole` 是说这是一个完整的程序（不是单独查的模块）：
+/// 它自己定义的函数都要被调用到，接好以后的函数个数有上限。
+fn link(mut program: ir::Program, units: Vec<Unit>, calls: Vec<(usize, Span)>, sigs: &[Sig], own: usize, whole: bool) -> R<ir::Program> {
     if units.is_empty() {
         return Ok(program);
     }
     let n = units.len();
-    let mut called = vec![false; n];
-    units.iter().flat_map(|u| &u.calls).chain(&calls).for_each(|(k, _)| called[*k] = true);
-    if let Some(k) = (0..n).find(|k| !called[*k]) {
-        return Err(Diag::new(sigs[k].span, format!("函数 `{}` 没有被调用过", sigs[k].name)).hint("用不上就把它删掉"));
+    if whole {
+        let mut called = vec![false; n];
+        units.iter().flat_map(|u| &u.calls).chain(&calls).for_each(|(k, _)| called[*k] = true);
+        if let Some(k) = (0..own).find(|k| !called[*k]) {
+            return Err(Diag::new(sigs[k].span, format!("函数 `{}` 没有被调用过", sigs[k].name)).hint("用不上就把它删掉"));
+        }
     }
+    // 读进来的函数都看一遍有没有绕圈，用不用得到都看。
     let mut state = vec![State::New; n];
     let mut order = Vec::new();
     for k in 0..n {
         visit(k, &units, sigs, &mut state, &mut order)?;
     }
-    // 源文件里的第几个，排好以后是第几个。
+    // 用得到的：这个文件自己定义的、程序体调用的，和它们一路调用下去的。
+    let mut needed = vec![false; n];
+    let mut todo: Vec<usize> = (0..own).chain(calls.iter().map(|(k, _)| *k)).collect();
+    while let Some(k) = todo.pop() {
+        if !std::mem::replace(&mut needed[k], true) {
+            todo.extend(units[k].calls.iter().map(|(callee, _)| *callee));
+        }
+    }
+    order.retain(|k| needed[*k]);
+    if whole && order.len() > MAX_FUNCS {
+        return Err(Diag::new(Span { start: program.at.start, end: program.at.end }, format!("这个程序连同引入的一共用到 {} 个函数，最多 {MAX_FUNCS} 个", order.len())).hint("引入一个函数，它一路调用下去的那些也都算。少引入几个，或者把只用一次的函数的内容直接写到调用的地方"));
+    }
+    // 总表里的第几个，排好以后是第几个。
     let mut index = vec![0u32; n];
     order.iter().enumerate().for_each(|(core, k)| index[*k] = core as u32);
     renumber_block(&mut program.body, 0, &index);
@@ -150,7 +297,7 @@ fn link(mut program: ir::Program, units: Vec<Unit>, calls: Vec<(usize, Span)>, s
         let sig = &sigs[k];
         let mut body = unit.body;
         renumber_block(&mut body, program.locals.len() as LocalId, &index);
-        program.funcs.push(ir::Function { name: sig.name.clone(), at: at(sig.span), locals: unit.locals.len() as u32, params: sig.params.len() as u32, ret: sig.ret.clone(), body });
+        program.funcs.push(ir::Function { name: sig.title(), at: at(sig.span), locals: unit.locals.len() as u32, params: sig.params.len() as u32, ret: sig.ret.clone(), body });
         program.locals.extend(unit.locals);
     }
     match expand::check(&program) {
@@ -170,7 +317,8 @@ enum State {
     Done,
 }
 
-/// 先排它调用的，再排它自己。走回到一个还没排完的函数，就是递归。最多 [`MAX_FUNCS`] 层。
+/// 先排它调用的，再排它自己。走回到一个还没排完的函数，就是递归。
+/// 最多走到读进来的函数个数那么深：十七个文件、每个 [`MAX_FUNCS`] 个，每层只占几十个字节。
 fn visit(k: usize, units: &[Unit], sigs: &[Sig], state: &mut [State], order: &mut Vec<usize>) -> R<()> {
     if state[k] != State::New {
         return Ok(());
@@ -178,7 +326,7 @@ fn visit(k: usize, units: &[Unit], sigs: &[Sig], state: &mut [State], order: &mu
     state[k] = State::Open;
     for (callee, span) in &units[k].calls {
         if state[*callee] == State::Open {
-            let msg = if *callee == k { format!("函数 `{}` 调用了自己", sigs[k].name) } else { format!("函数 `{}` 绕了一圈又调用了自己（经过 `{}`）", sigs[*callee].name, sigs[k].name) };
+            let msg = if *callee == k { format!("函数 `{}` 调用了自己", sigs[k].title()) } else { format!("函数 `{}` 绕了一圈又调用了自己（经过 `{}`）", sigs[*callee].title(), sigs[k].title()) };
             return Err(Diag::new(*span, msg).hint("Wye 没有递归：要递归几层事先说不出来，就算不出它一定会停、最多花多少步。改成 for 循环，圈数写明上界"));
         }
         visit(*callee, units, sigs, state, order)?;
@@ -338,9 +486,15 @@ struct Cx {
     fuel: u32,
     /// `return` 后面要的类型。
     ret: Ty,
-    /// 文件里自己定义的函数，按写的先后。
+    /// 总表：程序自己定义的函数排在最前面，后面是读进来的各个模块里的。
     sigs: Vec<Sig>,
-    /// 现在查的这一段调用了哪些函数（源文件里的第几个），各是在哪里调用的。
+    /// 现在查的这个文件里看得见的函数：它自己定义的，加上引入的。
+    visible: Vec<Visible>,
+    /// 还没轮到的那些模块各自看得见的函数。
+    waiting: Vec<Vec<Visible>>,
+    /// 读进来的模块的名字。只用来把报错说清楚。
+    modules: Vec<String>,
+    /// 现在查的这一段调用了哪些函数（总表里的第几个），各是在哪里调用的。
     calls: Vec<(usize, Span)>,
     /// 现在查的是函数的话，它有几个参数（最前面的几个变量）。
     params: usize,
@@ -349,6 +503,8 @@ struct Cx {
 /// 一个函数的名字、参数和交出来的类型。
 struct Sig {
     name: String,
+    /// 它是哪个模块里的；程序自己定义的没有。
+    module: Option<String>,
     /// 名字在源文件里的位置。
     span: Span,
     params: Vec<(String, Ty)>,
@@ -356,13 +512,35 @@ struct Sig {
 }
 
 impl Sig {
-    fn usage(&self) -> String {
+    /// 核心表示和报错里的叫法：模块里的带着模块名。
+    fn title(&self) -> String {
+        match &self.module {
+            Some(module) => format!("{module}::{}", self.name),
+            None => self.name.clone(),
+        }
+    }
+
+    fn usage(&self, imported: bool) -> String {
         let params: Vec<String> = self.params.iter().map(|(n, t)| format!("{n}: {t}")).collect();
-        format!("写法：{}({})，它是在这个文件里定义的", self.name, params.join(", "))
+        let from = match (&self.module, imported) {
+            (Some(module), true) => format!("它是从模块 {module} 引入的"),
+            _ => "它是在这个文件里定义的".to_string(),
+        };
+        format!("写法：{}({})，{from}", self.name, params.join(", "))
     }
 }
 
-/// 查完的一个函数。变量的编号是它自己从 0 数的，调用的函数是源文件里的第几个；接到程序上时再改。
+/// 一个文件里看得见的一个函数。
+struct Visible {
+    name: String,
+    /// 总表里的第几个。
+    k: usize,
+    /// 引入进来的：`use` 里那个名字的位置。自己定义的没有。
+    imported: Option<Span>,
+    used: bool,
+}
+
+/// 查完的一个函数。变量的编号是它自己从 0 数的，调用的函数是总表里的第几个；接到程序上时再改。
 struct Unit {
     locals: Vec<ir::Local>,
     body: ir::Block,
@@ -492,12 +670,19 @@ impl Cx {
                 ("fs" | "file" | "io", "write" | "append" | "remove" | "delete" | "create" | "rename" | "chmod" | "chown" | "mkdir" | "truncate" | "copy") => "：检查不能改动任何文件",
                 _ => "",
             };
+            if let ([module, func], true) = (callee, self.modules.iter().any(|m| m == space)) {
+                return Diag::new(span, format!("`{}` 是模块：它的函数要先引入，再直接用名字调用", module.name)).hint(format!("在文件的最前面写 use {}::{{{}}}; 调用的地方写 {}(…)", module.name, func.name, func.name));
+            }
             let same_space: Vec<&str> = stdlib::functions().into_iter().filter(|f| f.split("::").next() == Some(space)).collect();
             let d = Diag::new(span, format!("标准库里没有 `{name}`{why}"));
             return if why.is_empty() && !same_space.is_empty() { d.hint(format!("{space} 里有：{}", same_space.join("、"))) } else { d.hint(CALLABLE) };
         };
         if self.lookup(&single.name).is_some() {
             return Diag::new(span, format!("`{name}` 是变量，不能当函数调用"));
+        }
+        // 读进来的哪个模块里有这个名字的函数：多半是忘了引入。
+        if let Some(module) = self.sigs.iter().find(|s| s.name == name).and_then(|s| s.module.as_deref()) {
+            return Diag::new(span, format!("没有 `{name}` 这个函数")).hint(format!("模块 {module} 里有一个 `{name}`，这个文件没有引入它。在文件的最前面写 use {module}::{{{name}}};"));
         }
         Diag::new(span, format!("没有 `{name}` 这个函数")).hint(format!("要自己定义的话写在 check 的外面：fn {name}(…) -> 类型 {{ … }}。标准库里{CALLABLE}"))
     }
@@ -522,9 +707,19 @@ impl Cx {
         Ok(Unit { locals, body, calls: std::mem::take(&mut self.calls) })
     }
 
-    /// 调用文件里自己定义的第 `k` 个函数。
-    fn invoke(&mut self, k: usize, args: &[ast::Arg], call: Span, name: Span) -> R<(Ty, ir::ExprKind)> {
-        let (title, usage) = (self.sigs[k].name.clone(), self.sigs[k].usage());
+    /// 查完一个文件以后：引入了却没有用到的函数。
+    fn unused_imports(&self) -> R<()> {
+        match self.visible.iter().find_map(|v| v.imported.filter(|_| !v.used).map(|span| (span, &v.name))) {
+            Some((span, name)) => Err(Diag::new(span, format!("引入了 `{name}`，却没有用到")).hint("从 use 里去掉它。写了用不到的，读的人会以为程序真的要用")),
+            None => Ok(()),
+        }
+    }
+
+    /// 调用这个文件里看得见的第 `seen` 个函数：自己定义的，或者引入的。
+    fn invoke(&mut self, seen: usize, args: &[ast::Arg], call: Span, name: Span) -> R<(Ty, ir::ExprKind)> {
+        self.visible[seen].used = true;
+        let (k, imported) = (self.visible[seen].k, self.visible[seen].imported.is_some());
+        let (title, usage) = (self.sigs[k].name.clone(), self.sigs[k].usage(imported));
         let (params, ret) = (self.sigs[k].params.clone(), self.sigs[k].ret.clone());
         if let Some(named) = args.iter().find_map(|a| a.name.as_ref()) {
             return Err(Diag::new(named.span, format!("调用 `{title}` 时参数直接写值，不写名字")).hint(usage));
@@ -777,8 +972,8 @@ impl Cx {
                     let name = join(callee);
                     let Some(v) = Variant::lookup(&name) else { return Err(no_such_variant(&name, span_of(callee, e.span))) };
                     self.make(v, args, e.span, want)?
-                } else if let Some(k) = self.sigs.iter().position(|s| callee.len() == 1 && s.name == last.name) {
-                    self.invoke(k, args, e.span, span_of(callee, e.span))?
+                } else if let Some(seen) = self.visible.iter().position(|v| callee.len() == 1 && v.name == last.name) {
+                    self.invoke(seen, args, e.span, span_of(callee, e.span))?
                 } else {
                     let Some(f) = stdlib::function(&join(callee)) else { return Err(self.no_such_fn(callee, span_of(callee, e.span))) };
                     (f.ret(None), ir::ExprKind::Call(f, self.args(f, args, e.span)?))
@@ -915,8 +1110,8 @@ impl Cx {
         let Some(last) = segs.last() else { return Err(Diag::new(span, "这里少了一个名字")) };
         if let ([only], false) = (segs, upper(&last.name)) {
             let Some(id) = self.lookup(&only.name) else {
-                return Err(match self.sigs.iter().find(|s| s.name == only.name) {
-                    Some(sig) => Diag::new(span, format!("`{}` 是函数，要带括号调用", only.name)).hint(sig.usage()),
+                return Err(match self.visible.iter().find(|v| v.name == only.name) {
+                    Some(v) => Diag::new(span, format!("`{}` 是函数，要带括号调用", only.name)).hint(self.sigs[v.k].usage(v.imported.is_some())),
                     None => self.no_such_var(only),
                 });
             };

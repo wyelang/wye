@@ -1,0 +1,6 @@
+// 期望 wrong_type.wye:8:16 return 后面要的是 Int，这里是 Str
+use wrong_type::{twice};
+check t() -> Finding budget steps 1000 total {
+    if twice(1) > 0 { }
+    Finding::pass()
+}

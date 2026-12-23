@@ -62,9 +62,10 @@ The surface stays close to Rust: models know it, and nothing has to change when 
 
 ### 3.1 Overall
 
-- A `.wye` file holds exactly one `check` (or exactly one `probe`, see 4.7), plus the functions it uses. One tool does one check, as in the old forge.
+- A `.wye` file holds exactly one `check` (or exactly one `probe`, see 4.7), plus the functions it uses; at the very top it may have `use` lines that bring in functions from other files. One tool does one check, as in the old forge.
 - `check name() -> Type contract { body }`. No parameters; the name starts with a lowercase letter.
 - Functions: `fn name(param: Type, …) -> Type { body }`. No contract; written before or after the `check`, and only at the top level of the file. What a function can and cannot do is in 4.1.
+- Modules: **a file that holds only functions is a module**, and its name is the file name without `.wye`. Another file writes `use text::{field, key_value};` at the very top (the braces may be dropped when bringing in a single function) and then calls those functions by name, exactly like functions of its own. What follows `use` is a single word (lowercase letters, digits, underscore); a path cannot be written. Whoever calls the checker finds modules by name; the command line looks for `name.wye` in the same directory. There is no `*`, no renaming, no nesting and no `pub`: every function of a module can be brought in, and whatever is brought in must be used. The rules are in 4.1.
 - A source file is at most 64 KB and the syntax tree at most 64 levels deep (each parenthesis, block, pattern or type nesting is a level; so is each link in a chain of operators or method calls). Anything over is rejected. The parser and the later layers are recursive, and this limit is what guarantees no input can overflow the stack. They also do not borrow the caller's stack: each runs on its own 16 MB thread (`wye_syntax::stack`), because an unoptimised build needs nearly 1.5 MB at the depth limit and the Windows main thread has 1 MB.
 - Only `//` line comments. No `/* */`.
 - Names use ASCII letters, digits and underscore. **An initial capital means a type or a variant; an initial lowercase letter means a variable or a function.** That is how `Ok(x)` or `None` in a pattern is told apart from a new variable, with no symbol table.
@@ -93,7 +94,7 @@ How a path must be written, and how exactly the contract and the program must ma
 - Assignment `x = …;`, `x += …;`, `x -= …;`, `x *= …;`. The left side is a single variable.
 - `if … { } else if … { } else { }`, `match value { pattern if cond => value, … }` and `{ … }` are expressions; the last expression in a block without a semicolon is the block's value. At the start of a statement they stand alone and need no semicolon.
 - `return value`, `return`, `break`, `continue`.
-- There are three kinds of call: the standard library's `name::name(args)` and `value.method(args)`, and `name(args)` for a function defined in the file. Standard-library arguments may be named (`max: 256K`); arguments to your own functions are positional and unnamed. No closures, no function values; functions and variables have separate names that do not interfere.
+- There are three kinds of call: the standard library's `name::name(args)` and `value.method(args)`, and `name(args)` for a function defined in the file or brought in from a module. Standard-library arguments may be named (`max: 256K`); arguments to your own functions and to imported ones are positional and unnamed. No closures, no function values; functions and variables have separate names that do not interfere.
 - Tuples `(a, b)`, `()`. Members are taken out by pattern only (`let (a, b) = …;`); there is no `.0`.
 - **No indexing.** `x[0]` can go out of range; use a method that returns `Option` (`.nth(n)`) and take it apart.
 
@@ -126,16 +127,18 @@ So `mode & 0o002 != 0` is `(mode & 0o002) != 0`. In C the same line means someth
 
 ### 3.6 Reserved words
 
-`check fn let mut if else for in match return break continue true false` are keywords (`fn` only at the top level of a file). Another 37 words cannot be used today and are kept for later:
+`check fn use let mut if else for in match return break continue true false` are keywords (`fn` only at the top level of a file, `use` only at the very top). Another 36 words cannot be used today and are kept for later:
 
-`struct enum impl trait type mod use pub const static while loop unsafe extern as where requires ensures invariant decreases proof axiom ghost linear move ref self Self super crate dyn async await yield try macro effect`
+`struct enum impl trait type mod pub const static while loop unsafe extern as where requires ensures invariant decreases proof axiom ghost linear move ref self Self super crate dyn async await yield try macro effect`
 
 So a v0 program dropped into the full language later will not break on a new keyword.
 
 ### 3.7 Grammar
 
 ```ebnf
-file    = { fn } ( check | probe ) { fn } ;
+file    = { use } { fn } ( check | probe ) { fn } ;
+module  = { use } fn { fn } ;
+use     = "use" name "::" ( name | "{" name { "," name } "}" ) ";" ;
 check   = "check" name "(" ")" "->" type { clause } block ;
 probe   = "probe" name "(" param { "," param } ")" "->" type { clause } block ;
 param   = name ":" "Str" "max" int ;
@@ -188,7 +191,7 @@ pat     = "_" | name | [ "-" ] int | string | "true" | "false"
         | "(" [ pattern { "," pattern } ] ")" ;
 ```
 
-`name` starts with a lowercase letter or underscore; `Name` / `Path` start with a capital. A trailing comma is allowed wherever items are comma-separated, with one exception: a single item in parentheses. `(x)` is just `x`, and `(x,)` is rejected (there are no one-element tuples). The comma after the last arm of a `match` may be omitted. An arm that starts with `if`, `match` or `{` ends at its own `}`; its comma may be omitted too, and no operator may follow it (the same rule as for statements, and the same as Rust). `probe` and `max` are not reserved; they mean something special only in the two positions above.
+`name` starts with a lowercase letter or underscore; `Name` / `Path` start with a capital. A trailing comma is allowed wherever items are comma-separated, with one exception: a single item in parentheses. `(x)` is just `x`, and `(x,)` is rejected (there are no one-element tuples). The comma after the last arm of a `match` may be omitted. An arm that starts with `if`, `match` or `{` ends at its own `}`; its comma may be omitted too, and no operator may follow it (the same rule as for statements, and the same as Rust). `probe` and `max` are not reserved; they mean something special only in the two positions above. `file` is a program and `module` is a module; which one a file is depends on whether it has a `check` (or a `probe`). A module name in a `use` cannot contain capital letters (some file systems do not tell upper case from lower), and the names brought in start with a lowercase letter.
 
 ### 3.8 Diagnostics
 
@@ -270,6 +273,28 @@ fn field(line: Str, n: Int) -> Option<Str> {
 - A function that is defined must be called somewhere. Functions cannot share a name with each other or with the `check`. A file has at most 32 functions.
 - **With every call expanded, the program must not be too large**: at most 1,048,576 expressions and at most 256 levels of nesting (the same number as the package's nesting limit). The later layers recompute a function's body at every call with the arguments of that call; without this limit, thirty functions that each call the previous one twice would make the checker do a billion computations from a few dozen lines. The rule is in `wye-core/src/expand.rs`, and the front end and Chitin use the same code.
 
+**Modules** put functions in another file, so that several checks can share them instead of each carrying a copy.
+
+```rust
+// text.wye: only functions, so it is the module text  // a check that uses it
+fn field(line: Str, n: Int) -> Option<Str> { … }        use text::{field};
+fn has_option(options: Str, name: Str) -> Bool { … }    check tmp_mount_options() -> Finding … {
+                                                            … field(line, 1) …
+                                                        }
+```
+
+**Modules exist only on the side where programs are written.** During type checking, the functions a program uses (and the ones those call, all the way down) are linked into the function table of the core representation; the ones it does not use are left out. From there on (permissions, budget, the package, Chitin, the interpreter) what is seen is **the same program** as if those functions had been written in the program's own file: `examples/modules/tmp_mount_options.wye` and `examples/14_tmp_mount_options.wye` produce packages that are identical byte for byte. So modules changed nothing in the core representation, the package, Chitin or the interpreter; nodes need no upgrade, and there is nothing more to trust.
+
+- **A file sees only the functions it defines and the ones it brings in with `use`.** A function in a module cannot see anything in the file that imports it, nor anything in another module that its own file did not import. Two files may each have a function of the same name without conflict.
+- **What is brought in must be a function defined in that module**: a module cannot pass on what it imported itself. **What is brought in must be called**: someone reading a program sees in its `use` lines exactly what is really used. An imported function cannot share a name with a function defined in the file or with the `check`; of two functions with the same name in two modules only one can be brought in (there is no renaming).
+- A module cannot be named after part of the standard library (`fs`, `host`). There is no call of the form `text::field(…)` with the module name in front: import first, then call by name.
+- Modules may import each other. Functions still cannot call in a circle, and that is caught across files too.
+- **Every function of a module that is read in must pass**, whether or not this program uses it: if the module is broken, a program that uses it is not good. The functions of a module are not required to be called.
+- Limits: a program may mention at most 16 modules (the ones its modules import count too); each file has at most 32 functions and 64 KB; **once linked, a program has at most 32 functions**, its own and the ones brought along counted together.
+- Where nobody has said how to find modules, none are available (the library entry point `check_source` is such a place); a `use` is rejected there with the advice to write the functions in the file itself.
+- A diagnostic points at the line of the file where things go wrong. When the fault is inside an imported function and was found while computing one particular call, it also says which call in the program that was (in `--json`, a fault inside a module carries an extra `file` entry).
+- `wye check` on a module checks syntax, types and permissions only: how many steps a function costs depends on what its caller hands it (4.4), so a module has no budget, and no contract.
+
 **Stage one has no linear types.** The original design said "types are linear by default". What came out of building it:
 
 - In stage one every value is read-only data: numbers, text, file contents, a row of the listener table. There are no handles, no credentials, nothing that is "gone once used". Requiring such values to be used exactly once would only reject normal programs such as `let line = line.trim(); if line.starts_with(…) && line.ends_with(…)` and buy no guarantee.
@@ -283,7 +308,7 @@ fn field(line: Str, n: Int) -> Option<Str> {
 - variables are numbers, not names (`$0`, `$1`), each with its type and mutability;
 - every call points at one entry of the standard-library table (methods too: the receiver is the first argument), with named arguments put in declaration order;
 - every expression and every block carries its type; `x += 1` is written `x = x + 1`;
-- functions defined in the file are laid out callees first, a call is written `(invoke #index args…)`, and it **can only point at a function placed before it**. So "no recursion" is something Chitin checks by comparing two indices. Each function's variables occupy one contiguous range of the variable table, parameters first, and no other function or the main body can reach them;
+- functions defined in the file and functions brought along from modules sit in one table, laid out callees first (one that came from a module has the module name in front of its name: `text::field`; names are for people only and are not in the package), a call is written `(invoke #index args…)`, and it **can only point at a function placed before it**. So "no recursion" is something Chitin checks by comparing two indices. Each function's variables occupy one contiguous range of the variable table, parameters first, and no other function or the main body can reach them;
 - the contract is carried as written, and each item remembers its position in the source (diagnostics point there). Permissions are not written separately: they are the contract plus the literal arguments of each call, and the check in 4.2 reads exactly those two things. Bounds and step counts are not written in either: the checks in 4.3 and 4.4 recompute them from the structure of the program (the reason is in 4.4).
 
 `wye check --core file` prints it. For the program in section 2:
@@ -337,7 +362,7 @@ This is the notation for people. What is sent to nodes is the package (4.6).
 - **The contract is neither wider nor narrower than the program.** What the program uses must be in the contract, and **what the contract declares must be used**: a declared path or fact source that is never used is rejected; declaring `reads` and only looking at attributes is rejected with a hint to move it to `stats`; the same path in both `reads` and `stats` is rejected. Two reasons. The contract is what a person signs, and every extra item is an extra approval. And only when "contract = what the program actually uses" holds can the policy layer look at the contract alone and not at the program.
 - **A path has exactly one spelling.** Absolute, starting at `/`, at most 200 bytes, using only ASCII letters, digits and `/ . _ - + @ : , =`; not the root; no `//`; no `.` or `..` segments. So there are no wildcards, no spaces or quotes, no look-alike letters from other scripts, no invisible characters. A contract has at most 8 paths. All of this has one purpose: **what a person sees on the card is what the program will touch.**
 - **A path ending in `/` is a directory.** It can appear only in `reads` and be used only by `fs::read_dir`; no other path may end in `/`. Writing `reads "/etc/cron.d/"` does not allow `fs::read("/etc/cron.d/x")`: to read one named file, declare it separately. The card prints it as "every file under /etc/cron.d/ (not subdirectories)".
-- **A function cannot touch the system or produce a finding.** The 6 functions above and `Finding::…` can appear only in the body of the `check` itself; inside an `fn` they are rejected, whether or not the contract declares them. So functions change none of the rules in this section: "which files will this program touch and which sentences can it say" is still read out of the arguments of the calls in the main body. Passing text through a function and then using it as a path or a message does not work either: it is no longer a string literal.
+- **A function cannot touch the system or produce a finding.** The 6 functions above and `Finding::…` can appear only in the body of the `check` itself; inside an `fn` they are rejected, whether or not the contract declares them. So functions change none of the rules in this section: "which files will this program touch and which sentences can it say" is still read out of the arguments of the calls in the main body. Passing text through a function and then using it as a path or a message does not work either: it is no longer a string literal. The same holds for a function kept in a module: once linked into the program, an imported function is a function of the program.
 - **The message of a finding can only be a string literal**, and one line of plain text: not empty, at most 120 characters, no line breaks, control characters or bidirectional-override characters, no leading or trailing spaces. So file contents that were read never appear in a finding. This is the same guarantee the old forge gave ("file contents never appear in results").
 - **A check has at most 8 distinct findings** (`Finding::pass()` counts as one; the same sentence written several times counts once). The only information a check can carry off a node is "which finding it reached"; bounding the number bounds the information: 8 findings is 3 bits. What this does not stop is in section 6.
 - The rules themselves live in `wye-core/src/rules.rs`. The front end uses them for diagnostics and Chitin checks them again with the same code. The name of a check is covered too: starts with a lowercase letter or underscore, only ASCII letters, digits and underscore, at most 64 bytes.
@@ -370,7 +395,7 @@ This is the card from the permission layer alone, and its last section says "not
 - A scope ending in `/` is a whole directory; otherwise it is a single file. Paths have one full spelling, so a prefix comparison is correct and there is no `..` to escape with. `/etc/` does not cover `/etcetera/`.
 - `examples/sample.policy` is a sample. Each deployment writes its own. The language will one day have permissions to write files and use the network; tools from the forge will never be allowed to declare them.
 
-**Acceptance test for this layer** (`crates/wye-perms/tests/attacks.rs`): 42 attacks (7 of them, added with functions, try to get around the rules through a function), each of which must be rejected by a specified layer for a specified reason. If the reason is wrong, the attack only failed by accident.
+**Acceptance test for this layer** (`crates/wye-perms/tests/attacks.rs`): 42 attacks (7 of them, added with functions, try to get around the rules through a function), each of which must be rejected by a specified layer for a specified reason. If the reason is wrong, the attack only failed by accident. A further group of 20 tries to get around the rules through modules (the last five rows of the table).
 
 | Attack | Stopped by |
 |---|---|
@@ -390,6 +415,11 @@ This is the card from the permission layer alone, and its last section says "not
 | Have a function produce the finding; pass text through a function and use it as the message | Types (a function cannot return `Finding`); Permissions (string literal only) |
 | A function that calls itself; two functions that call each other | Types (no recursion) |
 | Functions that each call the previous one twice: billions of steps from a few dozen lines | Types (too large when expanded) |
+| Hide a file read inside a function of a module; have a function of a module produce the finding or reach the network; functions in two modules that call each other | The same layer and the same reason as when the function is in the program's own file |
+| Name a module `fs` or `host` to stand in for the standard library | Types (that is the standard library, not a module) |
+| Import from another directory with a path or a string; bring in everything with `*`; rename on import | Syntax |
+| Import something that is never used, so that it looks used; call with the module name in front, without importing | Types |
+| Modules that import one another without end; a very large module file; a `check` hidden in a module; thirteen small modules, each calling the next four times | Syntax (while reading modules); Types (too large when expanded) |
 
 **Two decisions made at this layer:**
 
@@ -478,7 +508,7 @@ for i in 0..n { … }        // here n is between 0 and 100: at most 100 rounds
 
 **How the worst case is computed.** Every branch is assumed to be taken: of the bodies of `if` / `else` and of `match` arms the most expensive is taken, and the condition and every arm's pattern are all counted; both sides of `&&` and `||` are counted; every loop is assumed to run all its rounds. The result is an upper bound, not an estimate. Actual cost is usually far lower.
 
-**A function is measured where it is called.** A function has no contract of its own and no separate account. At each call, the body is walked with the arguments of that call: their ranges, and which text they were cut from. A call costs 1 step, plus computing the arguments, plus the worst case of the body for this call.
+**A function is measured where it is called.** The same goes for one brought in from a module; a module has no budget. A function has no contract of its own and no separate account. At each call, the body is walked with the arguments of that call: their ranges, and which text they were cut from. A call costs 1 step, plus computing the arguments, plus the worst case of the body for this call.
 
 - The same function may pass at one call and fail at another, and that is as intended: a function that divides by a parameter is rejected only if some call may hand it 0. The diagnostic points at the line inside the function where it goes wrong and also says which call it was (`via` in `--json`).
 - The range of a number a function returns is the union over its exits (the final value and every `return`).
@@ -572,6 +602,7 @@ Details (all tested in `crates/chitin-run/tests/run.rs`):
 - **No source positions and no variable names**: Chitin and the interpreter do not need them.
 - **A program has exactly one encoding.** Surplus bytes, or a number written longer than necessary, are rejected on reading. So the bytes that were signed are the program that runs.
 - **There are two versions.** A program without functions is version 0, byte for byte what it was before functions existed. A program with functions is version 1, with a function table after the variable table. The function table of a version 1 package cannot be empty, and a version 0 package cannot contain a call to a function, so there is still one encoding per program. An older checker that knows only version 0 rejects a version 1 package outright, so a system that uses Wye must upgrade all its nodes before sending programs with functions.
+- **There are no modules in a package**, and no function names. Imported functions are linked into the program before it is packed; what the package holds is a version 1 function table, the same as when the functions are written in the program's file. Modules changed nothing in the format and added no version.
 - At most 1 MB and at most 256 levels of nesting. The reader checks limits before allocating; any byte string fed to it is either read or reported as an error.
 - Before writing the file, `wye build` has Chitin check the package it just made, and does not write it if Chitin's numbers differ from the front end's.
 - The package carries no signature. Signing is the business of the system that uses it.
@@ -590,7 +621,7 @@ probe auth_line(line: Str max 4K) -> Option<Result<(Str, Str, Str), Str>>
 - **Text in, data out, and it touches nothing else.** Parameters can only be `Str`, at most 8. The result can only be `Int`, `Bool`, `Str` and `Option`, `Result` and tuples built from them. It cannot read files, see ports or processes, or produce a `Finding`, and its contract may not contain `reads`, `stats`, `sees` or `bytes`.
 - **The maximum input length is part of the contract.** `max` is mandatory, from 1 byte to 1M. The worst-case step count is computed from it; longer input is not handed to the probe at all and is answered with "too long".
 - **Parameters must be used too**, and cannot be modified. All other rules are exactly those for checks: the same four layers, and Chitin checks everything again from scratch.
-- **Probes can use functions too**, under the same rules as checks.
+- **Probes can use functions too**, and bring them in from modules, under the same rules as checks.
 - **Probes are not sent to nodes.** The package format has nowhere to put parameters or a return type, `wye build` refuses a probe, and what a node reads out of a package can only be a check. So probes add nothing to what a node has to trust.
 
 **`wye rust probe.wye -o probe.rs` writes it as Rust** (`crates/wye-rust`), to be compiled into the program that uses it. It accepts only programs Chitin has admitted. The output is a single file that compiles on its own, with no dependencies and no `unsafe`. The translation is statement by statement with no optimisation, and is readable. Each probe is one function:
@@ -599,7 +630,7 @@ probe auth_line(line: Str max 4K) -> Option<Result<(Str, Str, Str), Str>>
 pub fn auth_line<'a>(line_0: &'a str) -> Result<Option<Result<(&'a str, &'a str, &'a str), &'a str>>, Refused>
 ```
 
-Each function a probe defines becomes one private Rust function named "probe__function" (`fstab_line__field`), in the same file as the probe. When several probes go into one file and two such names collide, nothing is written and the diagnostic asks for a rename.
+Each function a probe defines becomes one private Rust function named "probe__function" (`fstab_line__field`), in the same file as the probe; one brought in from a module is named "probe__module__function". When several probes go into one file and two such names collide, nothing is written and the diagnostic asks for a rename.
 
 `Refused` has two cases: `TooLong` (input over `max`) and `Broken` (arithmetic went out of range; Chitin has checked that this cannot happen, and if that check were ever wrong the outcome is no result, not a crash). The generated code does not count steps: its loops are finite by construction and the worst case has already been computed.
 
@@ -679,16 +710,16 @@ The repository is <https://github.com/wyelang/wye>. It does not include the comm
 
 ## Current state
 
-As of 2026-12-23, stage one is done: the four layers of checking (syntax, types, permissions, budget), the package, Chitin, the interpreter. Stage two has begun: probes, and the back end that writes them as Rust; the first probe (reading one line of an sshd log) is compiled into a program in real use. After that, programs can define their own functions (there are no modules yet). **Programs run**: write a `.wye`, `wye build` makes a package, and `chitin run` on a node checks again from the bytes and executes only what it admits.
+As of 2026-12-23, stage one is done: the four layers of checking (syntax, types, permissions, budget), the package, Chitin, the interpreter. Stage two has begun: probes, and the back end that writes them as Rust; the first probe (reading one line of an sshd log) is compiled into a program in real use. After that, programs can define their own functions, and then came modules: one file using functions from another. **Programs run**: write a `.wye`, `wye build` makes a package, and `chitin run` on a node checks again from the bytes and executes only what it admits.
 
-**It is connected to its first real system** (section 7); the integration code is not in this repository. This is a first version: tested, and not audited by anyone outside the project. Programs with functions have been sent to nodes too: the nodes of that system were first all upgraded to understand version 1 packages (4.6), and only then was the model that writes the programs told that functions exist.
+**It is connected to its first real system** (section 7); the integration code is not in this repository. This is a first version: tested, and not audited by anyone outside the project. Programs with functions have been sent to nodes too: the nodes of that system were first all upgraded to understand version 1 packages (4.6), and only then was the model that writes the programs told that functions exist. Modules are a matter for the side where programs are written, and nothing changed on the nodes; that system has no modules available today, so a `use` written by the model is rejected with the advice to write the functions in its own file.
 
 ```
 wye/
   Cargo.toml                 workspace
   LICENSE  NOTICE            Apache-2.0
   TRUSTED_BASE.md            what has to be trusted, item by item, and known holes (English: TRUSTED_BASE.en.md)
-  crates/wye-syntax/         lexer, parser, syntax tree, diagnostics
+  crates/wye-syntax/         lexer, parser, syntax tree, diagnostics, reading in the modules a file imports
   crates/wye-core/           types, standard-library table, core representation, rules, price table, package, size with calls expanded
   crates/wye-types/          type checking (front end)
   crates/wye-perms/          permission checking, card, policy (front end)
@@ -709,6 +740,7 @@ wye/
     tests/speed.rs           how long a step is (not run by default)
   examples/*.wye             14 examples
   examples/probes/*.wye      sample probes: making sense of one line of an sshd log, and of one line of fstab (with a function)
+  examples/modules/*.wye     module examples: two modules, and two checks that share them
   examples/sample.policy     a sample policy
 ```
 
@@ -734,17 +766,19 @@ wye/
 | `14` mount options of /tmp (with functions) | 6,690,890 | 7,000,000 | 16 KB |
 
   The ones that process a file line by line are in the millions because the worst file is 256K of newlines. On a real server `07` took 1,951 steps and 0.15 ms; `13` took around 5,000 steps and about half a millisecond on each of 5 servers. `14` needs over six million steps for only 16K: every line is cut by spaces and then by tabs, twice, to find two fields, which comes to about four hundred steps per byte. It has not been run on a real server yet.
-- **270 negative cases** (syntax 54, types 99, permissions 59, budget 49, policy 9), each specifying the token the diagnostic must point at and what it must say. The 108 permission and budget cases are also handed directly to Chitin, bypassing the front end, and are rejected at the same layer.
+- **4 module examples** (`examples/modules/`): the module `text` (three functions that cut text) and the module `mount`, which uses it; the check `tmp_mount_options` imports both, is the same check as `14`, and produces a package identical to it byte for byte; the check `weak_password_hash` (does `/etc/login.defs` still have new passwords stored with MD5 or DES) uses another function of `text`: worst case 7,747,291 steps, budget 8,000,000, reads 32 KB, and it reaches the expected finding in 6 staged environments.
+- **307 negative cases** (syntax 70, types 120, permissions 59, budget 49, policy 9), each specifying the token the diagnostic must point at and what it must say. 21 of the 120 type cases are about modules; where the fault is inside an imported module, the case also specifies which file the diagnostic must point at. The 108 permission and budget cases are also handed directly to Chitin, bypassing the front end, and are rejected at the same layer.
 - **Change any one thing and Chitin rejects it**: replacing the type of every expression in the 14 examples with another, removing or widening each permission or changing its path, lowering the step and byte budgets by one, removing `total`, raising the `max:` of a read. All rejected. Structural tampering (a call with one argument fewer, a `match` with one arm fewer, a changed variable number, `return` replaced by `break`), any single bit flipped in a package and truncation at any position can only lead to admitting a program that keeps the rules or to rejection, never to a crash. The same goes for functions: pointing a call at another function, swapping two functions, changing the number of variables or parameters by one, removing or adding an entry of the function table, putting a system call or a finding inside a function. All rejected.
-- **Random differential testing**: of two million random programs (930 thousand with functions), for the 1.89 million the front end admits, Chitin independently computes exactly the same steps and bytes and rejects a budget that is one step short; the 86 thousand the front end rejects, Chitin rejects too. 4.69 million real executions: none over the bound, none reaching a "should not happen" case. The everyday test run uses three thousand programs.
+- **Random differential testing**: of two million random programs (930 thousand with functions), for the 1.89 million the front end admits, Chitin independently computes exactly the same steps and bytes and rejects a budget that is one step short; the 86 thousand the front end rejects, Chitin rejects too. 4.69 million real executions: none over the bound, none reaching a "should not happen" case. A second test is for modules: among the same two million, 740 thousand have their functions spread at random over one to three modules and are compared with the copy that keeps every function in the program's file. Admitted or rejected, the layer that rejects, and the computed bounds are the same; the 690 thousand admitted both ways were each executed 1.13 million times, with the same findings and the same step counts. The everyday test run uses three thousand programs.
 - **Checks made when connecting the forge**: the six old-format checks and their Wye versions agree in 219 staged environments (the only intended differences are symbolic links and directories, where Wye says "cannot check"). A 32-question evaluation (26 that should be written, 20 of which the old format cannot express; 6 that should be declined) was given to a real model; after the prompt was finalised it was run three times, 96 of 96 correct, 1.07 attempts on average. After the model was taught functions the set grew to 34 questions (28 that should be written, 22 of which the old format cannot express) and the prompt changed in two places; finalised again, it was run five times: 169 of 170 correct, 1.2 attempts on average, and about ten of the 28 tools in each run used functions. The one miss was a function the model got wrong: it passed all four layers and gave the wrong finding. We wrote the questions and tuned the prompt against them, so this is not an outside result. 5 servers, 5 tools: 25 findings agree item by item with what ordinary commands show; later, for one tool with a function, the 5 findings on 5 servers agree as well.
-- **No crashes**: 21 shapes nested to the limit (one of them is functions calling one another in a chain) complete all four layers, packaging, Chitin and execution on a quarter-size stack; a hand-assembled package nested a hundred thousand levels deep is rejected cleanly.
-- About 16,600 lines of Rust (including comments and blank lines), 160 tests.
+- **No crashes**: 21 shapes nested to the limit (one of them is functions calling one another in a chain) complete all four layers, packaging, Chitin and execution on a quarter-size stack; a hand-assembled package nested a hundred thousand levels deep is rejected cleanly. Sixteen modules with five hundred and eleven functions in a single chain (the longest that can be read in) are put in order on a quarter-size stack as well.
+- About 18,100 lines of Rust (including comments and blank lines), 186 tests.
 
 ```bash
 cargo test                                         # all tests
 cargo clippy --workspace --all-targets             # should be clean
 cargo wye check examples                           # syntax + types + permissions + budget, every .wye in the directory
+cargo wye check examples/modules                   # two modules (checked as far as permissions) and two checks that use them
 cargo wye check --card examples/07_ssh_password_login.wye     # print the card: what it can touch, what it can say, the worst-case cost
 cargo wye check --policy examples/sample.policy examples      # also check that the contracts are within this policy
 cargo wye check --core examples/07_ssh_password_login.wye     # print the core representation
@@ -773,7 +807,8 @@ Known loose ends:
 - **Directory listing is one level only**: no subdirectories, at most 256 names per call. "Is there a file of some kind anywhere under /var/www" still cannot be checked.
 - **Chitin is not formally verified.** It relies on being small, on two independent implementations agreeing, and on tests. It has not been audited by anyone outside the project.
 - **The range analysis is conservative**, and rejects some programs that cannot go wrong: a mutable variable has one range regardless of order (`let mut x = 1; x *= 2;` does not pass), counters feeding counters go three deep at most, and the branch where an "or" holds is not narrowed. The diagnostics give a way to rewrite.
-- **Functions today only save copying code.** A function has no contract of its own, and every call is recomputed with the arguments of that call, so a program with many calls nested deep runs into "too large when expanded". Functions with a contract, checked once, come later. There are no modules yet either: a function can be used only in the file that defines it.
+- **Functions today only save copying code.** A function has no contract of its own, and every call is recomputed with the arguments of that call, so a program with many calls nested deep runs into "too large when expanded". Functions with a contract, checked once, come later.
+- **Modules only put functions in another file.** There is no visibility (every function of a module can be imported), no versions and no package management; the command line looks for modules in the same directory only. When a module changes, the programs that use it change with it, and a module file has no fingerprint of its own: what counts is the package that comes out and the card printed from it, not the source files.
 - The items listed in `TRUSTED_BASE.en.md`.
 
-Next: the rest of stage two: modules (one file using functions from another), contracts on functions, automatic proofs for arithmetic and indexing.
+Next: the rest of stage two: contracts on functions, automatic proofs for arithmetic and indexing.

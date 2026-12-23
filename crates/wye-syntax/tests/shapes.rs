@@ -1,7 +1,8 @@
 //! 语法树的形状：优先级、结合方向、各种写法读出来是什么。
 
-use wye_syntax::parser::{MAX_DEPTH, MAX_SOURCE};
-use wye_syntax::{dump, parse, Diag};
+use wye_syntax::ast::Parsed;
+use wye_syntax::parser::{parse_module_on_this_stack, MAX_DEPTH, MAX_SOURCE};
+use wye_syntax::{dump, parse, parse_any, parse_module, Diag};
 
 /// 把一段语句包进一个 check 里，返回程序体印出来的样子（去掉最外层的 `(block …)`）。
 fn body(stmts: &str) -> String {
@@ -170,6 +171,59 @@ fn functions_sit_outside_the_check() {
     assert!(e(&format!("fn Yes() -> Bool {{ true }} {check}")).msg.contains("小写字母开头"));
     // 别的定义还是没有。
     assert!(e(&format!("struct A {{}} {check}")).msg.contains("现在还不支持 `struct`"));
+}
+
+#[test]
+fn uses_come_first_and_a_module_holds_only_functions() {
+    let show = |text: &str| dump::file(&parse(text).unwrap()).compact();
+    // 引入写在最前面；只引入一个函数时花括号可以不写。
+    assert_eq!(
+        show("use text::{field, key_value,}; use mount::hardened; check c() -> Finding { x }"),
+        "(file (use text field key_value) (use mount hardened) (check c (-> Finding) (block (value x))))"
+    );
+    // 引入的函数调用起来和自己定义的一样，前面不带模块名。
+    assert_eq!(show("use m::{f}; fn g() -> Int { f() } check c() -> Finding { x }"), "(file (use m f) (fn g (params) (-> Int) (block (value (call f)))) (check c (-> Finding) (block (value x))))");
+    // `use` 别处还是保留字。
+    assert!(err("let use = 1;").msg.contains("保留字"));
+    assert!(err("use m::{f}; x").msg.contains("use 只能写在文件的最前面"));
+
+    // 模块：只有引入和函数。
+    let module = |text: &str| parse_module("m", text).map(|m| dump::module(&m).compact()).map_err(|d| d.msg);
+    assert_eq!(module("use text::{f}; fn g() -> Int { f() } fn h() -> Bool { true }").unwrap(), "(module m (use text f) (fn g (params) (-> Int) (block (value (call f)))) (fn h (params) (-> Bool) (block (value true))))");
+    assert_eq!(module("").unwrap_err(), "模块里没有函数");
+    assert_eq!(module("use text::{f};").unwrap_err(), "模块里没有函数");
+    assert_eq!(module("fn g() -> Int { 1 } check c() -> Finding { x }").unwrap_err(), "模块里只能有函数，这里却是一项 check");
+    assert_eq!(module("probe p(a: Str max 8) -> Int { 1 }").unwrap_err(), "模块里只能有函数，这里却是一个探针");
+    assert_eq!(module("fn g() -> Int { 1 } use text::{f};").unwrap_err(), "use 要写在文件的最前面");
+    assert!(module("fn g() -> Int { 1 } }").unwrap_err().contains("模块里只能有 use 和 fn"));
+    assert!(module("struct A {} fn g() -> Int { 1 }").unwrap_err().contains("现在还不支持 `struct`"));
+
+    // 不知道是哪一种的时候：有 check 的是程序，只有函数的是模块。
+    assert!(matches!(parse_any("m", "fn g() -> Int { 1 }"), Ok(Parsed::Module(m)) if m.name == "m" && m.funcs.len() == 1));
+    assert!(matches!(parse_any("m", "fn g() -> Int { 1 } check c() -> Finding { x }"), Ok(Parsed::Program(f)) if f.funcs.len() == 1));
+    assert_eq!(parse_any("m", "").unwrap_err().msg, "文件里没有 check");
+    assert_eq!(parse_any("m", "use a::{f};").unwrap_err().msg, "文件里没有 check");
+    // 要的是程序，给的却只有函数：照旧报错。
+    assert_eq!(parse("fn g() -> Int { 1 }").unwrap_err().msg, "文件里只有函数，没有 check");
+}
+
+#[test]
+fn a_module_is_read_at_its_own_place_on_the_line() {
+    // 程序和它引入的模块的位置排在同一条数轴上：模块里读出来的位置，都从它那一段的起点数起。
+    //          0         1
+    //          0123456789012345678
+    let text = "fn g() -> Int { 1 }";
+    let m = parse_module_on_this_stack("m", text, 1000).unwrap();
+    let f = &m.funcs[0];
+    assert_eq!((f.span.start, f.name.span.start, f.name.span.end, f.span.end), (1000, 1003, 1004, 1019));
+    // 报错也是：解析器的、词法的、文件是空的。
+    let at = |text: &str| parse_module_on_this_stack("m", text, 1000).unwrap_err().span.start;
+    assert_eq!(at("fn g() -> Int { 1 +"), 1019, "the file ends after the plus");
+    assert_eq!(at("fn g() -> Int { \"abc"), 1016, "the string that never ends starts here");
+    assert_eq!(at("fn g() -> Int { 1 } ?"), 1020);
+    assert_eq!(at(""), 1000);
+    assert_eq!(at("// 只有注释"), 1000 + "// 只有注释".len() as u32);
+    assert_eq!(at(&" ".repeat(MAX_SOURCE + 1)), 1000);
 }
 
 #[test]

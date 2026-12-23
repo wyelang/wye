@@ -4,9 +4,34 @@ use crate::span::Span;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct File {
+    /// 从别的文件引入的函数，写在文件的最前面。
+    pub uses: Vec<Use>,
     /// 文件里自己定义的函数，按写的先后。写在 check 前面还是后面都一样。
     pub funcs: Vec<FnDef>,
     pub check: Check,
+}
+
+/// 模块：只放函数的文件，给别的文件引入。文件名去掉 `.wye` 就是模块的名字。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Module {
+    pub name: String,
+    pub uses: Vec<Use>,
+    pub funcs: Vec<FnDef>,
+}
+
+/// 一个文件读出来是这两样里的一样：有 check（或探针）的是程序，只有函数的是模块。
+#[derive(Clone, Debug, PartialEq)]
+pub enum Parsed {
+    Program(File),
+    Module(Module),
+}
+
+/// `use 模块名::{函数名, 函数名};`：用到哪个函数写哪个，没有“全部引入”，也不能改名。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Use {
+    pub module: Ident,
+    pub names: Vec<Ident>,
+    pub span: Span,
 }
 
 /// 一个函数：`fn 名字(a: Str, n: Int) -> 类型 { … }`。没有契约：它碰不了系统，花的步数算在调用它的地方。

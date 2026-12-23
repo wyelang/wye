@@ -1,0 +1,6 @@
+// 期望 2:12 text 里有：field、key_value、has_option
+use text::{fields};
+check t() -> Finding budget steps 1000 total {
+    match fields("a b", 1) { Some(_) => {} None => {} }
+    Finding::pass()
+}

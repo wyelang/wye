@@ -1,0 +1,7 @@
+// 期望 3:12 已经从另一个模块引入了一个 `field`
+use text::{field};
+use twin::{field};
+check t() -> Finding budget steps 1000 total {
+    match field("a b", 1) { Some(_) => {} None => {} }
+    Finding::pass()
+}

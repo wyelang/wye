@@ -1,0 +1,6 @@
+// 期望 4:13 它是从模块 text 引入的
+use text::{field};
+check t() -> Finding budget steps 1000 total {
+    let f = field;
+    Finding::pass()
+}

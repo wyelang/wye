@@ -1,0 +1,5 @@
+// 期望 concludes.wye:1:23 函数交不出 Finding
+use concludes::{verdict};
+check t() -> Finding budget steps 1000 total {
+    verdict(1)
+}

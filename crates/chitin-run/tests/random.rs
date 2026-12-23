@@ -139,6 +139,77 @@ fn round(seed: u64, tally: &mut Tally) {
     }
 }
 
+/// 把一个程序里的函数挪到几个模块里，什么都不该变：同样放行或者同样被拒，同样的上界，跑出来同样的结论、同样的步数。
+/// 模块只存在于写程序的这一侧：接好以后，几丁和解释器看到的还是一个带函数的程序。
+fn moved(seed: u64, tally: &mut [u32; 4]) {
+    let (flat, files, main) = Gen::split(seed);
+    if files.is_empty() {
+        return;
+    }
+    tally[0] += 1;
+    tally[1] += u32::from(files.len() > 1);
+    let find = |name: &str| files.iter().find(|(n, _)| n == name).map(|(n, text)| wye_syntax::Found { file: format!("{n}.wye"), text: text.clone() });
+    let shown = || format!("{flat}\n── 分开写 ──\n{}{main}", files.iter().map(|(n, t)| format!("{n}.wye：{t}\n")).collect::<String>());
+    let at = Default::default();
+    // 一路走到几丁放行；走不到的，说出是停在哪一层。
+    let compile = |typed: Result<wye_core::ir::Program, wye_syntax::Diag>| -> Result<chitin::Admitted, &'static str> {
+        let mut program = typed.map_err(|_| "类型")?;
+        wye_perms::check_on_this_stack(&program).map_err(|_| "权限")?;
+        let worst = wye_bounds::measure_on_this_stack(&program).map_err(|_| "预算")?;
+        program.contract.steps = Some(Limit { value: worst.steps, at });
+        program.contract.bytes = Some(Limit { value: worst.bytes, at });
+        let admitted = chitin::admit_on_this_stack(&pack::encode(&program).unwrap()).unwrap_or_else(|e| panic!("前端放行了，几丁没有：{e}\n{}", shown()));
+        assert_eq!((admitted.steps(), admitted.bytes()), (worst.steps, worst.bytes));
+        Ok(admitted)
+    };
+    let together = compile(wye_types::check_source(&flat));
+    let apart = compile(wye_types::check_sources(&mut wye_syntax::Sources::new("t.wye", main.as_str()), &find));
+    let (together, apart) = match (together, apart) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(a), Err(b)) if a == b => return,
+        (a, b) => panic!("两种写法不一样：{:?} 和 {:?}\n{}", a.map(|p| p.steps()), b.map(|p| p.steps()), shown()),
+    };
+    assert_eq!((together.steps(), together.bytes()), (apart.steps(), apart.bytes()), "{}", shown());
+    assert_eq!(together.program().funcs.len(), apart.program().funcs.len(), "{}", shown());
+    tally[2] += 1;
+    if together.steps() > MOST_STEPS {
+        return;
+    }
+    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    for _ in 0..2 {
+        let system = sandbox(&mut rng);
+        let (a, b) = (run_on_this_stack(&together, &system), run_on_this_stack(&apart, &system));
+        assert_eq!((&a.outcome, a.steps, a.bytes), (&b.outcome, b.steps, b.bytes), "{}\n{system:?}", shown());
+        tally[3] += 1;
+    }
+}
+
+#[test]
+fn moving_functions_into_modules_changes_nothing() {
+    let count: u64 = std::env::var("WYE_RANDOM").ok().and_then(|n| n.parse().ok()).unwrap_or(3_000);
+    let first: u64 = std::env::var("WYE_SEED").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get() as u64);
+    let tallies: Vec<[u32; 4]> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|t| {
+                s.spawn(move || {
+                    let mut tally = [0; 4];
+                    let work = || {
+                        (0..count).filter(|i| i % threads == t).for_each(|i| moved((first + i).wrapping_mul(0x2545_f491_4f6c_dd1d), &mut tally));
+                        Ok(())
+                    };
+                    wye_syntax::stack::on_own_stack(work).unwrap();
+                    tally
+                })
+            })
+            .collect();
+        workers.into_iter().map(|w| w.join().unwrap()).collect()
+    });
+    let sum = |i: usize| tallies.iter().map(|t| t[i]).sum::<u32>();
+    println!("函数分到了模块里的 {} 个（其中 {} 个不止一个模块）：两种写法都放行 {} 个，各跑 {} 次，结论和步数都一样", sum(0), sum(1), sum(2), sum(3));
+    assert!(sum(0) as u64 * 3 > count && sum(1) as u64 * 20 > count && sum(2) as u64 * 5 > count && sum(3) > 0, "{} {} {} {}", sum(0), sum(1), sum(2), sum(3));
+}
+
 #[test]
 fn front_end_chitin_and_the_real_run_agree() {
     let count: u64 = std::env::var("WYE_RANDOM").ok().and_then(|n| n.parse().ok()).unwrap_or(3_000);

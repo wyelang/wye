@@ -19,7 +19,11 @@ use gen::{Gen, Rng};
 
 /// 预算由这里补上：写成 `budget steps 1`，换成算出来的最坏步数。前端说可能溢出、没有上界的，给 `None`。
 fn admit(text: &str) -> Option<Admitted> {
-    let mut program = match wye_types::check_source(text) {
+    admit_typed(text, wye_types::check_source(text))
+}
+
+fn admit_typed(text: &str, typed: Result<wye_core::ir::Program, wye_syntax::Diag>) -> Option<Admitted> {
+    let mut program = match typed {
         Ok(p) => p,
         Err(d) if d.msg.contains("永远走不到") => return None,
         Err(d) => panic!("{}\n{text}", d.msg),
@@ -66,6 +70,14 @@ const WRITTEN: &[&str] = &[
     // 每一支都离开；最后没有值。
     r#"probe leaves(p: Str max 40) -> Bool budget steps 1 total { if p.is_empty() { return true; } else { match p.strip_prefix("no") { Some(_) => { return false; } None => { return p.contains("yes"); } } } }"#,
 ];
+
+/// 用了模块的探针：函数写在另一个文件里，其中一个又调用了同一个模块里的另一个。
+const WORDS: &str = r#"fn clamp(n: Int, top: Int) -> Int { if n < 0 { return 0; } if n > top { return top; } n }
+fn word(line: Str, n: Int) -> Option<Str> { let mut at = 0; for w in line.split(" ") { if w.is_empty() { continue; } if at == clamp(n, 3) { return Some(w); } at += 1; } None }
+fn unused(n: Int) -> Int { n }"#;
+const IMPORTS: &str = r#"use words::{word, clamp};
+probe imports(p: Str max 60) -> (Option<Str>, Option<Str>, Int) budget steps 1 total { (word(p, 0), word(p.trim(), 7), own(clamp(match p.parse_int() { Some(n) => n, None => -1 }, 9))) }
+fn own(n: Int) -> Int { n + 1 }"#;
 
 /// 印成一行。两边各写一份，写法必须一样。
 fn show(d: &Datum) -> String {
@@ -142,6 +154,9 @@ fn compare() {
         let program = wye_bounds::check_source(&text, None).unwrap().0;
         probes.push((text, chitin::check(program).unwrap()));
     }
+    let lib = |name: &str| (name == "words").then(|| wye_syntax::Found { file: "words.wye".into(), text: WORDS.into() });
+    let imports = admit_typed(IMPORTS, wye_types::check_sources(&mut wye_syntax::Sources::new("imports.wye", IMPORTS), &lib)).expect("用了模块的探针要能过");
+    probes.push((IMPORTS.to_string(), imports));
     let mut refused = 0;
     for i in 0..count {
         let seed = (first + i).wrapping_mul(0x2545_f491_4f6c_dd1d);
@@ -157,6 +172,11 @@ fn compare() {
     // 生成、编译。
     let sources: Vec<Source> = probes.iter().map(|(_, probe)| Source { file: "x.wye", probe }).collect();
     let code = generate(&sources).unwrap();
+    // 从模块引入的函数，名字里带着模块名；自己定义的不带；模块里没用到的那个不在里面。
+    for name in ["fn imports__words__word<", "fn imports__words__clamp<", "fn imports__own<", "fn helpers__word<"] {
+        assert!(code.contains(name), "生成的 Rust 里没有 {name}");
+    }
+    assert!(!code.contains("unused"));
     let mut main = String::from("mod made;\nfn go(which: usize, t: &[String]) -> String {\n    match which {\n");
     for (i, (_, a)) in probes.iter().enumerate() {
         let args: Vec<String> = (0..a.program().params.len()).map(|n| format!("&t[{n}]")).collect();

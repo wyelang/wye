@@ -1,0 +1,3 @@
+// 期望 2:11 花括号里没有写引入哪个函数
+use text::{};
+check t() -> Finding total { Finding::pass() }

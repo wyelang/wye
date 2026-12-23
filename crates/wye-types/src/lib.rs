@@ -20,9 +20,29 @@
 pub mod check;
 pub mod exhaust;
 
-pub use check::check;
+pub use check::{check, check_module, check_with};
 
-/// 解析加类型检查，两步在同一条自己开的线程上做完。
-pub fn check_source(text: &str) -> Result<wye_core::ir::Program, wye_syntax::Diag> {
+use wye_syntax::{Diag, Find, Sources};
+
+/// 解析加类型检查，两步在同一条自己开的线程上做完。没有模块可用：程序里写了 `use` 就报错。
+pub fn check_source(text: &str) -> Result<wye_core::ir::Program, Diag> {
     wye_syntax::stack::on_own_stack(|| check(&wye_syntax::parse(text)?))
+}
+
+/// 同上，程序可以引入模块：`find` 按名字找模块，读进来的文件加到 `sources` 里（报错时印得出是哪个文件的哪一行）。
+///
+/// ```
+/// use wye_syntax::{Found, Sources};
+/// let lib = |name: &str| (name == "text").then(|| Found { file: "text.wye".into(), text: "fn twice(n: Int) -> Int { n + n }".into() });
+/// let mut sources = Sources::new("t.wye", "use text::{twice};\ncheck t() -> Finding total { if twice(2) > 3 { } Finding::pass() }");
+/// let core = wye_types::check_sources(&mut sources, &lib).unwrap();
+/// // 用到的函数接进了程序里，名字前面带着模块名。
+/// assert_eq!(core.funcs[0].name, "text::twice");
+/// ```
+pub fn check_sources(sources: &mut Sources, find: Find) -> Result<wye_core::ir::Program, Diag> {
+    wye_syntax::stack::on_own_stack(|| {
+        let file = wye_syntax::parser::parse_on_this_stack(&sources.main().text)?;
+        let modules = wye_syntax::modules::load_on_this_stack(&file.uses, sources, find)?;
+        check::check_with_on_this_stack(&file, &modules)
+    })
 }

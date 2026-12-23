@@ -1,0 +1,3 @@
+// 期望 2:8 模块只能是同一个目录下的文件
+use lib/text::{field};
+check t() -> Finding total { Finding::pass() }

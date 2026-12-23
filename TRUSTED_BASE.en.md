@@ -36,11 +36,14 @@ There is exactly one `unsafe`: `linux.rs` calls the system's `open` directly (th
 
 The model that writes programs; the front end (`wye-syntax`, `wye-types`, `wye-perms`, `wye-bounds`, the `wye` command line); anywhere the package passes through on the way. The card is printed by the front end, so **the card read before signing must be printed on a machine you trust**; on a node, `chitin check` reads the contract back once more.
 
+Modules are on this side too. Imported functions are linked into the program by the front end; what Chitin sees is the package after linking, which has no modules in it and no function names. Adding modules (2026-12-23) did not add a line to the table above. If someone changes a module file, the worst that happens is that a different program comes out, and that program still has to get past Chitin, with a card printed from it. One of the random tests looks at exactly this: for 740 thousand random programs, written once with their functions spread over modules and once with everything in one file, the two come out with the same bounds, and 1.13 million executions of each give the same findings and step counts.
+
 ## Known holes
 
 - **No formal verification, no outside audit.** The evidence is: two independent implementations agree on two million random programs; changing any one thing in an admitted program gets it rejected; 4.69 million real executions never exceeded the bound (the two earlier versions, before functions and before directory listing, had another 4.8 million and 5.4 million).
 - **The two implementations share `wye-core`.** A mistake there (the price table undercharging for something, say) cannot be found by differential testing.
 - **If a rule itself is wrong, both implementations are wrong together.** The rules are in section 4 of `README.en.md` and have to be read by people.
+- **Whoever reads the source has to read the modules too.** The card says what the linked program can touch, what it can say and how much it can cost at most, and a module cannot change those three. Whether the program checks the right thing is not the card's business; when a function lives in a module, the module file has to be read as well. A module file has no fingerprint of its own and no version.
 - **Hard links are not stopped.** Someone who can place a hard link to another file at the location named in the contract gets that file's content read. Someone able to do that can usually read the file directly already; and the content does not appear in findings.
 - **Files under `/proc` and `/sys` count as regular files.** Whether they may be looked at is for policy; the language does not stop it.
 - **Time is not sealed.** Steps are bounded, but a slow disk or a hung network file system can make a read wait a long time, and the interpreter has no timer of its own.

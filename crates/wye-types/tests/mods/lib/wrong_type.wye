@@ -1,0 +1,11 @@
+fn twice(n: Int) -> Int {
+    n + n
+}
+
+// 没有人调用它，也一样要查得过。
+fn spare(n: Int) -> Int {
+    if n > 0 {
+        return "1";
+    }
+    n
+}

@@ -1,0 +1,6 @@
+// 期望 idle.wye:1:19 引入了 `has_option`，却没有用到
+use idle::{second};
+check t() -> Finding budget steps 1000 total {
+    match second("a b") { Some(_) => {} None => {} }
+    Finding::pass()
+}

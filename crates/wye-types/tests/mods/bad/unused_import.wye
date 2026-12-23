@@ -1,0 +1,6 @@
+// 期望 2:19 引入了 `has_option`，却没有用到
+use text::{field, has_option};
+check t() -> Finding budget steps 1000 total {
+    match field("a b", 1) { Some(_) => {} None => {} }
+    Finding::pass()
+}

@@ -1,0 +1,6 @@
+// 期望 selfish.wye:1:5 模块 `selfish` 不用引入自己
+use selfish::{one};
+check t() -> Finding budget steps 1000 total {
+    if one() > 0 { }
+    Finding::pass()
+}

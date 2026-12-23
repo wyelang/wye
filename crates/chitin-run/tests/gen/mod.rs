@@ -199,9 +199,9 @@ impl Gen {
         format!("{name}({})", args.join(", "))
     }
 
-    /// 造几个函数，给出它们的源文本。纯计算：不碰系统、不下结论；后造的可以调用先造的。
-    fn helpers(&mut self) -> String {
-        let mut out = String::new();
+    /// 造几个函数，给出它们各自的源文本。纯计算：不碰系统、不下结论；后造的可以调用先造的。
+    fn helpers(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
         if self.rng.chance(50) {
             return out;
         }
@@ -219,7 +219,7 @@ impl Gen {
             body += &self.close(0);
             self.probe = None;
             let list: Vec<String> = params.iter().map(|(v, _, text)| format!("{v}: {text}")).collect();
-            out += &format!("fn f{k}({}) -> {ret_text} {{ {body}{last} }} ", list.join(", "));
+            out.push(format!("fn f{k}({}) -> {ret_text} {{ {body}{last} }} ", list.join(", ")));
             self.helpers.push(Helper { name: format!("f{k}"), params: params.iter().map(|p| p.1).collect(), ret, called: false });
         }
         out
@@ -445,13 +445,55 @@ impl Gen {
         let last = g.finding();
         body += &g.close(0);
         let main = format!("probe {name}(p: Str max {}, q: Str max {}) -> {ret} budget steps 1 total {{ {body}{last} }}", max[0], max[1]);
-        (g.place(helpers, main), max)
+        (g.place(helpers.concat(), main), max)
     }
 
     #[allow(dead_code)]
     pub fn program(seed: u64) -> String {
         let mut g = Gen::new(seed);
         let helpers = g.helpers();
+        let main = g.check();
+        g.place(helpers.concat(), main)
+    }
+
+    /// 同一个程序的两种写法：函数都写在程序文件里的（和 [`Gen::program`] 给的一字不差），和把函数分到几个模块里的。
+    /// 后一种给出（各个模块的名字和源文本，程序文件）。没有造出函数的时候模块是空的，两种写法一样。
+    ///
+    /// 函数照造出来的先后切成几段，前面的每一段是一个模块（`m0`、`m1`……），最后一段有时留在程序文件里。
+    /// 后造的只调用先造的，所以引入都是往前指的；每个文件只引入它真的调用了的。
+    #[allow(dead_code)]
+    pub fn split(seed: u64) -> (String, Vec<(String, String)>, String) {
+        let mut g = Gen::new(seed);
+        let helpers = g.helpers();
+        let main = g.check();
+        let flat = g.place(helpers.concat(), main.clone());
+        // 每个函数放在第几段。
+        let mut group = Vec::new();
+        for k in 0..helpers.len() {
+            let last = group.last().copied().unwrap_or(0);
+            group.push(if k > 0 && g.rng.chance(40) { last + 1 } else { last });
+        }
+        let groups = group.last().map_or(0, |g| g + 1);
+        // 最后一段留不留在程序文件里。
+        let modules = if groups > 0 && g.rng.chance(40) { groups - 1 } else { groups };
+        let text_of = |i: usize| -> String { (0..helpers.len()).filter(|k| group[*k] == i).map(|k| helpers[k].as_str()).collect() };
+        // 这段文字调用了前面哪些模块里的哪些函数。
+        let uses = |text: &str, before: usize| -> String {
+            (0..before)
+                .filter_map(|j| {
+                    let names: Vec<String> = (0..helpers.len()).filter(|k| group[*k] == j && text.contains(&format!("f{k}("))).map(|k| format!("f{k}")).collect();
+                    (!names.is_empty()).then(|| format!("use m{j}::{{{}}};\n", names.join(", ")))
+                })
+                .collect()
+        };
+        let files = (0..modules).map(|i| (format!("m{i}"), format!("{}{}", uses(&text_of(i), i), text_of(i)))).collect();
+        let own = if modules < groups { g.place(text_of(modules), main) } else { main };
+        (flat, files, format!("{}{own}", uses(&own, modules)))
+    }
+
+    /// 一项检查的源文本；前面造的函数都会被调用到。
+    fn check(&mut self) -> String {
+        let g = self;
         let mut body = String::new();
         for _ in 0..2 + g.rng.below(5) {
             body += &g.stmt(3);
@@ -472,7 +514,6 @@ impl Gen {
         }
         contract += if g.ports { "sees ports " } else { "" };
         contract += if g.procs { "sees procs " } else { "" };
-        let main = format!("check t() -> Finding {contract}budget steps 1 total {{ {body} }}");
-        g.place(helpers, main)
+        format!("check t() -> Finding {contract}budget steps 1 total {{ {body} }}")
     }
 }

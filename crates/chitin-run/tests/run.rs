@@ -436,6 +436,55 @@ fn the_examples_say_what_they_should() {
     assert_eq!(covered.len(), 14);
 }
 
+/// `examples/modules/` 里的程序：函数是从同一个目录下的模块引入的。走的是完整的一条路，打成包、过几丁、再执行。
+fn module_example(name: &str) -> (Vec<u8>, Admitted) {
+    let dir = format!("{}/../../examples/modules", env!("CARGO_MANIFEST_DIR"));
+    let find = |module: &str| std::fs::read_to_string(format!("{dir}/{module}.wye")).ok().map(|text| wye_syntax::Found { file: format!("{module}.wye"), text });
+    let text = std::fs::read_to_string(format!("{dir}/{name}.wye")).unwrap();
+    let mut sources = wye_syntax::Sources::new(format!("{name}.wye"), text);
+    let (program, _, bounds) = wye_bounds::check_sources(&mut sources, &find, None).unwrap_or_else(|d| panic!("{}", d.render_in(&sources)));
+    let package = pack::encode(&program).unwrap();
+    let admitted = chitin::admit(&package).unwrap_or_else(|e| panic!("{name}：前端放行了，几丁没有：{e}"));
+    assert_eq!((admitted.steps(), admitted.bytes()), (bounds.steps(), bounds.bytes()), "{name}");
+    (package, admitted)
+}
+
+/// 模块只存在于写程序的这一侧：节点拿到的包里没有它的影子。
+#[test]
+fn a_program_that_uses_modules_runs_like_any_other() {
+    // 同一项检查的两种写法，函数写在自己文件里的和从模块引入的：打出来的包一个字节都不差。
+    let (package, _) = module_example("tmp_mount_options");
+    let flat = std::fs::read_to_string(format!("{}/../../examples/14_tmp_mount_options.wye", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    assert_eq!(package, pack::encode(&wye_types::check_source(&flat).unwrap()).unwrap());
+    // 包里也没有函数的名字：函数叫什么、是从哪个模块来的，节点不知道。
+    let holds = |package: &[u8], word: &str| package.windows(word.len()).any(|w| w == word.as_bytes());
+    assert!(holds(&package, "tmp_mount_options") && holds(&package, "/etc/fstab"), "检查的名字和它读的文件是在包里的");
+    for word in ["field", "hardened", "has_option"] {
+        assert!(!holds(&package, word), "包里有 {word}");
+    }
+
+    let (package, admitted) = module_example("weak_password_hash");
+    // 引入的是 key_value；它调用的 field 跟着进来，没用到的 has_option 不带。
+    assert_eq!(admitted.program().funcs.len(), 2);
+    assert!(!holds(&package, "key_value") && !holds(&package, "field"));
+    let defs = "file /etc/login.defs";
+    let hit = Ok(Finding::Hit("新设的密码用过时的算法（MD5 或 DES）存"));
+    let cases: Vec<(String, Result<Finding, Stop>)> = vec![
+        (format!("{defs} # x\\nENCRYPT_METHOD MD5\\n"), hit.clone()),
+        (format!("{defs} UMASK 022\\n  ENCRYPT_METHOD \\t DES  \\n"), hit.clone()),
+        (format!("{defs} ENCRYPT_METHOD SHA512\\n#ENCRYPT_METHOD MD5\\n # ENCRYPT_METHOD DES\\n"), Ok(Finding::Pass)),
+        // 名字和值都要整个词对上；只有名字没有值的行不算。
+        (format!("{defs} ENCRYPT_METHOD MD5CRYPT\\nENCRYPT_METHOD_OLD MD5\\nENCRYPT_METHOD\\n"), Ok(Finding::Pass)),
+        (format!("{defs} "), Ok(Finding::Pass)),
+        (String::new(), Ok(Finding::Skipped("读不到 /etc/login.defs"))),
+    ];
+    for (facts, want) in &cases {
+        let ran = run_on_this_stack(&admitted, &Sandbox::parse(facts).unwrap());
+        assert_eq!(&ran.outcome, want, "{facts}");
+        assert!(ran.steps <= admitted.steps());
+    }
+}
+
 /// 算出来的上界离真的最坏情况有多远：给样例喂上专门为难它的文件。
 #[test]
 fn the_bound_on_the_website_program_is_not_far_from_the_truth() {
