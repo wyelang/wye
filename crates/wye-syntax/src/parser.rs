@@ -138,7 +138,9 @@ impl Parser {
         match self.peek() {
             Tok::Reserved(word) => reserved(word, self.span()),
             Tok::Eof => Diag::new(self.prev_end(), format!("文件到这里就结束了，还缺{want}")),
-            Tok::LBracket => Diag::new(self.span(), "阶段一不支持用下标取元素").hint("下标可能越界。用 .nth(n) 或 .get(n)，它们返回 Option，再用 let … else 或 match 取出来"),
+            // 该写一个值的地方出现 `[`：是想写数组。别处出现的是想用下标。
+            Tok::LBracket if want == "一个表达式" => Diag::new(self.span(), "Wye 里没有数组：不能写 `[a, b]`").hint("几样东西各写一遍。同一段程序要用在几样东西上：写成函数（fn），每样调用一次"),
+            Tok::LBracket => Diag::new(self.span(), "阶段一不支持用下标取元素").hint("下标可能越界。用 .nth(n)，它返回 Option，再用 let … else 或 match 取出来"),
             _ => Diag::new(self.span(), format!("这里应该是{want}，却是{}", self.got())),
         }
     }

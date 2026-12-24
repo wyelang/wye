@@ -77,6 +77,7 @@ fn calls_methods_fields_and_tuples() {
     assert!(err("f(a)(b)").msg.contains("只能调用有名字的函数"));
     assert!(err("x.f()(b)").msg.contains("只能调用有名字的函数"));
     assert!(err("x.lines()[0]").msg.contains("下标"));
+    assert!(err("[1, 2]").msg.contains("没有数组") && err("f([a])").msg.contains("没有数组"));
 }
 
 #[test]

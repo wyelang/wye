@@ -1,0 +1,9 @@
+// 期望 5:17 没有数组
+check t() -> Finding
+    total
+{
+    for path in ["/etc/profile", "/etc/bash.bashrc"] {
+        if fs::exists(path) { return Finding::hit("在"); }
+    }
+    Finding::pass()
+}
