@@ -5,11 +5,14 @@
 //!
 //! 类型那一层已经核对过，所以值的样子和类型一定对得上；万一对不上，拒掉，不猜。
 //!
-//! 函数没有单独的账：走到一处调用，就拿这一次的参数把函数体走一遍。类型那一层核对过函数之间不会绕成圈、
+//! 不带契约的函数没有单独的账：走到一处调用，就拿这一次的参数把函数体走一遍。类型那一层核对过函数之间不会绕成圈、
 //! 展开以后不会太大，所以这样走一定走得完。
+//!
+//! 带契约的函数先单独走一遍（[`Once`]）：参数只当作契约里写的那样——整数在要求的范围里，文字不超过写明的长度。
+//! 走到调用它的地方，核对这一次给的参数确实是那样，然后直接用那一遍的结果，不再进函数体。
 
 use wye_core::cost::{GRAIN, MAX_FILES, MAX_FILE_NAME, MAX_LISTENERS, MAX_MODE, MAX_NAME, MAX_PID, MAX_PORT, MAX_PROCS, SYSTEM};
-use wye_core::ir::{BinOp, Block, Expr, ExprKind, Iter, LocalId, Pat, Program, Stmt, UnOp};
+use wye_core::ir::{BinOp, Block, Expr, ExprKind, FnContract, Function, Iter, LocalId, Need, Pat, Program, Stmt, UnOp};
 use wye_core::stdlib::{Field, Func, Variant};
 use wye_core::ty::Ty;
 use wye_core::walk;
@@ -56,15 +59,16 @@ fn worst(p: &Program) -> R<(u128, u128)> {
         }
         _ => {}
     });
+    let once = once(p)?;
     // 可变整数的范围：先什么都不假设，预跑三遍，一遍比一遍窄。每一遍的结论单独都成立。
     let mut spans = vec![Span::ANY; p.locals.len()];
     for _ in 0..3 {
-        let mut run = Run::new(p, longest, spans, false);
+        let mut run = Run::new(p, longest, spans, false, &once);
         run.params()?;
         run.block(&p.body)?;
         spans = run.spans();
     }
-    let mut run = Run::new(p, longest, spans, true);
+    let mut run = Run::new(p, longest, spans, true, &once);
     run.params()?;
     let (_, mut bill) = run.block(&p.body)?;
     let left: Vec<LocalId> = bill.by_len.iter().map(|(v, _)| *v).collect();
@@ -73,6 +77,48 @@ fn worst(p: &Program) -> R<(u128, u128)> {
         return Err("最坏情况大到算不出来".into());
     }
     Ok((bill.flat.div_ceil(STEP), run.bytes))
+}
+
+/// 带契约的函数单独走过一遍以后，记下来给调用的地方用的。
+struct Once {
+    /// 固定花多少粒。
+    flat: u128,
+    /// 每个参数一项：它那段文字每个字节另收多少粒。
+    by_param: Vec<u128>,
+    /// 交出来的值。里面的文字，说得出来历的都是从某个参数里切出来的（`from` 是那个参数）。
+    out: Val,
+}
+
+/// 带契约的函数各自单独走一遍，排在前面的先走（后面的会调用它们）。不带契约的那几项是 `None`。
+fn once(p: &Program) -> R<Vec<Option<Once>>> {
+    let mut done: Vec<Option<Once>> = Vec::new();
+    // 每个函数里，连同它调用下去的，写着的最长的一段文字。
+    let mut written: Vec<u64> = Vec::new();
+    for (k, f) in p.funcs.iter().enumerate() {
+        let mut most = 0u64;
+        walk::exprs_in(&f.body, &mut |e| match &e.kind {
+            ExprKind::Str(s) => most = most.max(s.len() as u64),
+            ExprKind::Invoke(j, _) => most = most.max(written.get(*j as usize).copied().unwrap_or(0)),
+            _ => {}
+        });
+        written.push(most);
+        let Some(c) = &f.contract else {
+            done.push(None);
+            continue;
+        };
+        // 函数里的文字只能来自参数和写在函数里的字面量，而且只能切短：不会比这更长。
+        // （函数碰不了系统，读不进别的文字：第二层在这之前核对过。）
+        let longest = c.needs.iter().fold(most, |m, need| if let Need::Max(max) = need { m.max(*max) } else { m });
+        let mut spans = vec![Span::ANY; p.locals.len()];
+        for _ in 0..3 {
+            let mut run = Run::new(p, longest, spans, false, &done);
+            run.alone(k, f, c)?;
+            spans = run.spans();
+        }
+        let summary = Run::new(p, longest, spans, true, &done).alone(k, f, c)?;
+        done.push(Some(summary));
+    }
+    Ok(done)
 }
 
 // ── 值 ────────────────────────────────────────────────────
@@ -145,6 +191,24 @@ fn forget(v: &mut Val, gone: &dyn Fn(LocalId) -> bool) {
         Val::Seq(x, _, t) => {
             forget(x, gone);
             t.iter_mut().for_each(cut);
+        }
+    }
+}
+
+/// 对值里的每一段文字做一件事。
+fn each_text(v: &mut Val, f: &mut dyn FnMut(&mut Text)) {
+    match v {
+        Val::Void | Val::Any | Val::Int(_) => {}
+        Val::Str(t) => f(t),
+        Val::Opt(x) => each_text(x, f),
+        Val::Res(x, e) => {
+            each_text(x, f);
+            each_text(e, f);
+        }
+        Val::Tup(items) => items.iter_mut().for_each(|i| each_text(i, f)),
+        Val::Seq(x, _, t) => {
+            each_text(x, f);
+            t.iter_mut().for_each(f);
         }
     }
 }
@@ -250,12 +314,93 @@ struct Run<'a> {
     starts: Vec<LocalId>,
     /// 正在走的每一层函数调用一项：它里面的 `return` 到现在为止交出过什么样的值。
     returned: Vec<Val>,
+    /// 带契约的函数单独走过的结果。
+    once: &'a [Option<Once>],
 }
 
 impl<'a> Run<'a> {
-    fn new(program: &'a Program, longest: u64, spans: Vec<Span>, strict: bool) -> Run<'a> {
+    fn new(program: &'a Program, longest: u64, spans: Vec<Span>, strict: bool, once: &'a [Option<Once>]) -> Run<'a> {
         let n = program.locals.len();
-        Run { program, longest, spans, strict, vals: vec![None; n], len: vec![0; n], sources: Vec::new(), set: vec![None; n], pushed: vec![(0, 0); n], undo: Vec::new(), times: 1, bytes: 0, starts: program.starts().unwrap_or_default(), returned: Vec::new() }
+        Run { program, longest, spans, strict, vals: vec![None; n], len: vec![0; n], sources: Vec::new(), set: vec![None; n], pushed: vec![(0, 0); n], undo: Vec::new(), times: 1, bytes: 0, starts: program.starts().unwrap_or_default(), returned: Vec::new(), once }
+    }
+
+    /// 单独走第 `k` 个函数（它带着契约 `c`）。参数只当作契约里写的那样，别的什么都不假设。
+    fn alone(&mut self, k: usize, f: &Function, c: &FnContract) -> R<Once> {
+        let Some(start) = self.starts.get(k).copied() else { return Err(format!("没有第 {k} 个函数")) };
+        if c.needs.len() != f.params as usize {
+            return Err(SHAPE.into());
+        }
+        let params = start..start.saturating_add(f.params);
+        for (id, need) in params.clone().zip(&c.needs) {
+            let ty = &self.local(id)?.ty;
+            let v = match need {
+                Need::Any => self.any(ty),
+                Need::Within(lo, hi) if *ty == Ty::Int => Val::Int(Span(*lo, *hi)),
+                Need::Within(..) => return Err(SHAPE.into()),
+                Need::Max(max) => {
+                    let mut v = self.any(ty);
+                    each_text(&mut v, &mut |t| t.max = t.max.min(*max));
+                    v
+                }
+            };
+            // 类型就是 Str 的参数从这里起按“它自己的长度”记账，留到调用的地方再换成那一次给的文字。
+            self.bind(id, v)?;
+        }
+        self.returned.push(Val::Void);
+        let (tail, mut bill) = self.block(&f.body)?;
+        let early = self.returned.pop().unwrap_or(Val::Void);
+        let mut out = join(tail, early)?;
+        let by_param: Vec<u128> = params.clone().map(|id| bill.take(id)).collect();
+        // 账里不该再有别的变量；万一有，按上限算。
+        let left: Vec<LocalId> = bill.by_len.iter().map(|(v, _)| *v).collect();
+        self.settle(&left, &mut bill);
+        // 交出来的值里只留参数：函数别的变量都不在了。
+        forget(&mut out, &|id| !params.contains(&id));
+        if let (Some(p), Val::Int(Span(lo, hi))) = (&c.ensures, &out) {
+            if *lo < p.lo || *hi > p.hi {
+                self.refuse("函数交出来的数可能不在它保证的范围里", ())?;
+            }
+        }
+        Ok(Once { flat: bill.flat, by_param, out })
+    }
+
+    /// 调用带契约的函数：这一次给的参数要满足它的要求；满足的话，账和交出来的值照它单独走那一遍的结果来。
+    fn by_contract(&self, f: &Function, start: LocalId, c: &FnContract, once: &Once, vals: &[Val]) -> R<(Val, Bill)> {
+        for (v, need) in vals.iter().zip(&c.needs) {
+            let ok = match (need, v) {
+                (Need::Within(lo, hi), Val::Int(Span(a, b))) => lo <= a && b <= hi,
+                (Need::Max(max), v) => {
+                    let mut within = true;
+                    each_text(&mut v.clone(), &mut |t| within &= t.max <= *max);
+                    within
+                }
+                // 没有要求；或者这里不会有值，这次调用走不到。
+                _ => true,
+            };
+            if !ok {
+                self.refuse("调用带契约的函数时，给的参数可能不满足它的要求", ())?;
+            }
+        }
+        let mut bill = Bill::of(once.flat);
+        for (v, c) in vals.iter().zip(&once.by_param) {
+            match v {
+                // 给的文字是从调用方某个变量里切出来的，账记在那个变量头上；说不出来历的按最长算。
+                Val::Str(Text { from: Some(w), .. }) => bill.pay_len(*w, *c),
+                Val::Str(Text { from: None, max }) => bill.pay(c.saturating_mul(u128::from(*max))),
+                _ => {}
+            }
+        }
+        // 交出来的文字是从某个参数里切出来的：就是从这一次给的那段文字里切出来的，不会比它长。
+        let params = start..start.saturating_add(f.params);
+        let mut out = once.out.clone();
+        each_text(&mut out, &mut |t| {
+            let given = t.from.filter(|p| params.contains(p)).and_then(|p| vals.get((p - start) as usize));
+            *t = match given {
+                Some(Val::Str(g)) => Text { from: g.from, max: t.max.min(g.max) },
+                _ => Text { from: None, max: t.max },
+            };
+        });
+        Ok((out, bill))
     }
 
     /// 探针的参数一开始就有值，最长多少写在参数上。
@@ -693,6 +838,13 @@ impl<'a> Run<'a> {
         let (Some(f), Some(start)) = (self.program.funcs.get(k as usize), self.starts.get(k as usize).copied()) else { return Err(format!("没有第 {k} 个函数")) };
         if vals.len() != f.params as usize {
             return Err(SHAPE.into());
+        }
+        if let Some(c) = &f.contract {
+            // 带契约的函数排在前面，已经单独走过了。
+            let Some(Some(once)) = self.once.get(k as usize) else { return Err(format!("第 {k} 个函数还没有核对过")) };
+            let (val, inside) = self.by_contract(f, start, c, once, &vals)?;
+            bill.add(inside);
+            return Ok((val, bill));
         }
         let mark = self.sources.len();
         // 传进来的文字要是从调用方的某个变量里切出来的，账还记在那个变量头上；不是的话，从参数起记。

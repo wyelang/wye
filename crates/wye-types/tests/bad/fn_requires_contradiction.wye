@@ -1,0 +1,3 @@
+// 期望 2:30 requires 里对 `n` 的几条要求凑不到一起
+fn f(n: Int) -> Int requires n > 9 && n < 3 { n }
+check t() -> Finding total { if f(1) == 1 { } Finding::pass() }

@@ -25,12 +25,12 @@ fn scratch(name: &str, text: &[u8]) -> String {
 fn the_examples_pass_all_four_layers() {
     let (code, out, err) = wye(&["check", "examples"]);
     assert_eq!((code, err.as_str()), (0, ""), "{out}");
-    assert_eq!(out.matches("通过（语法、类型、权限、预算）").count(), 14, "{out}");
+    assert_eq!(out.matches("通过（语法、类型、权限、预算）").count(), 15, "{out}");
     assert!(out.contains("check ssh_password_login　读 /etc/ssh/sshd_config；3 种结论；最坏 5,615,718 步（预算 6,000,000）；读进 256 KB（预算 256 KB）；一定终止"), "{out}");
 
     let (code, out, _) = wye(&["check", "--policy", "examples/sample.policy", "examples"]);
     assert_eq!(code, 0);
-    assert_eq!(out.matches("通过（语法、类型、权限、预算、示例的政策）").count(), 14, "{out}");
+    assert_eq!(out.matches("通过（语法、类型、权限、预算、示例的政策）").count(), 15, "{out}");
 
     let (code, out, _) = wye(&["check", "--card", "examples/07_ssh_password_login.wye"]);
     assert_eq!(code, 0);
@@ -39,7 +39,7 @@ fn the_examples_pass_all_four_layers() {
     }
 
     let (code, out, _) = wye(&["parse", "examples"]);
-    assert_eq!((code, out.matches("语法通过").count()), (0, 14));
+    assert_eq!((code, out.matches("语法通过").count()), (0, 15));
     assert!(out.contains("只看了语法，没有核对"));
 }
 
@@ -210,15 +210,17 @@ fn a_probe_becomes_rust_and_never_a_package() {
 /// 程序用别的文件里的函数：模块是同一个目录下的 `名字.wye`。
 #[test]
 fn a_program_can_use_functions_from_another_file() {
-    // 目录里两个模块、两项检查。模块没有契约，查到权限为止；检查四层都查，引入的函数算在它的账上。
+    // 目录里三个模块、三项检查。模块没有程序体，查到权限为止；检查四层都查，引入的函数算在它的账上。
     let (code, out, err) = wye(&["check", "examples/modules"]);
     assert_eq!((code, err.as_str()), (0, ""), "{out}");
-    assert_eq!((out.matches("通过（语法、类型、权限、预算）  ").count(), out.matches("通过（语法、类型、权限）  ").count()), (2, 2), "{out}");
+    assert_eq!((out.matches("通过（语法、类型、权限、预算）  ").count(), out.matches("通过（语法、类型、权限）  ").count()), (3, 3), "{out}");
+    // 带契约的函数在模块里就单独核对了预算。
+    assert!(out.contains("  module login_defs　2 个函数：field、days（都带契约，已单独核对：field 调用一次最多 1,606,693 步，days 调用一次最多 1,607,243 步）"), "{out}");
     assert!(out.contains("  module text　3 个函数：field、key_value、has_option（花多少步，在用到它们的程序里算）"), "{out}");
     assert!(out.contains("  check tmp_mount_options　读 /etc/fstab；4 种结论；最坏 6,690,890 步（预算 7,000,000）；读进 16 KB（预算 16 KB）；一定终止"), "{out}");
     // 政策只管有契约的。
     let (code, out, _) = wye(&["check", "--policy", "examples/sample.policy", "examples/modules"]);
-    assert_eq!((code, out.matches("通过（语法、类型、权限、预算、示例的政策）  ").count(), out.matches("通过（语法、类型、权限）  ").count()), (0, 2, 2), "{out}");
+    assert_eq!((code, out.matches("通过（语法、类型、权限、预算、示例的政策）  ").count(), out.matches("通过（语法、类型、权限）  ").count()), (0, 3, 3), "{out}");
 
     let (code, out, _) = wye(&["check", "--json", "examples/modules/text.wye", "examples/modules/weak_password_hash.wye"]);
     let lines: Vec<&str> = out.lines().collect();
@@ -236,6 +238,15 @@ fn a_program_can_use_functions_from_another_file() {
     assert_eq!(wye(&["build", "examples/14_tmp_mount_options.wye", "-o", &together]).0, 0);
     let bytes = std::fs::read(&apart).unwrap();
     assert!(!bytes.is_empty() && bytes == std::fs::read(&together).unwrap());
+    // 带契约的函数也一样：契约跟着函数进包（版本 2）。
+    assert_eq!(wye(&["build", "examples/modules/password_warn_age.wye", "-o", &apart]).0, 0);
+    assert_eq!(wye(&["build", "examples/15_password_warn_age.wye", "-o", &together]).0, 0);
+    let bytes = std::fs::read(&apart).unwrap();
+    assert!(bytes.starts_with(b"WYE\0\x02") && bytes == std::fs::read(&together).unwrap());
+    // 模块里带契约的函数单独核对过不了：错报在预算这一层。
+    let lib = scratch("contract_lib.wye", "fn count(n: Int) -> Int ensures result >= 0 {\n    let mut s = 0;\n    for _ in 0..n { s += 1; }\n    s\n}\n".as_bytes());
+    let (code, out, _) = wye(&["check", "--json", &lib]);
+    assert!(code == 1 && out.contains("\"ok\":false,\"layer\":\"bounds\"") && out.contains("\"line\":3,\"col\":17,") && !out.contains("\"via\""), "{out}");
     // 模块自己打不成包。
     let (code, _, err) = wye(&["build", "examples/modules/text.wye", "-o", &apart]);
     assert!(code == 1 && err.contains("文件里只有函数，没有 check"), "{err}");

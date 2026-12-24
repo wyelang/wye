@@ -286,6 +286,29 @@ fn calling_a_function() {
     assert_eq!(ask(clamp, "clamp(50) + clamp(3) == 12"), (true, 7 + 1 + 8 + 2 + 6));
 }
 
+/// 函数上的契约只在核对的时候看。执行起来和没有契约时一步都不差；变的只是事先算出来的上界。
+#[test]
+fn a_contract_is_checked_before_the_run_not_during_it() {
+    let ask = |fns: &str, cond: &str| {
+        let admitted = compile_with(fns, &format!("if {cond} {{ Finding::hit(\"y\") }} else {{ Finding::pass() }}"));
+        assert_eq!(admitted.program().version(), if fns.contains(" max ") || fns.contains("requires") || fns.contains("ensures") { 2 } else { 1 });
+        let ran = run_on_this_stack(&admitted, &Sandbox::default());
+        (ran.outcome == Ok(Finding::Hit("y")), ran.steps, admitted.steps())
+    };
+    // 和 `calling_a_function` 里同样的程序、同样的数：实际花的步数没有变。这两个的上界也没有变（函数体里没有跟着参数走的东西）。
+    assert_eq!(ask("fn twice(n: Int) -> Int requires n >= 0 && n <= 9 ensures result <= 18 { n + n }", "twice(4) == 8"), (true, 10, 10));
+    // 上界不去分“离开了以后后面的就不走了”：语句 1、if 1、比较 3、离开的那一支 3、最后的 n 1，一共 9（不带契约时也是这个数）。
+    assert_eq!(ask("fn clamp(n: Int) -> Int ensures result <= 9 { if n > 9 { return 9; } n }", "clamp(5) == 5"), (true, 7 + 6, 7 + 9));
+    assert_eq!(ask("fn clamp(n: Int) -> Int { if n > 9 { return 9; } n }", "clamp(5) == 5"), (true, 7 + 6, 7 + 9));
+    let yes = "fn is_yes(v: Str max 64) -> Bool { v.trim().eq_ignore_case(\"yes\") } fn on(line: Str max 64) -> Bool { match line.split_once(\"=\") { Some((_, v)) => is_yes(v), None => false } }";
+    let (said, steps, _) = ask(yes, "on(\"a= YES \")");
+    assert_eq!((said, steps), (true, 5 + 5 + 4 + 2 + 6));
+    // 圈数跟着参数走的：实际还是照这一次给的 3 走（函数体 3 + 3 + 6 × 3 + 1），上界照契约里最大的 10 算。
+    let count = "fn count(n: Int) -> Int { let mut s = 0; for _ in 0..n { s += 1; } s }";
+    assert_eq!(ask(count, "count(3) > 0"), (true, 7 + 7 + 6 * 3, 7 + 7 + 6 * 3));
+    assert_eq!(ask(&count.replace("-> Int", "-> Int requires n >= 0 && n <= 10"), "count(3) > 0"), (true, 7 + 7 + 6 * 3, 7 + 7 + 6 * 10));
+}
+
 #[test]
 fn traps_are_not_shown_and_long_tables_are_not_cut() {
     let admitted = compile("sees ports", "for l in host::listeners() { if l.port == 23 { return Finding::hit(\"y\"); } } Finding::pass()");
@@ -357,7 +380,7 @@ fn example(name: &str) -> Admitted {
     chitin::check(wye_types::check_source(&text).unwrap()).unwrap_or_else(|e| panic!("{e} {:?}", program.0.name))
 }
 
-/// 十四个样例，各在有问题和没问题的环境里跑一遍；要读文件的，再试一次读不到。
+/// 十五个样例，各在有问题和没问题的环境里跑一遍；要读文件的，再试一次读不到。
 #[test]
 fn the_examples_say_what_they_should() {
     let hit = |m| Ok(Finding::Hit(m));
@@ -368,6 +391,7 @@ fn the_examples_say_what_they_should() {
     let (d, inc) = ("/etc/ssh/sshd_config.d/", "Include /etc/ssh/sshd_config.d/*.conf");
     let included = format!("{sshd} {inc}\\nPermitRootLogin yes\\n");
     let fstab = "file /etc/fstab";
+    let defs = "file /etc/login.defs";
     let cases: Vec<(&str, String, Result<Finding, Stop>)> = vec![
         ("01_file_exists", "file /etc/ld.so.preload x".into(), hit("存在 /etc/ld.so.preload")),
         ("01_file_exists", "".into(), pass.clone()),
@@ -424,6 +448,20 @@ fn the_examples_say_what_they_should() {
         // 没写进 fstab 的、写不全的行，不在这项检查里。
         ("14_tmp_mount_options", format!("{fstab} UUID=1 / ext4 defaults 0 1\\ntmpfs /tmp\\n/tmp\\n\\n"), pass.clone()),
         ("14_tmp_mount_options", "".into(), skipped("读不到 /etc/fstab")),
+        ("15_password_warn_age", format!("{defs} PASS_MAX_DAYS\\t90\\nPASS_MIN_DAYS 0\\nPASS_WARN_AGE   3\\n"), hit("密码到期前的提醒少于 7 天")),
+        ("15_password_warn_age", format!("{defs} PASS_MAX_DAYS 10\\n#PASS_WARN_AGE 7\\nPASS_WARN_AGE 10\\n"), hit("提醒的天数不比密码的有效期短")),
+        ("15_password_warn_age", format!("{defs} PASS_MAX_DAYS 90\\n  PASS_WARN_AGE \\t 14\\n"), pass.clone()),
+        // 没写提醒的天数：系统默认 7 天。写了几遍的算最后一遍。
+        ("15_password_warn_age", format!("{defs} PASS_MAX_DAYS 90\\n"), pass.clone()),
+        ("15_password_warn_age", format!("{defs} PASS_WARN_AGE 2\\nPASS_MAX_DAYS 5\\nPASS_MAX_DAYS 60\\nPASS_WARN_AGE 30\\n"), pass.clone()),
+        // 值不是数字、是负数：当作没有好好写。
+        ("15_password_warn_age", format!("{defs} PASS_MAX_DAYS 90\\nPASS_WARN_AGE week\\n"), hit("密码到期前的提醒少于 7 天")),
+        // 不过期（99999 和更大的数）、没写、写成负数：没有有效期可比。
+        ("15_password_warn_age", format!("{defs} PASS_MAX_DAYS 99999\\nPASS_WARN_AGE 1\\n"), skipped("密码没有设置有效期，提醒的天数无从比起")),
+        ("15_password_warn_age", format!("{defs} PASS_MAX_DAYS 123456789012\\nPASS_WARN_AGE 1\\n"), skipped("密码没有设置有效期，提醒的天数无从比起")),
+        ("15_password_warn_age", format!("{defs} PASS_MAX_DAYS -1\\n"), skipped("密码没有设置有效期，提醒的天数无从比起")),
+        ("15_password_warn_age", format!("{defs} UMASK 022\\n"), skipped("密码没有设置有效期，提醒的天数无从比起")),
+        ("15_password_warn_age", "".into(), skipped("读不到 /etc/login.defs")),
     ];
     for (name, facts, want) in &cases {
         let admitted = example(name);
@@ -433,7 +471,7 @@ fn the_examples_say_what_they_should() {
     }
     let mut covered: Vec<_> = cases.iter().map(|c| c.0).collect();
     covered.dedup();
-    assert_eq!(covered.len(), 14);
+    assert_eq!(covered.len(), 15);
 }
 
 /// `examples/modules/` 里的程序：函数是从同一个目录下的模块引入的。走的是完整的一条路，打成包、过几丁、再执行。

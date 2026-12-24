@@ -1,0 +1,3 @@
+// 期望 2:21 这里应该是 max 后面的上限
+fn blank(a: Str max big) -> Bool { a.is_empty() }
+check f() -> Finding budget steps 100 total { if blank("x") { } Finding::pass() }

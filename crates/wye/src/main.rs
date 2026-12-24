@@ -25,7 +25,8 @@ Wye（Y 语言）命令行
   给的是目录时，检查里面（不含子目录）所有的 .wye 文件
 
   程序可以用别的文件里的函数：在最前面写 use text::{field}; 用的是同一个目录下 text.wye 里的函数 field。
-  只放函数的文件是模块，单独 check 它只查到语法、类型、权限：函数花多少步，在用到它的程序里算
+  只放函数的文件是模块，单独 check 它查语法、类型、权限；带契约的函数（参数上写了 max，或者写了 requires、ensures）
+  在这里就单独核对预算，别的函数花多少步，在用到它的程序里算
 
 现在做到语法、类型、权限、预算这四层。通过说明：写法合语法、类型对得上、只调用了标准库里有的函数、
 程序碰的文件和事实来源都写在契约里、结论只有卡片上列出的那几种；
@@ -129,10 +130,20 @@ fn inspect(mode: Mode, sources: &mut Sources, options: &Options) -> Outcome {
                     return Ok(Passed { kind: "module", check: name, line: listed, card: None, worst: None, tree: options.tree.then(|| dump::module(&module).pretty(100)) });
                 }
                 let others = modules::load(&module.uses, sources, &find).map_err(|d| ("syntax", d))?;
-                let funcs = wye_types::check_module(&module, &others).map_err(|d| ("types", d))?;
-                wye_perms::functions(&funcs).map_err(|d| ("perms", d))?;
-                // 模块没有自己的核心表示：它的函数是接进用到它的程序里的。
-                return Ok(Passed { kind: "module", check: name, line: format!("{listed}（花多少步，在用到它们的程序里算）"), card: None, worst: None, tree: None });
+                // 模块没有自己的核心表示：它的函数是接进用到它的程序里的。这里的是一个没有程序体的空壳。
+                let shell = wye_types::module_program(&module, &others).map_err(|d| ("types", d))?;
+                wye_perms::functions(&shell.funcs).map_err(|d| ("perms", d))?;
+                // 带契约的函数不用等到有人调用：参数最多是什么样写在契约里，现在就能核对。
+                let own = format!("{name}::");
+                let alone: Vec<String> = (wye_bounds::functions(&shell).map_err(|d| ("bounds", d))?.iter())
+                    .filter_map(|(func, steps)| func.strip_prefix(&own).map(|func| format!("{func} 调用一次最多 {} 步", wye_perms::card::thousands(*steps))))
+                    .collect();
+                let line = match alone.len() {
+                    0 => format!("{listed}（花多少步，在用到它们的程序里算）"),
+                    n if n == names.len() => format!("{listed}（都带契约，已单独核对：{}）", alone.join("，")),
+                    _ => format!("{listed}（带契约的已单独核对：{}；其余的花多少步，在用到它们的程序里算）", alone.join("，")),
+                };
+                return Ok(Passed { kind: "module", check: name, line, card: None, worst: None, tree: None });
             }
         };
         let check = file.check.name.name.clone();

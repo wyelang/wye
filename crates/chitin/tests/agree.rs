@@ -30,7 +30,25 @@ fn every_example_is_admitted_with_the_same_numbers() {
         assert_eq!(pack::encode(admitted.program()).unwrap(), bytes, "{name}");
         seen += 1;
     }
-    assert_eq!(seen, 14);
+    assert_eq!(seen, 15);
+}
+
+/// 带契约的函数，几丁也是各核对一次：三十个函数一个把前一个调用两次，两边算出来的是同一个数，而且都不用走四十亿遍。
+#[test]
+fn contracted_functions_are_summed_up_the_same_way() {
+    let fns: String = (1..=30).map(|k| format!("fn f{k}() -> Int ensures result >= 1 {{ f{}() + f{}() }} ", k - 1, k - 1)).collect();
+    let text = format!("fn f0() -> Int ensures result == 1 {{ 1 }} {fns} check t() -> Finding budget steps 4_294_967_299 total {{ if f30() == 0 {{ }} Finding::pass() }}");
+    let began = std::time::Instant::now();
+    let (program, _, bounds) = wye_bounds::check_source(&text, None).unwrap_or_else(|d| panic!("{}", d.msg));
+    let bytes = pack::encode(&program).unwrap();
+    assert!(bytes.starts_with(b"WYE\0\x02"));
+    let admitted = admit(&bytes).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((admitted.steps(), bounds.steps()), (4_294_967_299, 4_294_967_299));
+    assert!(began.elapsed() < std::time::Duration::from_secs(5), "{:?}", began.elapsed());
+    // 预算少一步，两边都拒。
+    let short = text.replace("4_294_967_299", "4_294_967_298");
+    assert!(wye_bounds::check_source(&short, None).is_err());
+    assert_eq!(check(wye_types::check_source(&short).unwrap()).unwrap_err().layer, Layer::Bounds);
 }
 
 /// 官网上那个程序的数，在这里再钉一次。
@@ -43,7 +61,7 @@ fn the_program_on_the_website_costs_what_the_website_says() {
 /// 前端在权限、预算两层拦住的每一个负例：绕过那两层直接递给几丁，几丁也要拦住，而且是同一层拦的。
 #[test]
 fn what_the_front_end_refuses_chitin_refuses_too() {
-    for (dir, layer, count) in [("../wye-perms/tests/bad", Layer::Perms, 59), ("../wye-bounds/tests/bad", Layer::Bounds, 49)] {
+    for (dir, layer, count) in [("../wye-perms/tests/bad", Layer::Perms, 59), ("../wye-bounds/tests/bad", Layer::Bounds, 54)] {
         let files = wye_files(dir);
         assert_eq!(files.len(), count, "{dir}");
         for (name, text) in files {

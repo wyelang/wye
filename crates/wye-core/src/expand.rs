@@ -1,12 +1,17 @@
 //! 把函数调用都展开以后，程序有多大、套了多少层。
 //!
-//! 函数只是省得把同一段代码写好几遍。核对上界时，每个调用的地方都把函数体照着这一次的参数重新算一遍；
+//! 不带契约的函数只是省得把同一段代码写好几遍。核对上界时，每个调用的地方都把函数体照着这一次的参数重新算一遍；
 //! 解释器执行时也是一层套一层走进去。所以展开以后的程序，要守和不用函数的程序一样的上限：
 //!
 //! - 套的层数不超过程序包的嵌套上限（[`MAX_NEST`]）：核对和执行都是递归的，栈就是按这个层数留的；
 //! - 表达式的个数不超过 [`MAX_EXPANDED`]：不设这一条，二十个函数、每个把前一个调用两次，核对的工作量就是一百万倍。
 //!
-//! 没有函数的程序用不着这两条：它的层数读包时已经卡过，一个包最多 1 MB、每个表达式至少占两个字节，个数也到不了上限。
+//! 带契约的函数单独核对一次，调用它的地方不再走它的函数体：算个数时，一次这样的调用只是一个表达式。
+//! 层数照旧要加（执行时还是要走进去）。它自己的函数体也要核对，所以另有一条：
+//!
+//! - 程序体、加上每个带契约的函数各自展开以后的个数，合起来不超过 [`MAX_EXPANDED`]。核对一个程序一共要走的就是这么多。
+//!
+//! 没有函数的程序用不着这几条：它的层数读包时已经卡过，一个包最多 1 MB、每个表达式至少占两个字节，个数也到不了上限。
 //!
 //! 这是规矩，不是谁的结论：前端用它报错，几丁用同一份再核对一遍（和 `rules` 一样）。
 
@@ -30,16 +35,32 @@ pub struct Size {
 ///
 /// 函数只能调用排在它前面的（类型那一层核对）；这里碰到不是这样的调用，就当它什么都没有调用。
 pub fn check(p: &Program) -> Result<Size, (Option<usize>, Problem)> {
-    let mut done: Vec<Size> = Vec::with_capacity(p.funcs.len());
+    let mut done: Vec<Callee> = Vec::with_capacity(p.funcs.len());
+    // 单独核对的那些函数，各自要走多少个表达式，加起来。
+    let mut apart = 0u64;
     for (k, f) in p.funcs.iter().enumerate() {
         let size = measure(&f.body, &done);
         // 从程序包里读出来的函数没有名字。
         fits(size, &if f.name.is_empty() { format!("第 {k} 个函数") } else { format!("函数 `{}` ", f.name) }).map_err(|e| (Some(k), e))?;
-        done.push(size);
+        let once = f.contract.is_some();
+        if once {
+            apart = apart.saturating_add(size.nodes);
+        }
+        done.push(Callee { size, once });
     }
     let size = measure(&p.body, &done);
     fits(size, "程序").map_err(|e| (None, e))?;
+    if apart.saturating_add(size.nodes) > MAX_EXPANDED {
+        return Err((None, Problem { msg: format!("程序体和各个带契约的函数加起来太大：核对时最多走 {MAX_EXPANDED} 个表达式"), hint: "带契约的函数各核对一次，它们里面调用的不带契约的函数照样要展开。少几个函数，或者给里面被调用很多次的那个函数也写上契约".into() }));
+    }
     Ok(size)
+}
+
+/// 排在前面的一个函数：展开以后多大；是不是单独核对的（带契约）。
+#[derive(Clone, Copy, Default)]
+struct Callee {
+    size: Size,
+    once: bool,
 }
 
 fn fits(size: Size, what: &str) -> Result<(), Problem> {
@@ -52,7 +73,7 @@ fn fits(size: Size, what: &str) -> Result<(), Problem> {
     Ok(())
 }
 
-fn measure(body: &Block, done: &[Size]) -> Size {
+fn measure(body: &Block, done: &[Callee]) -> Size {
     let mut m = Measure { done, nodes: 0 };
     let depth = m.block(body);
     Size { nodes: m.nodes, depth }
@@ -60,7 +81,7 @@ fn measure(body: &Block, done: &[Size]) -> Size {
 
 struct Measure<'a> {
     /// 排在前面的函数各有多大。
-    done: &'a [Size],
+    done: &'a [Callee],
     nodes: u64,
 }
 
@@ -100,11 +121,13 @@ impl Measure<'_> {
         let inner = match &e.kind {
             ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Local(_) | ExprKind::Break | ExprKind::Continue => 0,
             ExprKind::Call(_, items) | ExprKind::Make(_, items) | ExprKind::Tuple(items) => self.all(items),
-            // 调用一次，函数体就接在这里。
+            // 调用一次，函数体就接在这里。带契约的函数核对时不接（它单独核对过了），执行时还是要走进去：个数不加，层数照加。
             ExprKind::Invoke(k, args) => {
                 let callee = self.done.get(*k as usize).copied().unwrap_or_default();
-                self.nodes = self.nodes.saturating_add(callee.nodes);
-                self.all(args).max(callee.depth)
+                if !callee.once {
+                    self.nodes = self.nodes.saturating_add(callee.size.nodes);
+                }
+                self.all(args).max(callee.size.depth)
             }
             ExprKind::Field(inner, _) | ExprKind::Unary(_, inner) | ExprKind::Return(inner) => self.expr(inner),
             ExprKind::Binary(_, a, b) => self.expr(a).max(self.expr(b)),

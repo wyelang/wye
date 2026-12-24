@@ -163,10 +163,25 @@ fn functions_sit_outside_the_check() {
     assert!(e("fn yes() -> Bool { true }").msg.contains("文件里只有函数，没有 check"));
     assert!(e(&format!("fn yes() -> Bool {{ true }} {check} {check}")).msg.contains("一个文件只能有一项 check"));
     assert!(e(&format!("{check} fn yes() -> Bool {{ true }} let")).msg.contains("check 已经在上面结束了"));
-    // 函数只有名字、参数、返回类型和函数体：不写契约，参数不写 max、不能改。
+    // 函数自己的契约：参数上的 max，返回类型后面的 requires、ensures（各最多一次，requires 在前）。条件读成普通的表达式。
+    assert_eq!(
+        show("fn f(a: Str max 4K, n: Int) -> Int requires n >= 0 && n <= 9 ensures -1 <= result { n } check c() -> Finding { x }"),
+        "(file (fn f (params (a Str (max 4096)) (n Int)) (-> Int) (requires (&& (>= n 0) (<= n 9))) (ensures (<= (neg 1) result)) (block (value n))) (check c (-> Finding) (block (value x))))"
+    );
+    assert_eq!(show("fn f(n: Int) -> Int ensures result == 1 { 1 } check c() -> Finding { x }"), "(file (fn f (params (n Int)) (-> Int) (ensures (== result 1)) (block (value 1))) (check c (-> Finding) (block (value x))))");
+    assert!(e(&format!("fn f(n: Int) -> Int requires n > 0 requires n < 9 {{ n }} {check}")).msg.contains("requires 写了两次"));
+    assert!(e(&format!("fn f(n: Int) -> Int ensures result > 0 ensures result < 9 {{ n }} {check}")).msg.contains("ensures 写了两次"));
+    assert!(e(&format!("fn f(n: Int) -> Int ensures result > 0 requires n < 9 {{ n }} {check}")).msg.contains("requires 要写在 ensures 的前面"));
+    assert!(e(&format!("fn f(n: Int) -> Int requires {{ n }} {check}")).msg.contains("requires 后面没有写条件"));
+    assert!(e(&format!("fn f(a: Str max 0) -> Bool {{ true }} {check}")).msg.contains("1 字节到 1M 之间"));
+    assert!(e(&format!("fn f(a: Str max) -> Bool {{ true }} {check}")).msg.contains("max 后面的上限"));
+    // `requires`、`ensures` 只在这里有意思，别处还是保留字；check 上不能写。
+    assert!(err("let requires = 1;").hint.is_some());
+    assert!(e("check c() -> Finding requires true { x }").msg.contains("check 的契约里没有 `requires`"));
+    // 函数上没有 check 的那几样契约；参数不能改。
     assert!(e(&format!("fn yes() {{ true }} {check}")).msg.contains("函数要写明返回类型"));
-    assert!(e(&format!("fn yes() -> Bool total {{ true }} {check}")).msg.contains("函数不写契约"));
-    assert!(e(&format!("fn yes(a: Str max 8) -> Bool {{ true }} {check}")).msg.contains("函数的参数不写 max"));
+    assert!(e(&format!("fn yes() -> Bool total {{ true }} {check}")).msg.contains("函数上不写 `total`"));
+    assert!(e(&format!("fn f(n: Int) -> Int requires n > 0 total {{ n }} {check}")).msg.contains("函数上不写 `total`"));
     assert!(e(&format!("fn yes(mut a: Int) -> Bool {{ true }} {check}")).msg.contains("函数的参数不能改"));
     assert!(e(&format!("fn yes(a) -> Bool {{ true }} {check}")).msg.contains("没有写类型"));
     assert!(e(&format!("fn Yes() -> Bool {{ true }} {check}")).msg.contains("小写字母开头"));

@@ -1,0 +1,3 @@
+// 期望 2:21 参数的上限要在 1 字节到 1M 之间
+fn blank(a: Str max 0) -> Bool { a.is_empty() }
+check f() -> Finding budget steps 100 total { if blank("x") { } Finding::pass() }

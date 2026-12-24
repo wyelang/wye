@@ -1,0 +1,3 @@
+// 期望 2:30 对交出来的值的保证写在 ensures 里
+fn f(n: Int) -> Int requires result >= 0 { n }
+check t() -> Finding total { if f(1) == 1 { } Finding::pass() }

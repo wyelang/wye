@@ -1,0 +1,6 @@
+// 期望 4:5 requires 要写在 ensures 的前面
+fn twice(n: Int) -> Int
+    ensures result <= 18
+    requires n >= 0 && n <= 9
+{ n + n }
+check f() -> Finding budget steps 100 total { if twice(3) == 6 { } Finding::pass() }

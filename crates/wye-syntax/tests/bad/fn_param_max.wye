@@ -1,3 +1,0 @@
-// 期望 2:18 函数的参数不写 max
-fn longer(a: Str max 8K) -> Bool { a.is_empty() }
-check f() -> Finding total { if longer("x") { } Finding::pass() }

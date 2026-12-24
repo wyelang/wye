@@ -1,4 +1,4 @@
-# Trusted base (first version, 2026-12-22; lines recounted 2026-12-23)
+# Trusted base (first version, 2026-12-22; lines recounted 2026-12-24)
 
 > This is a translation. The Chinese [TRUSTED_BASE.md](TRUSTED_BASE.md) is the original; if the two disagree, the Chinese one is right.
 
@@ -8,13 +8,15 @@ For "stays within its permissions, stops, stays within its budget" to hold, the 
 
 | Part | Lines | What it is trusted for |
 |---|---|---|
-| `wye-core`: `ty` `ir` `stdlib` `rules` `cost` `walk` `pack` `expand` | about 1,340 | What is read from a package is the program the signature covered; the standard-library table has no function that can write, use the network or run a command; the price table does not undercharge; with every function call expanded, the size and depth of a program are bounded |
-| `chitin`: `types` `cover` `perms` `bounds` | about 1,350 | An admitted program is well typed, uses only the permissions in its contract, and in the worst case does not exceed the budget in its contract; functions take and return data only, do not touch the system and do not recurse |
+| `wye-core`: `ty` `ir` `stdlib` `rules` `cost` `walk` `pack` `expand` | about 1,440 | What is read from a package is the program the signature covered; the standard-library table has no function that can write, use the network or run a command; the price table does not undercharge; with every function call expanded, the size and depth of a program are bounded, and so is the number of expressions walked in checking one program |
+| `chitin`: `types` `cover` `perms` `bounds` | about 1,500 | An admitted program is well typed, uses only the permissions in its contract, and in the worst case does not exceed the budget in its contract; functions take and return data only, do not touch the system and do not recurse; the account computed for a function from its contract is no less than what the function really spends, and the arguments at every call meet its contract |
 | `chitin-run`: `eval` `value` | about 710 | It does what the program says and counts by the price table; it stops at the budget; the words of a finding come only from the program |
 | `chitin-run`: `system` `linux` | about 260 | The file named in the contract is the file that is read; a directory named there means exactly the one level below it, with nothing left out; read-only |
 | `chitin-run`: command line | about 170 | Trusted only when the `chitin` command is used directly. Not used when embedded in another program |
 
-About 4,000 lines in all (with the two `lib.rs`); functions (2026-12-23) added about three hundred. The aim was "small enough to read line by line": it can be read through, though not in one sitting. The longest piece is `bounds.rs` (760 lines), and a mistake there has the mildest consequence: the interpreter still stops at the budget.
+A little over 4,200 lines in all (with the two `lib.rs`); functions (2026-12-23) added about three hundred, and contracts on functions (2026-12-24) another two hundred and fifty. The aim was "small enough to read line by line": it can be read through, though not in one sitting. The longest piece is `bounds.rs` (880 lines), and a mistake there has the mildest consequence: the interpreter still stops at the budget.
+
+Contracts on functions (`README.en.md` 4.1, 4.4) were added on the checking side only: not a line of the interpreter changed, nothing about a contract is checked at run time, and execution takes the same path as without one. So a mistake in checking contracts has the same kind of consequence as a mistake elsewhere in `bounds.rs`: a bound that is too low and a check cut off on a node. It cannot give a program a new permission. One ordering inside Chitin must not be swapped: when a function is checked by itself, "the text it holds is at most the `max` on its parameters and the literals written in it" is taken as given, and that rests on the permission layer having already refused any function that touches the system.
 
 A program that uses probes (`README.en.md` 4.7) additionally trusts `wye-rust`, about 320 lines: it translates probes admitted by Chitin into Rust, and there is no second line behind a wrong translation; it relies on call-by-call comparison with the interpreter. The fifty-odd lines of `runtime.rs` deserve a careful look: that the loop cutting text into pieces stops is the premise for the generated code stopping. Probes do not go through the interpreter, and steps are not counted at run time. Checks do not take this path, and it is not present on nodes.
 
@@ -40,9 +42,10 @@ Modules are on this side too. Imported functions are linked into the program by 
 
 ## Known holes
 
-- **No formal verification, no outside audit.** The evidence is: two independent implementations agree on two million random programs; changing any one thing in an admitted program gets it rejected; 4.69 million real executions never exceeded the bound (the two earlier versions, before functions and before directory listing, had another 4.8 million and 5.4 million).
+- **No formal verification, no outside audit.** The evidence is: two independent implementations agree on two million random programs; changing any one thing in an admitted program gets it rejected; 4.45 million real executions never exceeded the bound (the three earlier versions, before contracts on functions, before functions and before directory listing, had another 4.69 million, 4.8 million and 5.4 million).
 - **The two implementations share `wye-core`.** A mistake there (the price table undercharging for something, say) cannot be found by differential testing.
 - **If a rule itself is wrong, both implementations are wrong together.** The rules are in section 4 of `README.en.md` and have to be read by people.
+- **The contracts of functions are not on the card.** The card says what the whole program can touch, what it can say and how much it can cost at most; those three are checked with the functions included, and no contract can change them. The contracts themselves (`max`, `requires`, `ensures`) can only be seen in the source.
 - **Whoever reads the source has to read the modules too.** The card says what the linked program can touch, what it can say and how much it can cost at most, and a module cannot change those three. Whether the program checks the right thing is not the card's business; when a function lives in a module, the module file has to be read as well. A module file has no fingerprint of its own and no version.
 - **Hard links are not stopped.** Someone who can place a hard link to another file at the location named in the contract gets that file's content read. Someone able to do that can usually read the file directly already; and the content does not appear in findings.
 - **Files under `/proc` and `/sys` count as regular files.** Whether they may be looked at is for policy; the language does not stop it.

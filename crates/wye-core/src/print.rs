@@ -23,7 +23,16 @@ pub fn program(p: &Program) -> S {
     let starts = p.starts().unwrap_or_default();
     let funcs = p.funcs.iter().enumerate().map(|(k, f)| {
         let params = starts.get(k).map_or(0..0, |s| *s..s.saturating_add(f.params)).map(local);
-        S::list("fn", [S::atom(format!("#{k}")), S::atom(&f.name), S::list("params", params), ty(&f.ret), block(&f.body)])
+        let contract = f.contract.as_ref().map(|c| {
+            let needs = c.needs.iter().map(|n| match n {
+                Need::Any => S::atom("_"),
+                Need::Within(lo, hi) => S::list("within", [S::atom(lo.to_string()), S::atom(hi.to_string())]),
+                Need::Max(max) => S::list("max", [S::atom(max.to_string())]),
+            });
+            let ensures = c.ensures.map(|p| S::list("ensures", [S::atom(p.lo.to_string()), S::atom(p.hi.to_string())]));
+            S::list("contract", [S::list("needs", needs)].into_iter().chain(ensures))
+        });
+        S::list("fn", [S::atom(format!("#{k}")), S::atom(&f.name), S::list("params", params), ty(&f.ret)].into_iter().chain(contract).chain([block(&f.body)]))
     });
     S::list("core", [S::atom(p.version().to_string()), head, contract(&p.contract), S::list("locals", locals)].into_iter().chain(funcs).chain([block(&p.body)]))
 }

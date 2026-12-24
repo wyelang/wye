@@ -3,7 +3,8 @@
 use std::path::Path;
 
 use chitin::{admit, check, Layer};
-use wye_core::ir::{Block, Expr, ExprKind, Grant, Iter, Pat, Program, Stmt};
+use wye_core::cost::MAX_INPUT;
+use wye_core::ir::{Block, Expr, ExprKind, FnContract, Grant, Iter, Need, Pat, Program, Promise, Stmt};
 use wye_core::pack;
 use wye_core::stdlib::Func;
 use wye_core::ty::Ty;
@@ -329,6 +330,84 @@ fn damaging_a_function_is_refused() {
     let mut q = p.clone();
     q.funcs[1].body.stmts.insert(0, Stmt::Let { pat: Pat::Wild, init: Expr { ty: Ty::Finding, kind: ExprKind::Call(Func::FindingHit, vec![text("x")]), at: Default::default() }, else_: None });
     refused("函数里下结论", q, Layer::Perms, "函数里调用了 Finding::hit");
+}
+
+/// 函数的契约：写得不成样子的（第一层拒）、守不住的（第三层拒），一个都不放行。
+/// 写宽了但还守得住的是另一个守规矩的程序：照样放行，上界也一样。
+#[test]
+fn damaging_a_function_contract_is_refused() {
+    let (_, p) = examples().into_iter().find(|(name, _)| name.starts_with("15_")).unwrap();
+    // 被调用的排在前面：days 调用 field。
+    assert_eq!(p.funcs.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["field", "days"]);
+    let contracts: Vec<FnContract> = p.funcs.iter().map(|f| f.contract.clone().unwrap()).collect();
+    assert_eq!(contracts[0].needs, [Need::Max(32 << 10), Need::Within(0, 8)]);
+    assert_eq!((contracts[0].ensures, &contracts[1].needs[..]), (None, &[Need::Max(32 << 10)][..]));
+    assert_eq!(contracts[1].ensures.map(|e| (e.lo, e.hi)), Some((-1, 99999)));
+    let ok = check(p.clone()).unwrap();
+    assert!(pack::encode(&p).unwrap().starts_with(b"WYE\0\x02"));
+
+    let with = |edit: &dyn Fn(&mut [FnContract; 2])| {
+        let mut q = p.clone();
+        let mut both = [contracts[0].clone(), contracts[1].clone()];
+        edit(&mut both);
+        let [field, days] = both;
+        (q.funcs[0].contract, q.funcs[1].contract) = (Some(field), Some(days));
+        check(q)
+    };
+    let refused = |what: &str, edit: &dyn Fn(&mut [FnContract; 2]), layer: Layer, why: &str| {
+        let refusal = with(edit).expect_err(what);
+        assert!(refusal.layer == layer && refusal.msg.contains(why), "{what}: {refusal}");
+    };
+    let promise = |lo, hi| Some(Promise { lo, hi, at: Default::default() });
+
+    // 写得不成样子：要求和参数不一样多、对不上参数的类型、范围是空的或者什么都没限制、长度是 0 或者超过上限。
+    refused("多一条要求", &|c| c[0].needs.push(Need::Any), Layer::Types, "不一样多");
+    refused("少一条要求", &|c| _ = c[0].needs.pop(), Layer::Types, "不一样多");
+    refused("没有要求", &|c| c[1].needs.clear(), Layer::Types, "不一样多");
+    refused("文字没有写最长多少", &|c| c[0].needs[0] = Need::Any, Layer::Types, "没有写最长多少");
+    refused("文字上写范围", &|c| c[0].needs[0] = Need::Within(0, 8), Layer::Types, "不成样子");
+    refused("整数上写长度", &|c| c[0].needs[1] = Need::Max(64), Layer::Types, "不成样子");
+    refused("范围是空的", &|c| c[0].needs[1] = Need::Within(8, 0), Layer::Types, "不成样子");
+    refused("范围什么都没限制", &|c| c[0].needs[1] = Need::Within(i64::MIN, i64::MAX), Layer::Types, "不成样子");
+    refused("长度是 0", &|c| c[1].needs[0] = Need::Max(0), Layer::Types, "不成样子");
+    refused("长度超过上限", &|c| c[1].needs[0] = Need::Max(MAX_INPUT + 1), Layer::Types, "不成样子");
+    refused("交出来的不是整数，却有保证", &|c| c[0].ensures = promise(0, 1), Layer::Types, "对结果的保证不成样子");
+    refused("保证是空的", &|c| c[1].ensures = promise(1, 0), Layer::Types, "对结果的保证不成样子");
+    refused("保证什么都没说", &|c| c[1].ensures = promise(i64::MIN, i64::MAX), Layer::Types, "对结果的保证不成样子");
+    // 什么都没说的契约不算契约：这样的函数只有不带契约那一种写法。
+    let text = "fn twice(n: Int) -> Int requires n >= 0 && n <= 9 { n + n } check t() -> Finding budget steps 100 total { if twice(4) > 0 { } Finding::pass() }";
+    let (mut q, _, _) = wye_bounds::check_source(text, None).unwrap();
+    assert!(check(q.clone()).is_ok());
+    q.funcs[0].contract.as_mut().unwrap().needs[0] = Need::Any;
+    let refusal = check(q).expect_err("什么都没说");
+    assert!(refusal.layer == Layer::Types && refusal.msg.contains("什么都没有说"), "{refusal}");
+
+    // 守不住的：保证比算出来的窄；要求比调用的地方给的窄；收的文字比给的短。
+    refused("保证的上头窄了", &|c| c[1].ensures = promise(-1, 99998), Layer::Bounds, "不在它保证的范围里");
+    refused("保证的下头窄了", &|c| c[1].ensures = promise(0, 99999), Layer::Bounds, "不在它保证的范围里");
+    refused("要求窄了：check 里给的是 0", &|c| c[0].needs[1] = Need::Within(1, 8), Layer::Bounds, "不满足它的要求");
+    refused("要求窄了：days 里给的是 1", &|c| c[0].needs[1] = Need::Within(0, 0), Layer::Bounds, "不满足它的要求");
+    refused("field 收的文字短了", &|c| c[0].needs[0] = Need::Max((32 << 10) - 1), Layer::Bounds, "不满足它的要求");
+    refused("days 收的文字短了", &|c| c[1].needs[0] = Need::Max(1 << 10), Layer::Bounds, "不满足它的要求");
+    // days 说自己收得了 64K，它里面却把这段文字交给只收 32K 的 field。
+    refused("days 收的比 field 长", &|c| c[1].needs[0] = Need::Max(64 << 10), Layer::Bounds, "不满足它的要求");
+
+    // 写宽了、还守得住：是另一个程序，但同样守规矩，上界一步不差。
+    for (what, edit) in [
+        ("保证写宽了", (&|c: &mut [FnContract; 2]| c[1].ensures = promise(-5, 100_000)) as &dyn Fn(&mut [FnContract; 2])),
+        ("要求写宽了", &|c| c[0].needs[1] = Need::Within(-3, 1000)),
+        ("field 收得更长", &|c| c[0].needs[0] = Need::Max(64 << 10)),
+        ("去掉保证", &|c| c[1].ensures = None),
+    ] {
+        let admitted = with(edit).unwrap_or_else(|r| panic!("{what}: {r}"));
+        assert_eq!((admitted.steps(), admitted.bytes()), (ok.steps(), ok.bytes()), "{what}");
+    }
+    // 把契约全去掉：函数改成在每个调用的地方各算一遍。这个程序里两种算法是同一个数；包退回到不带契约的版本。
+    let mut q = p.clone();
+    q.funcs.iter_mut().for_each(|f| f.contract = None);
+    assert!(pack::encode(&q).unwrap().starts_with(b"WYE\0\x01"));
+    let bare = check(q).unwrap();
+    assert_eq!((bare.steps(), bare.bytes()), (ok.steps(), ok.bytes()));
 }
 
 /// 预算少一步、少一个字节、不写、去掉 `total`，读取的上限改大：一个都不放行。正好够的放行。

@@ -1,0 +1,11 @@
+// 期望 8:18 的参数 `line` 最长 1 KB，这里给的文字可能有 4 KB
+fn blank(line: Str max 1K) -> Bool {
+    line.trim().is_empty()
+}
+check t() -> Finding reads "/etc/x" budget steps 1_000_000, bytes 4K total {
+    let Ok(text) = fs::read("/etc/x", max: 4K) else { return Finding::skipped("读不了"); };
+    for line in text.lines() {
+        if blank(line) { return Finding::hit("有空行"); }
+    }
+    Finding::pass()
+}

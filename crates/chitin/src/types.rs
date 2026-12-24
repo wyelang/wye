@@ -4,10 +4,11 @@
 //!
 //! 程序自己定义的函数也在这里核对：它只收数据、只交数据；只能调用排在它前面的函数（所以没有递归）；
 //! 每个函数的变量在表里占连着的一段，别的函数和程序体碰不到；把调用都展开以后，程序不会太大、套得不会太深。
+//! 函数带着契约的话，契约要写得成样子：要求和参数一样多、对得上参数的类型；守不守得住是第三层的事。
 
 use wye_core::cost::{MAX_INPUT, MAX_PARAMS};
 use wye_core::expand;
-use wye_core::ir::{BinOp, Block, Expr, ExprKind, Iter, LocalId, Pat, Program, Stmt, UnOp};
+use wye_core::ir::{BinOp, Block, Expr, ExprKind, FnContract, Iter, LocalId, Need, Pat, Program, Stmt, UnOp};
 use wye_core::rules::MAX_FUNCS;
 use wye_core::stdlib;
 use wye_core::ty::{Ty, MAX_TUPLE};
@@ -147,6 +148,9 @@ impl Cx<'_> {
             }
             self.declare(id, ty, false)?;
         }
+        if let Some(c) = &f.contract {
+            self.contract(k, c)?;
+        }
         self.block(&f.body)?;
         if f.body.ty != Ty::Never {
             want(&f.body.ty, &f.ret, "函数最后")?;
@@ -154,6 +158,35 @@ impl Cx<'_> {
         // 参数也到头了：这个函数的变量，别处一个都用不了。
         self.leave(0);
         Ok(())
+    }
+
+    /// 第 `k` 个函数的契约写得成不成样子。
+    ///
+    /// 带契约的函数单独核对，看不到调用的地方：所以有文字的参数必须写明最长多少。
+    /// 范围不能是空的，也不能是整个 `Int`；整个契约不能什么都没说——那样的函数该写成不带契约的，一个程序只有一种写法。
+    fn contract(&self, k: usize, c: &FnContract) -> R<()> {
+        let (f, start) = (&self.program.funcs[k], self.starts[k]);
+        if c.needs.len() != f.params as usize {
+            return Err(format!("第 {k} 个函数的契约里，对参数的要求和参数不一样多"));
+        }
+        let whole = |lo: i64, hi: i64| lo == i64::MIN && hi == i64::MAX;
+        let mut said = c.ensures.is_some();
+        for (id, need) in (start..).zip(&c.needs) {
+            let ty = &self.program.locals[id as usize].ty;
+            match need {
+                Need::Any if ty.has_text() => return Err(format!("第 {k} 个函数带着契约，参数 ${id} 里有文字，却没有写最长多少")),
+                Need::Any => continue,
+                Need::Within(lo, hi) if *ty == Ty::Int && lo <= hi && !whole(*lo, *hi) => {}
+                Need::Max(max) if ty.has_text() && (1..=MAX_INPUT).contains(max) => {}
+                Need::Within(..) | Need::Max(_) => return Err(format!("第 {k} 个函数的契约里，对参数 ${id} 的要求不成样子")),
+            }
+            said = true;
+        }
+        match c.ensures {
+            Some(p) if f.ret != Ty::Int || p.lo > p.hi || whole(p.lo, p.hi) => Err(format!("第 {k} 个函数的契约里，对结果的保证不成样子")),
+            _ if !said => Err(format!("第 {k} 个函数的契约什么都没有说")),
+            _ => Ok(()),
+        }
     }
 
     fn leave(&mut self, mark: usize) {

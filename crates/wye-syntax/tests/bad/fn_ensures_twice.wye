@@ -1,0 +1,6 @@
+// 期望 4:5 ensures 写了两次
+fn three() -> Int
+    ensures result >= 0
+    ensures result <= 9
+{ 3 }
+check f() -> Finding budget steps 100 total { if three() == 3 { } Finding::pass() }

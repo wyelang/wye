@@ -56,6 +56,16 @@ pub fn check_module(module: &ast::Module, others: &[ast::Module]) -> R<Vec<ir::F
 }
 
 pub fn check_module_on_this_stack(module: &ast::Module, others: &[ast::Module]) -> R<Vec<ir::Function>> {
+    module_program_on_this_stack(module, others).map(|shell| shell.funcs)
+}
+
+/// 同 [`check_module`]，给出的是一个没有程序体的空壳：函数和它们的变量表都在里面。
+/// 带契约的函数可以拿它单独核对（`wye_bounds::functions`）；它不是一项检查，打不成包。
+pub fn module_program(module: &ast::Module, others: &[ast::Module]) -> R<ir::Program> {
+    wye_syntax::stack::on_own_stack(|| module_program_on_this_stack(module, others))
+}
+
+pub fn module_program_on_this_stack(module: &ast::Module, others: &[ast::Module]) -> R<ir::Program> {
     // 它引入的模块又引入了它自己的话，读进来的那一份不要：就是眼前这一个。
     let mut files = vec![Source { module: Some(&module.name), uses: &module.uses, funcs: &module.funcs }];
     files.extend(others.iter().filter(|m| m.name != module.name).map(|m| Source { module: Some(&m.name), uses: &m.uses, funcs: &m.funcs }));
@@ -67,7 +77,7 @@ pub fn check_module_on_this_stack(module: &ast::Module, others: &[ast::Module]) 
     cx.unused_imports()?;
     // 没有程序体：一个空壳，只为了把函数照平常的办法排好、量一遍大小。
     let shell = ir::Program { name: module.name.clone(), at: At::default(), params: Vec::new(), ret: Ty::Finding, contract: ir::Contract::default(), locals: Vec::new(), funcs: Vec::new(), body: ir::Block { stmts: Vec::new(), tail: None, ty: Ty::Unit } };
-    Ok(link(shell, units.into_iter().flatten().collect(), Vec::new(), &cx.sigs, module.funcs.len(), false)?.funcs)
+    link(shell, units.into_iter().flatten().collect(), Vec::new(), &cx.sigs, module.funcs.len(), false)
 }
 
 /// 一起查的一个文件：程序自己，或者一个模块。
@@ -228,11 +238,16 @@ fn signatures(cx: &Cx, file: &Source, check: Option<&ast::Check>) -> R<Vec<Sig>>
             return Err(Diag::new(extra.name.span, format!("函数最多 {MAX_PARAMS} 个参数")));
         }
         let mut params: Vec<(String, Ty)> = Vec::new();
+        let mut needs: Vec<ir::Need> = Vec::new();
         for p in &f.params {
             if params.iter().any(|(n, _)| *n == p.name.name) {
                 return Err(Diag::new(p.name.span, format!("参数 `{}` 写了两次", p.name.name)));
             }
             let ty = cx.resolve(&p.ty)?;
+            if let Some(max) = p.max.filter(|_| !ty.has_text()) {
+                return Err(Diag::new(max.span, format!("参数 `{}` 是 {ty}，里面没有文字，不写 max", p.name.name)).hint(format!("max 说的是文字最长多少字节。Int 参数的范围写在 requires 里：requires {0} >= 0 && {0} <= 64", p.name.name)));
+            }
+            needs.push(p.max.map_or(ir::Need::Any, |max| ir::Need::Max(max.value)));
             if !ty.is_data() {
                 return Err(Diag::new(p.ty.span, format!("函数的参数不能是 {ty}")).hint(match ty {
                     Ty::Seq(_) => "一串值传不进函数。把那段文字（Str）传进去，在函数里面再 .lines() 或 .split(\"…\")".to_string(),
@@ -250,9 +265,122 @@ fn signatures(cx: &Cx, file: &Source, check: Option<&ast::Check>) -> R<Vec<Sig>>
                 _ => format!("交出来的{DATA}"),
             }));
         }
-        out.push(Sig { name: name.clone(), module: file.module.map(str::to_string), span: f.name.span, params, ret });
+        let contract = fn_contract(f, &params, &ret, needs)?;
+        out.push(Sig { name: name.clone(), module: file.module.map(str::to_string), span: f.name.span, params, ret, contract });
     }
     Ok(out)
+}
+
+/// 函数自己的契约：参数上的 `max`、`requires`、`ensures`，写了任何一样就是带契约的。
+///
+/// 这里只把写的东西变成范围，核对它写得成样子；守不守得住是预算那一层的事。
+/// 条件不当普通的表达式查：里面的名字是参数和 `result`，能写的只有“名字和数字比大小”。
+fn fn_contract(f: &ast::FnDef, params: &[(String, Ty)], ret: &Ty, mut needs: Vec<ir::Need>) -> R<Option<ir::FnContract>> {
+    const FULL: (i64, i64) = (i64::MIN, i64::MAX);
+    if f.requires.is_none() && f.ensures.is_none() && f.params.iter().all(|p| p.max.is_none()) {
+        return Ok(None);
+    }
+    // 带契约的函数单独核对，看不到调用的地方给了什么：收多长的文字要自己写明。
+    if let Some((p, (name, ty))) = f.params.iter().zip(params).find(|(p, (_, ty))| p.max.is_none() && ty.has_text()) {
+        return Err(Diag::new(p.name.span, format!("参数 `{name}` 没有写最长多少字节")).hint(format!("写成 {name}: {ty} max 4K。带契约的函数（参数上写了 max，或者写了 requires、ensures）只核对一次，不看调用的地方，所以每个有文字的参数都要写明最长多少")));
+    }
+    if let Some(e) = &f.requires {
+        let mut found = Vec::new();
+        conditions(e, "requires", params.first().map_or("n", |(n, _)| n.as_str()), &mut found)?;
+        for (name, range) in found {
+            let Some(i) = params.iter().position(|(n, _)| *n == name.name) else {
+                let hint = if name.name == "result" { "requires 说的是对参数的要求。对交出来的值的保证写在 ensures 里" } else { "requires 说的是对参数的要求，只能提这个函数的参数" };
+                return Err(Diag::new(name.span, format!("`{}` 不是这个函数的参数", name.name)).hint(hint));
+            };
+            if params[i].1 != Ty::Int {
+                let hint = if params[i].1.has_text() { format!("文字最长多少写在参数上：{}: {} max 4K", name.name, params[i].1) } else { "现在 requires 里只能写 Int 参数和数字比大小".to_string() };
+                return Err(Diag::new(name.span, format!("requires 只能限制 Int 参数，`{}` 是 {}", name.name, params[i].1)).hint(hint));
+            }
+            let now = if let ir::Need::Within(lo, hi) = needs[i] { (lo, hi) } else { FULL };
+            let (lo, hi) = (now.0.max(range.0), now.1.min(range.1));
+            if lo > hi {
+                return Err(Diag::new(e.span, format!("requires 里对 `{}` 的几条要求凑不到一起：没有哪个数都满足", name.name)).hint("这样的函数没法调用。看看大于、小于是不是写反了"));
+            }
+            needs[i] = ir::Need::Within(lo, hi);
+        }
+    }
+    let mut ensures = None;
+    if let Some(e) = &f.ensures {
+        if *ret != Ty::Int {
+            return Err(Diag::new(e.span, format!("ensures 现在只能写在交出 Int 的函数上，这个函数交出的是 {ret}")).hint("ensures 说的是交出来的数在什么范围里，比如 ensures result >= 0 && result <= 64。用不上就去掉"));
+        }
+        if let Some(p) = f.params.iter().find(|p| p.name.name == "result") {
+            return Err(Diag::new(p.name.span, "写了 ensures 的函数，参数不能叫 result").hint("ensures 里的 result 指的是函数交出来的值。给参数换个名字"));
+        }
+        let mut found = Vec::new();
+        conditions(e, "ensures", "result", &mut found)?;
+        let (mut lo, mut hi) = FULL;
+        for (name, range) in found {
+            if name.name != "result" {
+                return Err(Diag::new(name.span, format!("ensures 里只能提 result（函数交出来的值），这里是 `{}`", name.name)).hint("结果和参数之间的关系现在还写不了。只写结果自己的范围：ensures result >= 0 && result <= 64"));
+            }
+            (lo, hi) = (lo.max(range.0), hi.min(range.1));
+        }
+        if lo > hi {
+            return Err(Diag::new(e.span, "ensures 里的几条凑不到一起：没有哪个数都满足").hint("看看大于、小于是不是写反了"));
+        }
+        ensures = Some(ir::Promise { lo, hi, at: at(e.span) });
+    }
+    Ok(Some(ir::FnContract { needs, ensures }))
+}
+
+/// 契约里的条件：`名字 比较 数字`（或者反过来写），用 `&&` 连起来。每一条给出那个名字被限制在什么范围里（两头都含）。
+/// 一条条件最多套到语法树的深度上限那么深，解析时已经卡过。
+fn conditions<'a>(e: &'a ast::Expr, word: &str, example: &str, out: &mut Vec<(&'a ast::Ident, (i64, i64))>) -> R<()> {
+    let shape = || Diag::new(e.span, format!("{word} 里现在只能写“名字和数字比大小”，用 && 连起来")).hint(format!("比如 {word} {example} >= 0 && {example} <= 64。||、!=、两个名字之间的关系、算术、函数调用都还不能写"));
+    let name = |e: &'a ast::Expr| match &e.kind {
+        ExprKind::Path(segs) if segs.len() == 1 && !upper(&segs[0].name) => Some(&segs[0]),
+        _ => None,
+    };
+    let number = |e: &ast::Expr| match &e.kind {
+        ExprKind::Int(n) => int(*n, false, e.span).map(Some),
+        ExprKind::Unary { op: UnOp::Neg, expr } => match expr.kind {
+            ExprKind::Int(n) => int(n, true, e.span).map(Some),
+            _ => Ok(None),
+        },
+        _ => Ok(None),
+    };
+    let ExprKind::Binary { op, lhs, rhs } = &e.kind else { return Err(shape()) };
+    if *op == BinOp::And {
+        conditions(lhs, word, example, out)?;
+        return conditions(rhs, word, example, out);
+    }
+    // 统一成“名字 op 数字”：数字在左边时把比较反过来，3 < n 就是 n > 3。
+    let (who, c, op) = match (name(lhs), number(rhs)?, name(rhs), number(lhs)?) {
+        (Some(who), Some(c), _, _) => (who, c, *op),
+        (_, _, Some(who), Some(c)) => {
+            let flipped = match op {
+                BinOp::Lt => BinOp::Gt,
+                BinOp::Le => BinOp::Ge,
+                BinOp::Gt => BinOp::Lt,
+                BinOp::Ge => BinOp::Le,
+                other => *other,
+            };
+            (who, c, flipped)
+        }
+        _ => return Err(shape()),
+    };
+    let range = match op {
+        BinOp::Lt => c.checked_sub(1).map(|hi| (i64::MIN, hi)),
+        BinOp::Le => Some((i64::MIN, c)),
+        BinOp::Gt => c.checked_add(1).map(|lo| (lo, i64::MAX)),
+        BinOp::Ge => Some((c, i64::MAX)),
+        BinOp::Eq => Some((c, c)),
+        _ => return Err(shape()),
+    };
+    match range {
+        None => Err(Diag::new(e.span, "这一条永远不成立：没有这样的 Int").hint("Int 是 64 位有符号整数。看看大于、小于是不是写反了")),
+        Some((i64::MIN, i64::MAX)) => Err(Diag::new(e.span, "这一条什么都没有限制：任何 Int 都满足").hint("去掉这一条")),
+        Some(range) => {
+            out.push((who, range));
+            Ok(())
+        }
+    }
 }
 
 /// 把查完的函数接到程序上：排好先后（被调用的在前），变量和函数的编号改成整个程序里的。
@@ -300,7 +428,7 @@ fn link(mut program: ir::Program, units: Vec<Unit>, calls: Vec<(usize, Span)>, s
         let sig = &sigs[k];
         let mut body = unit.body;
         renumber_block(&mut body, program.locals.len() as LocalId, &index);
-        program.funcs.push(ir::Function { name: sig.title(), at: at(sig.span), locals: unit.locals.len() as u32, params: sig.params.len() as u32, ret: sig.ret.clone(), body });
+        program.funcs.push(ir::Function { name: sig.title(), at: at(sig.span), locals: unit.locals.len() as u32, params: sig.params.len() as u32, ret: sig.ret.clone(), contract: sig.contract.clone(), body });
         program.locals.extend(unit.locals);
     }
     match expand::check(&program) {
@@ -512,6 +640,8 @@ struct Sig {
     span: Span,
     params: Vec<(String, Ty)>,
     ret: Ty,
+    /// 它自己的契约，写了才有。
+    contract: Option<ir::FnContract>,
 }
 
 impl Sig {

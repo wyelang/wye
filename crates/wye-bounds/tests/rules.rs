@@ -150,6 +150,158 @@ fn text_returned_out_of_a_loop_remembers_where_it_was_cut_from() {
     }
 }
 
+/// 带契约的函数只核对一次：参数只知道契约里写的，账按契约里最坏的情况算，和这一次给的是什么无关。
+#[test]
+fn a_function_with_a_contract_is_measured_once_against_the_contract() {
+    let steps = |fns: &str, body: &str| with_fns(fns, "", body).unwrap_or_else(|d| panic!("{body}\n{}", d.msg)).steps;
+    // 函数体里没有跟着参数走的东西：和不带契约时一样。语句 1 + if 1 + 比较 1 + 调用 1 + 参数 1 + 函数体 3 + 数字 1；结论 1。
+    assert_eq!(steps("fn twice(n: Int) -> Int requires n >= 0 && n <= 100 { n + n }", &format!("if twice(1) > 0 {{ }} {PASS}")), 9 + 1);
+
+    // 圈数跟着参数走：函数体是 7 + 6n（见上面那条测试），n 按 requires 里最大的 10 算——给 3 还是给 10 都是这个数。
+    let count = "fn count(n: Int) -> Int requires n >= 0 && n <= 10 { let mut s = 0; for _ in 0..n { s += 1; } s }";
+    assert_eq!(steps(count, &format!("if count(3) > 0 {{ }} {PASS}")), 6 + 7 + 6 * 10 + 1);
+    assert_eq!(steps(count, &format!("if count(10) > 0 {{ }} {PASS}")), 6 + 7 + 6 * 10 + 1);
+    assert_eq!(steps(count, &format!("if count(3) > 0 && count(10) > 0 {{ }} {PASS}")), 3 + 2 * (4 + 7 + 6 * 10) + 1);
+
+    // 给的参数不在要求的范围里：错报在那个参数上，不是报在函数里。
+    let body = format!("if count(11) > 0 {{ }} {PASS}");
+    let d = with_fns(count, "", &body).unwrap_err();
+    assert_eq!(d.msg, "函数 `count` 要求参数 `n` 是 0 到 10 之间的数，这里给的可能是 11");
+    let text = format!("{count} {}", program("", &body));
+    assert_eq!((d.span.start as usize, d.via), (text.find("11)").unwrap(), None));
+    // 文件里读出来的数什么都可能；调用之前限住就行了。
+    let d = with_fns(count, READS, &format!("{READ} {NUM} if count(n) > 0 {{ }} {PASS}")).unwrap_err();
+    assert_eq!(d.msg, "函数 `count` 要求参数 `n` 是 0 到 10 之间的数，这里给的可能是任何数");
+    assert!(d.hint.as_deref().unwrap().contains("if x >= 0 && x <= 10 {"), "{:?}", d.hint);
+    assert!(with_fns(count, READS, &format!("{READ} {NUM} if n < 0 || n > 10 {{ return Finding::skipped(\"太大\"); }} if count(n) > 0 {{ }} {PASS}")).is_ok());
+    // 只限了一头的，另一头照样什么都可能。
+    let d = with_fns("fn small(n: Int) -> Int requires n <= 10 { if n > 3 { return 3; } 0 }", READS, &format!("{READ} {NUM} if n < 0 {{ return Finding::pass(); }} if small(n) > 0 {{ }} {PASS}")).unwrap_err();
+    assert_eq!(d.msg, "函数 `small` 要求参数 `n` 是不超过 10 的数，这里给的可能是不小于 0 的数");
+
+    // 函数里的错报在函数里，没有“是哪一次调用”：它是单独核对的。同样的写法不带契约时是通的（那时 n 是 3）。
+    let open = "fn count(n: Int) -> Int ensures result >= 0 { let mut s = 0; for _ in 0..n { s += 1; } s }";
+    let body = format!("if count(3) > 0 {{ }} {PASS}");
+    let d = with_fns(open, "", &body).unwrap_err();
+    assert!(d.msg.contains("算不出来") && d.hint.as_deref().unwrap().contains("函数 `count` 带着契约，是单独核对的"), "{} / {:?}", d.msg, d.hint);
+    assert_eq!((d.span.start as usize, d.via), (open.find("n {").unwrap(), None));
+    assert!(with_fns(&open.replace(" ensures result >= 0", ""), "", &body).is_ok());
+
+    // 带契约的函数里调用不带契约的：那一个还是照这一次给的参数走，错在它里面时带着是哪一次调用。
+    let share = "fn share(total: Int, parts: Int) -> Int { total / parts }";
+    let half = "fn half(n: Int) -> Int requires n >= 0 && n <= 9 { share(100, n) }";
+    let d = with_fns(&format!("{share} {half}"), "", &format!("if half(3) > 0 {{ }} {PASS}")).unwrap_err();
+    assert!(d.msg.contains("除数可能是 0"), "{}", d.msg);
+    assert_eq!(d.via.map(|call| call.start as usize), Some(share.len() + 1 + half.find("share(100, n)").unwrap()));
+    assert!(with_fns(&format!("{share} {}", half.replace("n >= 0", "n >= 1")), "", &format!("if half(3) > 0 {{ }} {PASS}")).is_ok());
+}
+
+/// 带契约的函数核对一次，每处调用只是查一下账：三十个函数、每个把前一个调用两次，
+/// 不带契约时展开以后有四十亿个表达式（类型那一层就拒了），带着契约一眨眼算完。步数照样是那么多。
+#[test]
+fn a_function_with_a_contract_is_not_walked_again_at_each_call() {
+    let fns: String = (1..=30).map(|k| format!("fn f{k}() -> Int ensures result >= 1 {{ f{}() + f{}() }} ", k - 1, k - 1)).collect();
+    let fns = format!("fn f0() -> Int ensures result == 1 {{ 1 }} {fns}");
+    let began = std::time::Instant::now();
+    let measured = with_fns(&fns, "", &format!("if f30() == 0 {{ }} {PASS}")).unwrap_or_else(|d| panic!("{}", d.msg));
+    // f0 的函数体 1 步；f(k) 的是“加”1 步、两次调用各 1 步、两份 f(k-1)：4 × 2^k - 3。
+    // 程序体：语句 1 + if 1 + 比较 1 + 调用 1 + 函数体 + 数字 1；结论 1。
+    assert_eq!(measured.steps, 6 + (4 * (1u64 << 30) - 3));
+    assert!(began.elapsed() < std::time::Duration::from_secs(5), "{:?}", began.elapsed());
+    // 交出来的数也是一层一层查出来的：f30 交出 2^30，说它不到这个数就被拒。
+    let d = with_fns(&fns.replace("fn f30() -> Int ensures result >= 1", "fn f30() -> Int ensures result <= 1073741823"), "", &format!("if f30() == 0 {{ }} {PASS}")).unwrap_err();
+    assert_eq!(d.msg, "函数 `f30` 交出来的可能是 1073741824，ensures 保证的却是不超过 1073741823 的数");
+}
+
+/// `ensures` 是核对过的保证：算出来的范围要落在它里面。调用的地方用的是算出来的范围，不是写的那个。
+#[test]
+fn what_a_function_promises_is_checked_against_what_it_computes() {
+    let clamp = |ensures: &str| format!("fn clamp(n: Int) -> Int {ensures} {{ if n < 0 {{ return 0; }} if n > 100 {{ return 100; }} n }}");
+    let looped = |fns: &str, top: &str| with_fns(fns, READS, &format!("{READ} {NUM} if clamp(n) == 0 {{ }} for i in 0..{top} {{ if i > 5 {{ {HIT} }} }} {PASS}")).unwrap_or_else(|d| panic!("{top}\n{}", d.msg)).steps;
+    // 和不带契约时同一个数（见 `a_function_is_measured_where_it_is_called`）：函数体 17 步，交出来的是 0 到 100。
+    // 保证写得正好、写得宽，都是这个数：圈数照算出来的 100，不照写着的 1000。
+    for ensures in ["ensures result >= 0 && result <= 100", "ensures result >= 0 && result <= 1000", "ensures result <= 100", "ensures -5 < result"] {
+        assert_eq!(looped(&clamp(ensures), "clamp(n)") - looped(&clamp(ensures), "100"), 1 + 1 + 17 - 1, "{ensures}");
+    }
+    // 保证写窄了：错报在 ensures 上，改法里是算得出来的那个范围。
+    let narrow = clamp("ensures result >= 0 && result <= 50");
+    let d = with_fns(&narrow, "", &format!("if clamp(7) == 0 {{ }} {PASS}")).unwrap_err();
+    assert_eq!(d.msg, "函数 `clamp` 交出来的可能是 0 到 100 之间的数，ensures 保证的却是 0 到 50 之间的数");
+    assert!(d.hint.as_deref().unwrap().contains("ensures result >= 0 && result <= 100"), "{:?}", d.hint);
+    assert_eq!((d.span.start as usize, d.via), (narrow.find("result >= 0").unwrap(), None));
+    // 交出来的数什么都可能：没有范围可以保证。
+    let d = with_fns("fn same(n: Int) -> Int ensures result >= 0 { n }", "", &format!("if same(7) == 0 {{ }} {PASS}")).unwrap_err();
+    assert_eq!(d.msg, "函数 `same` 交出来的可能是任何数，ensures 保证的却是不小于 0 的数");
+
+    // 带契约的函数交出来的范围是对它收的所有参数说的，不随这一次给的参数变窄：
+    // twice 收 0 到 100，交出来的就是 0 到 200——哪怕这一次给的不超过 50。所以套两层过不了它自己的 requires。
+    let twice = "fn twice(n: Int) -> Int requires n >= 0 && n <= 100 { n + n }";
+    let four = "fn four(n: Int) -> Int requires n >= 0 && n <= 50 { twice(twice(n)) }";
+    let d = with_fns(&format!("{twice} {four}"), "", &format!("if four(1) > 0 {{ }} {PASS}")).unwrap_err();
+    assert_eq!(d.msg, "函数 `twice` 要求参数 `n` 是 0 到 100 之间的数，这里给的可能是 0 到 200 之间的数");
+    assert_eq!((d.span.start as usize, d.via), (twice.len() + 1 + four.find("twice(n))").unwrap(), None));
+    // twice 不带契约的话，每一次照给的参数算：0 到 50、0 到 100、0 到 200。four 的函数体 9 步，和上面那条测试里一样。
+    let open = "fn twice(n: Int) -> Int { n + n }";
+    let kept = four.replace("{ twice", "ensures result >= 0 && result <= 200 { twice");
+    assert_eq!(with_fns(&format!("{open} {kept}"), "", &format!("if four(1) > 0 {{ }} {PASS}")).unwrap().steps, 6 + 9 + 1);
+    assert!(with_fns(&format!("{open} {}", kept.replace("<= 200", "<= 199")), "", &format!("if four(1) > 0 {{ }} {PASS}")).is_err());
+}
+
+/// 带契约的函数收的文字：函数里按“这个参数的长度”记的账，到调用的地方换成这一次给的那段文字——
+/// 所以一行一行交进去，账还是摊在整个文件上，和不带契约时一个数都不差。参数上的 `max` 只管“最长收多长”。
+#[test]
+fn a_contracted_function_is_charged_by_the_text_it_is_given() {
+    // 和 `a_line_handed_to_a_function_is_still_paid_for_once` 同一个程序，参数上多了 max。
+    let weak = "fn weak(line: Str max 1M) -> Bool { let line = line.trim(); line.starts_with(\"PasswordAuthentication\") && line.ends_with(\"yes\") }";
+    let body = |max: &str| {
+        format!(
+            "let Ok(text) = fs::read(\"/etc/x\", max: {max}) else {{ return Finding::skipped(\"读不到文件\"); }};
+             for line in text.lines() {{
+                 if weak(line) {{ return Finding::hit(\"sshd 允许密码登录\"); }}
+             }}
+             {PASS}"
+        )
+    };
+    for (max, m) in [("1K", 1u64 << 10), ("64K", 64 << 10), ("1M", 1 << 20)] {
+        assert_eq!(with_fns(weak, READS, &body(max)).unwrap(), Measured { steps: from_grains(6612 + 1499 * m), bytes: m }, "{max}");
+    }
+    // 给的文字可能比参数上写的长：拒，错报在那个参数上。
+    let short = weak.replace("max 1M", "max 4K");
+    assert!(with_fns(&short, READS, &body("4K")).is_ok());
+    let d = with_fns(&short, READS, &body("64K")).unwrap_err();
+    assert_eq!(d.msg, "函数 `weak` 的参数 `line` 最长 4 KB，这里给的文字可能有 64 KB");
+    let text = format!("{short} {}", program(READS, &body("64K")));
+    assert_eq!((d.span.start as usize, d.via), (text.find("weak(line)").unwrap() + 5, None));
+
+    // 交出来的文字还记得是从哪个参数里切出来的：到了调用的地方，就是从这一次给的那一行里切出来的。
+    // 和 `text_returned_out_of_a_loop_remembers_where_it_was_cut_from` 同一个数。
+    let first = "fn first(line: Str max 1M) -> Option<Str> { for word in line.split(\" \") { if !word.is_empty() { return Some(word); } } None }";
+    for (max, m) in [("1K", 1u64 << 10), ("64K", 64 << 10), ("1M", 1 << 20)] {
+        let body = format!(
+            "let Ok(text) = fs::read(\"/etc/x\", max: {max}) else {{ return Finding::skipped(\"读不到文件\"); }};
+             for line in text.lines() {{
+                 match first(line) {{
+                     Some(w) if w == \"root\" => return Finding::hit(\"有\"),
+                     _ => {{}}
+                 }}
+             }}
+             {PASS}"
+        );
+        assert_eq!(with_fns(first, READS, &body).unwrap(), Measured { steps: from_grains(7105 + 2631 * m), bytes: m }, "{max}");
+    }
+
+    let steps = |fns: &str, body: &str| with_fns(fns, "", body).unwrap_or_else(|d| panic!("{body}\n{}", d.msg)).steps;
+    // 给的是写在程序里的文字：按它实际的长度收（3 和 2 个字节），不按参数上写的 1K。和不带契约时同一个数。
+    assert_eq!(steps("fn same(a: Str max 1K, b: Str max 1K) -> Bool { a == b }", &format!("if same(\"abc\", \"de\") {{ }} {PASS}")), from_grains(8 * 64 + 63 + 5 + 64));
+    // 文字包在别的值里传进来（这里是 Option<Str>）就说不出它是哪一段了：按参数上写的最长长度收。
+    // 函数体：match 1 + 变量 1 + 三个模式节点 3 + 贵的那一支 3（比较、变量、字面量），外加比的时候扫的 63 + 1024 粒。
+    // 调用的地方：语句 1 + if 1 + 调用 1 + 参数 2（Some 和里面的字面量）；结论 1。
+    let empty = |max: &str| format!("fn empty(o: Option<Str>{max}) -> Bool {{ match o {{ Some(s) => s == \"\", None => true }} }}");
+    let body = format!("if empty(Some(\"abc\")) {{ }} {PASS}");
+    assert_eq!(steps(&empty(" max 1K"), &body), from_grains(5 * 64 + 8 * 64 + 63 + 1024 + 64));
+    // 不带契约时照这一次给的算：那段文字是 3 个字节。
+    assert_eq!(steps(&empty(""), &body), from_grains(5 * 64 + 8 * 64 + 63 + 3 + 64));
+}
+
 /// 探针的参数按它的 `max` 算，和一段读进来那么长的文字一样。
 #[test]
 fn a_probe_pays_for_the_longest_input() {

@@ -1,0 +1,13 @@
+// 期望 5:17 算不出来
+fn sum_to(n: Int) -> Int
+    ensures result >= 0
+{
+    for i in 0..n { if i > 3 { return 1; } }
+    0
+}
+check t() -> Finding reads "/etc/motd" budget steps 1000, bytes 64 total {
+    let Ok(text) = fs::read("/etc/motd", max: 64) else { return Finding::skipped("读不了"); };
+    let Some(n) = text.trim().parse_int() else { return Finding::skipped("不是数字"); };
+    if n < 0 || n > 9 { return Finding::skipped("太大"); }
+    if sum_to(n) > 10 { Finding::hit("太多") } else { Finding::pass() }
+}

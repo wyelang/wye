@@ -1,0 +1,42 @@
+// 模块 login_defs：读 /etc/login.defs 这种“名字 值”的设置文件用的两个函数。
+// 两个都带契约：参数最多是什么样、交出来的数在什么范围里，写在函数上。
+// 带契约的函数只核对一次，不用等到有人调用：单独 wye check 这个文件，就知道它们各自最多花多少步。
+
+// 一行里用空格或 Tab 隔开的第 n 段（从 0 数起）；连着几个空白算一个。
+fn field(line: Str max 32K, n: Int) -> Option<Str>
+    requires n >= 0 && n <= 8
+{
+    let mut at = 0;
+    for chunk in line.split(" ") {
+        for word in chunk.split("\t") {
+            if word.is_empty() {
+                continue;
+            }
+            if at == n {
+                return Some(word);
+            }
+            at += 1;
+        }
+    }
+    None
+}
+
+// “名字 天数”这一行里的天数：0 到 99999，写得更大的当 99999（login.defs 里 99999 就是不过期）。
+// 没有第二段、不是数字、是负数，都交出 -1。
+fn days(line: Str max 32K) -> Int
+    ensures result >= -1 && result <= 99999
+{
+    let Some(word) = field(line, 1) else {
+        return -1;
+    };
+    let Some(n) = word.parse_int() else {
+        return -1;
+    };
+    if n < 0 {
+        return -1;
+    }
+    if n > 99999 {
+        return 99999;
+    }
+    n
+}

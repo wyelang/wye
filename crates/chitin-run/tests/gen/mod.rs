@@ -207,10 +207,36 @@ impl Gen {
         }
         for k in 0..1 + self.rng.below(3) {
             let (ret, ret_text) = DATA[self.rng.below(DATA.len())];
-            let params: Vec<(String, T, &str)> = (0..self.rng.below(4)).map(|_| (self.fresh(), DATA[self.rng.below(DATA.len())])).map(|(v, (ty, text))| (v, ty, text)).collect();
+            // 带不带契约。带的话：有文字的参数写明最长多少，整数参数多半给个范围，交出整数的有时给个保证。
+            // 范围和长度大多给得宽（调用的地方给什么都行），少数给得窄——那样的程序两边都该拒。
+            let contracted = self.rng.chance(45);
+            // 每个参数：名字，类型，类型的写法（带着 max），是不是什么数都可能。
+            let mut params: Vec<(String, T, String, bool)> = Vec::new();
+            let mut requires: Vec<String> = Vec::new();
+            for _ in 0..self.rng.below(4) {
+                let (v, (ty, text)) = (self.fresh(), DATA[self.rng.below(DATA.len())]);
+                let (mut text, mut wild) = (text.to_string(), false);
+                if contracted && matches!(ty, T::Str | T::OptStr | T::OptPair | T::Pair) {
+                    text = format!("{text} max {}", self.rng.pick(&["1M", "1M", "1M", "4K", "4K", "4K", "2000", "2000", "200", "65", "1"]));
+                }
+                if contracted && ty == T::Int {
+                    if self.rng.chance(70) {
+                        let form = self.rng.pick(&["V >= -1000000000 && V <= 1000000000", "-1000000000 <= V && 1000000000 >= V", "V > -70000 && V < 70000", "V >= 0 && V <= 64", "V <= 100000", "V >= -3", "V == 7"]);
+                        requires.push(form.replace('V', &v));
+                    } else {
+                        // 没有要求的整数什么都可能：直接拿来算会被拒，所以少用。
+                        wild = true;
+                    }
+                }
+                params.push((v, ty, text, wild));
+            }
+            let mut contract = if requires.is_empty() { String::new() } else { format!(" requires {}", requires.join(" && ")) };
+            if contracted && ret == T::Int && self.rng.chance(50) {
+                contract += self.rng.pick(&[" ensures result >= -1000000000000 && result <= 1000000000000", " ensures result >= -1000000000000 && result <= 1000000000000", " ensures result >= -1000000000000 && result <= 1000000000000", " ensures -70000 < result && result < 70000", " ensures result >= 0 && result <= 100", " ensures result <= 5000"]);
+            }
             // 函数体里只看得到参数；和探针一样，最后交出一个值，`return` 也交这种值。
             self.probe = Some(ret);
-            params.iter().for_each(|(v, ty, _)| self.declare(v, *ty, false, false));
+            params.iter().for_each(|(v, ty, _, wild)| self.declare(v, *ty, false, *wild));
             let mut body = String::new();
             for _ in 0..self.rng.below(4) {
                 body += &self.stmt(2);
@@ -218,8 +244,8 @@ impl Gen {
             let last = self.finding();
             body += &self.close(0);
             self.probe = None;
-            let list: Vec<String> = params.iter().map(|(v, _, text)| format!("{v}: {text}")).collect();
-            out.push(format!("fn f{k}({}) -> {ret_text} {{ {body}{last} }} ", list.join(", ")));
+            let list: Vec<String> = params.iter().map(|(v, _, text, _)| format!("{v}: {text}")).collect();
+            out.push(format!("fn f{k}({}) -> {ret_text}{contract} {{ {body}{last} }} ", list.join(", ")));
             self.helpers.push(Helper { name: format!("f{k}"), params: params.iter().map(|p| p.1).collect(), ret, called: false });
         }
         out

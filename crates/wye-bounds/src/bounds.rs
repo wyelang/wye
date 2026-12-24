@@ -6,18 +6,23 @@
 //! 和前面几层一样，输入只有核心表示，而且整个过程是照着程序的结构算下来的，没有搜索、没有猜：
 //! 几丁将来要照同样的办法再算一遍。
 //!
-//! 函数没有单独的账：每个调用它的地方，都拿这一次给的参数把函数体重新走一遍（参数多长、在什么范围里，各处不一样）。
+//! 不带契约的函数没有单独的账：每个调用它的地方，都拿这一次给的参数把函数体重新走一遍（参数多长、在什么范围里，各处不一样）。
 //! 所以逐行处理的账照样摊得开——把一行文字传进函数，函数里按它的长度记的账，出了循环还是换成整个文件的长度。
+//!
+//! 带契约的函数单独核对一次（[`Summary`]）：参数只知道契约里写的——`Int` 在 `requires` 的范围里，文字不超过 `max`。
+//! 得到的是一笔账（固定多少，加上每个文字参数每字节多少）和交出来的值的样子。调用它的地方核对这一次给的参数满足契约，
+//! 把那笔账套到这一次的参数上，不再走函数体。账按“参数的长度”留着，所以把一行文字传进去，出了循环照样摊得开。
 //!
 //! 会停，靠的是三件事：语法里没有 `while`，函数不能调用自己（S1、S9）；每个 `for` 遍历的东西都有上界（这里核对）；
 //! 标准库里没有不会停的函数。不崩溃，靠的是：没有下标和 `unwrap`（S1、S2）；
 //! 除数不会是 0、算术不会溢出（这里核对）。
 
 use wye_core::cost::{GRAIN, MAX_FILES, MAX_FILE_NAME, MAX_LISTENERS, MAX_MODE, MAX_NAME, MAX_PID, MAX_PORT, MAX_PROCS, SYSTEM};
-use wye_core::ir::{At, BinOp, Block, Expr, ExprKind, Iter, LocalId, Pat, Program, Stmt, UnOp};
+use wye_core::ir::{At, BinOp, Block, Expr, ExprKind, FnContract, Function, Iter, LocalId, Need, Pat, Program, Stmt, UnOp};
 use wye_core::stdlib::{Field, Func, Variant};
 use wye_core::ty::Ty;
 use wye_core::walk;
+use wye_perms::card::size;
 use wye_syntax::{Diag, Span};
 
 use crate::form::Cost;
@@ -49,17 +54,18 @@ pub fn measure(program: &Program) -> R<Measured> {
 
 pub fn measure_on_this_stack(program: &Program) -> R<Measured> {
     let longest = longest(program);
+    let summaries = summaries(program)?;
     // 可变的整数变量先当作“什么值都可能”预跑几遍，只为了收集它们实际被赋过哪些值（预跑不报错）。
     // 每一遍的结果都是可靠的（只会说宽，不会说窄）；后一遍在前一遍的基础上算，
     // 能把“由别的计数器累加出来的计数器”也收窄。遍数是固定的，不是跑到不变为止。
     let mut ranges = vec![Range::FULL; program.locals.len()];
     for _ in 0..PASSES {
-        let mut cx = Cx::new(program, longest, ranges, true);
+        let mut cx = Cx::new(program, longest, ranges, true, &summaries);
         cx.params();
         let _ = cx.block(&program.body);
         ranges = cx.ranges();
     }
-    let mut cx = Cx::new(program, longest, ranges, false);
+    let mut cx = Cx::new(program, longest, ranges, false, &summaries);
     cx.params();
     let (_, mut cost) = cx.block(&program.body)?;
     // 走到这里账里不该再有变量；万一有，按最长的文字算。
@@ -70,6 +76,32 @@ pub fn measure_on_this_stack(program: &Program) -> R<Measured> {
         (Ok(steps), Ok(bytes)) if cost.fixed < u128::MAX && cx.bytes < u128::MAX => Ok(Measured { steps, bytes }),
         _ => Err(Diag::new(span(program.at), "最坏情况下要花的步数或内存太大，算不出来").hint("把循环的圈数、读取的 max: 调小；循环套循环时，圈数是乘起来的")),
     }
+}
+
+/// 带契约的函数各自单独核对一遍，不看程序体：给出每一个的名字，和照契约里最坏的情况
+/// （整数取遍 `requires` 的范围，每段文字都顶到 `max`）调用一次最多多少步。不带契约的不在里面——它们要看调用的地方。
+/// 模块没有程序体，单独检查它的时候用这个。在自己开的栈上跑。
+pub fn functions(program: &Program) -> R<Vec<(String, u64)>> {
+    wye_syntax::stack::on_own_stack(|| functions_on_this_stack(program))
+}
+
+pub fn functions_on_this_stack(program: &Program) -> R<Vec<(String, u64)>> {
+    let done = summaries(program)?;
+    let mut out = Vec::new();
+    for (func, summary) in program.funcs.iter().zip(&done) {
+        let (Some(contract), Some(summary)) = (&func.contract, summary) else { continue };
+        let mut grains = summary.fixed;
+        for (per, need) in summary.per.iter().zip(&contract.needs) {
+            if let Need::Max(max) = need {
+                grains = grains.saturating_add(per.saturating_mul(u128::from(*max)));
+            }
+        }
+        match u64::try_from(grains.div_ceil(u128::from(GRAIN))) {
+            Ok(steps) if grains < u128::MAX => out.push((func.name.clone(), steps)),
+            _ => return Err(Diag::new(span(func.at), format!("函数 `{}` 最坏情况下要花的步数太大，算不出来", func.name)).hint("把循环的圈数、参数上的 max 调小；循环套循环时，圈数是乘起来的")),
+        }
+    }
+    Ok(out)
 }
 
 /// 程序里任何一段文字都不会比这更长：文字只能来自读进来的文件、写在程序里的字面量、文件名、端口表和进程表里的名字，
@@ -89,6 +121,60 @@ fn longest(program: &Program) -> u64 {
         _ => {}
     });
     longest
+}
+
+/// 带契约的函数核对一次以后，调用它的地方要用的东西。
+#[derive(Clone, Debug)]
+struct Summary {
+    /// 固定要花的粒数。
+    fixed: u128,
+    /// 每个参数一项：它那段文字每个字节另收多少粒。只有类型就是 `Str` 的参数可能不是 0。
+    per: Vec<u128>,
+    /// 交出来的值最多是什么样。里面的文字要是从某个参数里切出来的，`root` 就是那个参数的变量编号；别的都没有 `root`。
+    value: Abs,
+}
+
+/// 带契约的函数各核对一次。排在前面的先做：后面的函数调用它们时，用的就是这里得到的结果。
+/// 不带契约的那几项是 `None`。
+fn summaries(program: &Program) -> R<Vec<Option<Summary>>> {
+    // 每个函数里（连同它一路调用下去的）写着的最长的一段文字。
+    let mut written: Vec<u64> = Vec::with_capacity(program.funcs.len());
+    for func in &program.funcs {
+        let mut most = 0;
+        walk::exprs_in(&func.body, &mut |e| match &e.kind {
+            ExprKind::Str(s) => most = most.max(s.len() as u64),
+            ExprKind::Invoke(k, _) => most = most.max(written.get(*k as usize).copied().unwrap_or(0)),
+            _ => {}
+        });
+        written.push(most);
+    }
+    let mut done: Vec<Option<Summary>> = Vec::with_capacity(program.funcs.len());
+    for (k, func) in program.funcs.iter().enumerate() {
+        let summary = match &func.contract {
+            Some(contract) => {
+                // 这个函数里任何一段文字都不会比这更长：文字只能来自参数和写在函数里的字面量，而且只能切短
+                // （函数碰不了系统，读不进别的文字——权限那一层在这之前核对过）。
+                let longest = contract.needs.iter().fold(written[k], |most, need| if let Need::Max(max) = need { most.max(*max) } else { most });
+                // 和整个程序一样：先预跑几遍收集可变整数的范围，再正式走一遍。
+                let mut ranges = vec![Range::FULL; program.locals.len()];
+                for _ in 0..PASSES {
+                    let mut cx = Cx::new(program, longest, ranges, true, &done);
+                    let _ = cx.alone(k, contract);
+                    ranges = cx.ranges();
+                }
+                let alone = Cx::new(program, longest, ranges, false, &done).alone(k, contract);
+                Some(alone.map_err(|mut diag| {
+                    // 同样的写法，不带契约时可能是通的（那时照调用的地方给的参数来算）：说清楚差在哪里。
+                    let note = format!("函数 `{}` 带着契约，是单独核对的：参数只知道 max 和 requires 里写的，不看调用的地方给了什么", func.name);
+                    diag.hint = Some(diag.hint.map_or(note.clone(), |hint| format!("{hint}。{note}")));
+                    diag
+                })?)
+            }
+            None => None,
+        };
+        done.push(summary);
+    }
+    Ok(done)
 }
 
 fn span(at: At) -> Span {
@@ -129,12 +215,97 @@ struct Cx<'a> {
     starts: Vec<LocalId>,
     /// 正在走的每一层函数调用一项：它里面的 `return` 到现在为止交出过什么样的值。
     returned: Vec<Option<Abs>>,
+    /// 已经核对过的带契约的函数。
+    summaries: &'a [Option<Summary>],
 }
 
 impl<'a> Cx<'a> {
-    fn new(program: &'a Program, longest: u64, ranges: Vec<Range>, quiet: bool) -> Cx<'a> {
+    fn new(program: &'a Program, longest: u64, ranges: Vec<Range>, quiet: bool, summaries: &'a [Option<Summary>]) -> Cx<'a> {
         let n = program.locals.len();
-        Cx { program, quiet, longest, vals: vec![None; n], ranges, seen: vec![Seen::default(); n], root_max: vec![0; n], roots: Vec::new(), undo: Vec::new(), times: 1, bytes: 0, starts: program.starts().unwrap_or_default(), returned: Vec::new() }
+        Cx { program, quiet, longest, vals: vec![None; n], ranges, seen: vec![Seen::default(); n], root_max: vec![0; n], roots: Vec::new(), undo: Vec::new(), times: 1, bytes: 0, starts: program.starts().unwrap_or_default(), returned: Vec::new(), summaries }
+    }
+
+    /// 单独核对第 `k` 个函数（它带契约）：参数只知道契约里写的，别的什么都不假设。
+    fn alone(&mut self, k: usize, contract: &FnContract) -> R<Summary> {
+        let program = self.program;
+        let (Some(func), Some(start)) = (program.funcs.get(k), self.starts.get(k).copied()) else { return Ok(Summary { fixed: 0, per: Vec::new(), value: Abs::Plain }) };
+        let params = start..start.saturating_add(func.params);
+        for (id, need) in params.clone().zip(contract.needs.iter().chain(std::iter::repeat(&Need::Any))) {
+            let Some(local) = program.locals.get(id as usize) else { continue };
+            let mut abs = self.top(&local.ty);
+            match need {
+                Need::Within(lo, hi) if local.ty == Ty::Int => abs = Abs::Int(Range { lo: *lo, hi: *hi }),
+                Need::Max(max) => cap(&mut abs, *max),
+                Need::Within(..) | Need::Any => {}
+            }
+            // 类型就是 Str 的参数从这里起自己当根：函数里按它的长度记的账，留到调用的地方再换。
+            self.set(id, abs);
+        }
+        self.returned.push(None);
+        let body = self.block(&func.body);
+        let early = self.returned.pop().flatten();
+        let (tail, mut cost) = body?;
+        let mut abs = match early {
+            Some(early) => join(tail, early).unwrap_or_else(|| self.top(&func.ret)),
+            None => tail,
+        };
+        let per: Vec<u128> = params.clone().map(|id| cost.take(id)).collect();
+        // 账里不该再有别的变量；万一有，按它的上限算。
+        let left: Vec<LocalId> = cost.per.keys().copied().collect();
+        cost.settle(&left, &self.root_max);
+        // 交出来的值里只留“是从哪个参数里切出来的”：函数自己别的变量都不在了。
+        strip_if(&mut abs, &|r| !params.contains(&r));
+        if let (Some(promise), Abs::Int(got)) = (&contract.ensures, &abs) {
+            if got.lo < promise.lo || got.hi > promise.hi {
+                let hint = match condition("result", *got) {
+                    Some(fits) => format!("算得出来的是：ensures {fits}。把保证放宽到这个范围；或者在函数里把结果限制住再交出去"),
+                    None => "这个结果什么数都可能，没有范围可以保证。去掉 ensures；或者在函数里先用 if 把它限制住再交出去".to_string(),
+                };
+                self.fail(promise.at, &format!("函数 `{}` 交出来的可能是{}，ensures 保证的却是{}", func.name, describe(*got), describe(Range { lo: promise.lo, hi: promise.hi })), &hint, ())?;
+            }
+        }
+        Ok(Summary { fixed: cost.fixed, per, value: abs })
+    }
+
+    /// 调用带契约的函数：核对这一次给的参数满足契约，再把它核对时得到的那笔账套到这一次的参数上。函数体不再走。
+    fn by_contract(&mut self, func: &Function, start: LocalId, contract: &FnContract, summary: &Summary, vals: &[Abs], args: &[Expr]) -> R<(Abs, Cost)> {
+        for (i, ((abs, need), arg)) in vals.iter().zip(&contract.needs).zip(args).enumerate() {
+            let param = self.program.locals.get(start as usize + i).map_or("", |l| l.name.as_str());
+            match (need, abs) {
+                (Need::Within(lo, hi), Abs::Int(got)) if got.lo < *lo || got.hi > *hi => {
+                    let want = Range { lo: *lo, hi: *hi };
+                    let fits = condition("x", want).unwrap_or_default();
+                    self.fail(arg.at, &format!("函数 `{}` 要求参数 `{param}` 是{}，这里给的可能是{}", func.name, describe(want), describe(*got)), &format!("调用之前先把要传的数限制住：if {fits} {{ … }}（x 是要传进去的那个数）。本来就该收更宽的范围的话，改函数上的 requires"), ())?;
+                }
+                (Need::Max(max), abs) => {
+                    if let Some(got) = widest(abs).filter(|got| got > max) {
+                        self.fail(arg.at, &format!("函数 `{}` 的参数 `{param}` 最长 {}，这里给的文字可能有 {}", func.name, size(*max), size(got)), "把函数参数上的 max 调大，或者把读取的 max: 调小。带契约的函数只核对一次，它的账是按参数上写的最长长度算的", ())?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut cost = Cost::fixed(summary.fixed);
+        for (abs, c) in vals.iter().zip(&summary.per) {
+            match abs {
+                // 给的文字是从调用方的某个变量里切出来的：账记在那个变量头上。不是的话，按它最长多少算。
+                Abs::Str(Text { root: Some(root), .. }) => cost.add_per(*root, *c),
+                Abs::Str(Text { root: None, max }) => cost.add_fixed(c.saturating_mul(u128::from(*max))),
+                // 这里不会有值：这次调用走不到。
+                _ => {}
+            }
+        }
+        // 交出来的文字要是从某个参数里切出来的：那就是从这一次给的那段文字里切出来的，不会比它长。
+        let params = start..start.saturating_add(func.params);
+        let mut abs = summary.value.clone();
+        texts(&mut abs, &mut |t| {
+            let given = t.root.filter(|r| params.contains(r)).and_then(|r| vals.get((r - start) as usize));
+            *t = match given {
+                Some(Abs::Str(given)) => Text { root: given.root, max: t.max.min(given.max) },
+                _ => Text { root: None, max: t.max },
+            };
+        });
+        Ok((abs, cost))
     }
 
     /// 探针的参数：一开始就有值，最长多少写在参数上。
@@ -623,6 +794,12 @@ impl<'a> Cx<'a> {
         let (vals, mut cost) = self.all(args)?;
         let program = self.program;
         let (Some(func), Some(start)) = (program.funcs.get(k as usize), self.starts.get(k as usize).copied()) else { return Ok((self.top(&e.ty), cost)) };
+        let summaries = self.summaries;
+        if let (Some(contract), Some(Some(summary))) = (&func.contract, summaries.get(k as usize)) {
+            let (abs, inside) = self.by_contract(func, start, contract, summary, &vals, args)?;
+            cost.add(&inside);
+            return Ok((abs, cost));
+        }
         let mark = self.roots.len();
         // 参数拿到值。传进来的文字要是从调用方的某个变量里切出来的，账还是记在那个变量头上；不是的话，参数自己当根。
         for (i, abs) in vals.into_iter().take(func.params as usize).enumerate() {
@@ -830,6 +1007,60 @@ impl<'a> Cx<'a> {
 
 const OVERFLOW: &str = "这里可能算出超出 Int 范围的数";
 const OVERFLOW_HINT: &str = "Int 是 64 位整数，算术不能溢出。从文件里解析出来的数字可以任意大：先用 if 把它限制在一个范围里再算，比如 if n >= 0 && n < 1_000_000 { … }。可变的变量只有 += 和 -= 这样的累加算得出范围，别的算法请把结果放进一个新的 let 变量";
+
+/// 一个范围念出来。
+fn describe(r: Range) -> String {
+    match (r.lo, r.hi) {
+        (i64::MIN, i64::MAX) => "任何数".to_string(),
+        (i64::MIN, hi) => format!("不超过 {hi} 的数"),
+        (lo, i64::MAX) => format!("不小于 {lo} 的数"),
+        (lo, hi) if lo == hi => format!(" {lo}"),
+        (lo, hi) => format!(" {lo} 到 {hi} 之间的数"),
+    }
+}
+
+/// “`name` 在这个范围里”写成程序里的条件。什么都没限制就写不出来。
+fn condition(name: &str, r: Range) -> Option<String> {
+    match (r.lo, r.hi) {
+        (i64::MIN, i64::MAX) => None,
+        (i64::MIN, hi) => Some(format!("{name} <= {hi}")),
+        (lo, i64::MAX) => Some(format!("{name} >= {lo}")),
+        (lo, hi) if lo == hi => Some(format!("{name} == {lo}")),
+        (lo, hi) => Some(format!("{name} >= {lo} && {name} <= {hi}")),
+    }
+}
+
+/// 对值里的每一段文字做一件事。
+fn texts(abs: &mut Abs, f: &mut dyn FnMut(&mut Text)) {
+    match abs {
+        Abs::Nothing | Abs::Plain | Abs::Int(_) => {}
+        Abs::Str(t) => f(t),
+        Abs::Opt(x) => texts(x, f),
+        Abs::Res(x, e) => {
+            texts(x, f);
+            texts(e, f);
+        }
+        Abs::Tuple(items) => items.iter_mut().for_each(|i| texts(i, f)),
+        Abs::Seq(x, count) => {
+            texts(x, f);
+            if let Some(t) = &mut count.text {
+                f(t);
+            }
+        }
+    }
+}
+
+/// 值里的每一段文字都不超过 `max` 字节。
+fn cap(abs: &mut Abs, max: u64) {
+    texts(abs, &mut |t| t.max = t.max.min(max));
+}
+
+/// 值里最长的那段文字最长多少；里面没有文字就是 `None`。
+fn widest(abs: &Abs) -> Option<u64> {
+    let mut most = None;
+    texts(&mut abs.clone(), &mut |t| most = Some(most.map_or(t.max, |m: u64| m.max(t.max))));
+    most
+}
 
 /// `c op x` 改写成 `x op' c`。
 fn flip(op: BinOp) -> BinOp {

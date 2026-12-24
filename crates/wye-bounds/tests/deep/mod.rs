@@ -1,4 +1,4 @@
-//! 嵌套到上限的程序，21 种写法。前端和几丁、解释器的栈测试共用。
+//! 嵌套到上限的程序，22 种写法。前端和几丁、解释器的栈测试共用。
 
 const PASS: &str = "Finding::pass()";
 
@@ -9,9 +9,11 @@ pub fn shape(name: &str, n: usize) -> String {
     let body = match name {
         // n 个函数一个调用一个，每个里面都套着几层：语法上不深，把调用展开以后却一直深到程序包的上限。
         // 预算那一层、几丁、解释器都要顺着调用一路走进去。函数写在 check 的后面。
-        "fn" => {
+        // "contract" 是同一串函数，最上面那个带着契约：它是单独核对的，那一遍要顺着下面不带契约的一路走进去。
+        "fn" | "contract" => {
             let (open, close) = ("(match !(1 > 0) { _ => { if true { 0 } else { -(".repeat(INSIDE), ") } } })".repeat(INSIDE));
-            let funcs: String = (0..n).map(|k| format!(" fn f{k}() -> Int {{ {open}{}{close} }}", if k == 0 { "1".to_string() } else { format!("f{}()", k - 1) })).collect();
+            let ensures = |k: usize| if name == "contract" && k + 1 == n { " ensures result >= -1 && result <= 1" } else { "" };
+            let funcs: String = (0..n).map(|k| format!(" fn f{k}() -> Int{} {{ {open}{}{close} }}", ensures(k), if k == 0 { "1".to_string() } else { format!("f{}()", k - 1) })).collect();
             return format!("check t() -> Finding budget steps 100_000 total {{ if f{}() > 0 {{ }} {PASS} }}{funcs}", n - 1);
         }
         "paren" => format!("let a = {}1{}; if a > 0 {{ }} {PASS}", "(".repeat(n), ")".repeat(n)),
@@ -50,7 +52,7 @@ pub fn shape(name: &str, n: usize) -> String {
     format!("check t() -> Finding {grants}budget steps 100_000 total {{ {body} }}")
 }
 
-pub const SHAPES: [&str; 21] = ["fn", "lets", "paren", "block", "not", "chain", "sum", "type", "some", "gap", "tuple", "if", "ifelse", "match", "for", "letelse", "mixed", "call", "lines", "cond", "narrow"];
+pub const SHAPES: [&str; 22] = ["fn", "contract", "lets", "paren", "block", "not", "chain", "sum", "type", "some", "gap", "tuple", "if", "ifelse", "match", "for", "letelse", "mixed", "call", "lines", "cond", "narrow"];
 
 /// 这种形状最深能写到几层（再深就被“太深了”拒掉）。
 pub fn deepest(name: &str) -> usize {
@@ -60,7 +62,7 @@ pub fn deepest(name: &str) -> usize {
         return wye_core::ty::MAX_TY_DEPTH - 1;
     }
     // 这一种是被“展开以后套得太深”拦住的：最多能写几个函数。
-    if name == "fn" {
+    if name == "fn" || name == "contract" {
         let why = |n: usize| wye_types::check_source(&shape(name, n)).err().map(|d| d.msg).filter(|m| m.contains("太深"));
         let deepest = (1..30).rev().find(|&n| why(n).is_none()).unwrap();
         assert!(why(deepest + 1).is_some_and(|m| m.contains("展开以后套得太深")) && deepest >= 4, "{name}: {deepest}");

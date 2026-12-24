@@ -64,6 +64,9 @@ struct Tally {
     admitted: u32,
     /// 放行的里面，自己定义了函数的。
     with_functions: u32,
+    /// 放行的里面，有函数带着契约的；被拒的里面有的。
+    with_contracts: u32,
+    refused_with_contracts: u32,
     refused: u32,
     discarded: u32,
     /// 上界太大、没有真的去跑的。
@@ -95,6 +98,7 @@ fn round(seed: u64, tally: &mut Tally) {
     wye_perms::check_on_this_stack(&program).unwrap_or_else(|d| panic!("造出来的程序权限就不对（{}）：\n{text}", d.msg));
 
     let at = Default::default();
+    let contracted = program.funcs.iter().any(|f| f.contract.is_some());
     let measured = wye_bounds::measure_on_this_stack(&program);
     let Ok(worst) = measured else {
         // 前端说可能溢出、圈数没有上界：不管预算给多少，几丁也得拒。
@@ -103,6 +107,7 @@ fn round(seed: u64, tally: &mut Tally) {
         let refusal = chitin::check_on_this_stack(program).expect_err(&text);
         assert_eq!(refusal.layer, Layer::Bounds, "{refusal}\n{text}");
         tally.refused += 1;
+        tally.refused_with_contracts += u32::from(contracted);
         return;
     };
     program.contract.steps = Some(Limit { value: worst.steps, at });
@@ -116,6 +121,8 @@ fn round(seed: u64, tally: &mut Tally) {
     assert!(chitin::check_on_this_stack(program).is_err(), "{text}");
     tally.admitted += 1;
     tally.with_functions += u32::from(!admitted.program().funcs.is_empty());
+    tally.with_contracts += u32::from(contracted);
+    assert_eq!(admitted.program().funcs.iter().any(|f| f.contract.is_some()), contracted, "{text}");
 
     // 预算正好给到上界。实际执行要是超了，就会以 OutOfSteps 停下，在这里露出来。
     if worst.steps > MOST_STEPS {
@@ -235,9 +242,11 @@ fn front_end_chitin_and_the_real_run_agree() {
     let sum = |f: fn(&Tally) -> u32| tallies.iter().map(f).sum::<u32>();
     let (admitted, refused) = (sum(|t| t.admitted), sum(|t| t.refused));
     let closest = tallies.iter().map(|t| t.closest).fold(0.0, f64::max);
+    println!("带契约的函数：放行的里面 {} 个有，拒绝的里面 {} 个有", sum(|t| t.with_contracts), sum(|t| t.refused_with_contracts));
     println!("放行 {admitted}（其中 {} 个带函数，{} 个太长没跑），拒绝 {refused}，造坏了 {}；执行 {} 次：没发现 {}，命中 {}，查不了 {}；正好花到上界 {} 次，最接近的到了 {:.1}%", sum(|t| t.with_functions), sum(|t| t.too_long), sum(|t| t.discarded), sum(|t| t.runs), sum(|t| t.pass), sum(|t| t.hit), sum(|t| t.skipped), sum(|t| t.exact), closest * 100.0);
     // 造出来的程序不能一边倒，不然等于没测。
     assert!(admitted as u64 * 3 > count && refused as u64 * 50 > count, "{admitted} {refused}");
     assert!(sum(|t| t.with_functions) as u64 * 5 > count, "带函数的太少");
+    assert!(sum(|t| t.with_contracts) as u64 * 20 > count && sum(|t| t.refused_with_contracts) as u64 * 50 > count, "带契约的太少");
     assert!(sum(|t| t.pass) > 0 && sum(|t| t.hit) > 0 && sum(|t| t.skipped) > 0 && sum(|t| t.exact) > 0);
 }

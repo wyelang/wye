@@ -12,9 +12,10 @@
 use crate::stdlib::{Field, Func, Variant};
 use crate::ty::Ty;
 
-/// 核心表示的版本。0 是没有自己定义函数的程序，1 是有的；两种都还在变，不保证兼容。
+/// 核心表示的版本。0 是没有自己定义函数的程序，1 是有的，2 是有函数带着契约的；都还在变，不保证兼容。
 pub const VERSION: u32 = 0;
 pub const VERSION_WITH_FUNCS: u32 = 1;
+pub const VERSION_WITH_CONTRACTS: u32 = 2;
 
 pub type LocalId = u32;
 
@@ -54,7 +55,39 @@ pub struct Function {
     /// 头几个变量是参数。
     pub params: u32,
     pub ret: Ty,
+    /// 它自己的契约。有的话，这个函数单独核对一次，调用的地方只看契约；没有的话，每个调用的地方照着给的参数把函数体走一遍。
+    pub contract: Option<FnContract>,
     pub body: Block,
+}
+
+/// 函数的契约：对参数的要求，对交出来的数的保证。
+///
+/// 类型那一层核对它写得成不成样子；守不守得住——调用的地方给的参数满足要求、函数体交出来的数在保证的范围里——是预算那一层的事。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FnContract {
+    /// 每个参数一项，和参数一样多。至少有一项不是 [`Need::Any`]，或者有 `ensures`：什么都没说的契约不算契约。
+    pub needs: Vec<Need>,
+    /// 交出来的数在这个范围里。只有交出 `Int` 的函数能写。
+    pub ensures: Option<Promise>,
+}
+
+/// 对一个参数的要求。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Need {
+    /// 没有要求。
+    Any,
+    /// `Int` 参数在这个范围里，两头都含。不会是整个 `Int`（那就是没有要求）。
+    Within(i64, i64),
+    /// 参数里的每一段文字最长这么多字节。类型里有文字的参数必须写。
+    Max(u64),
+}
+
+/// 交出来的数在 `lo` 到 `hi` 之间，两头都含。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Promise {
+    pub lo: i64,
+    pub hi: i64,
+    pub at: At,
 }
 
 impl Program {
@@ -66,7 +99,9 @@ impl Program {
     }
 
     pub fn version(&self) -> u32 {
-        if self.funcs.is_empty() {
+        if self.funcs.iter().any(|f| f.contract.is_some()) {
+            VERSION_WITH_CONTRACTS
+        } else if self.funcs.is_empty() {
             VERSION
         } else {
             VERSION_WITH_FUNCS

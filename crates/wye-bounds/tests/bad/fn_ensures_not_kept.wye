@@ -1,0 +1,13 @@
+// 期望 3:13 交出来的可能是 0 到 4097 之间的数，ensures 保证的却是 0 到 100 之间的数
+fn commas(line: Str max 4K) -> Int
+    ensures result >= 0 && result <= 100
+{
+    let mut n = 0;
+    for _ in line.split(",") { n += 1; }
+    n
+}
+check t() -> Finding reads "/etc/x" budget steps 1_000_000, bytes 4K total {
+    let Ok(text) = fs::read("/etc/x", max: 4K) else { return Finding::skipped("读不了"); };
+    if commas(text) > 3 { return Finding::hit("多于三项"); }
+    Finding::pass()
+}

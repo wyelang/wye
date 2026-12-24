@@ -30,7 +30,7 @@ mod bounds;
 mod form;
 mod value;
 
-pub use bounds::{measure, measure_on_this_stack, Measured};
+pub use bounds::{functions, functions_on_this_stack, measure, measure_on_this_stack, Measured};
 
 use wye_core::ir::{At, Program};
 use wye_perms::card::{size, thousands};

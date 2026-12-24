@@ -14,7 +14,7 @@ pub const MAX_SOURCE: usize = 64 * 1024;
 /// 解析器和后面几层都是递归的，不设上限的话一长串 `(((((` 或 `1+1+1+…` 就能把栈撑爆。
 pub const MAX_DEPTH: u32 = 64;
 
-/// 探针的一个参数最长这么多字节。和 `wye_core::cost::MAX_INPUT` 一样（测试卡着）。
+/// 探针的一个参数、带契约的函数的一个参数，最长这么多字节。和 `wye_core::cost::MAX_INPUT` 一样（测试卡着）。
 pub const MAX_INPUT: u64 = 1 << 20;
 
 /// 契约里现在能写的词。
@@ -349,8 +349,10 @@ impl Parser {
     }
 
     /// `fn 名字(a: Str, n: Int) -> 类型 { … }`。`fn` 只在文件的最外层有这个意思，别处还是保留字。
+    /// 返回类型后面可以接 `requires 条件`、`ensures 条件`，各最多一次，`requires` 在前。
     fn func(&mut self) -> R<FnDef> {
         const SHAPE: &str = "写成 fn 名字(a: Str, n: Int) -> 类型 { … }";
+        const ORDER: &str = "写成 fn 名字(…) -> 类型 requires 条件 ensures 条件 { … }：先说要求什么，再说保证什么";
         let start = self.bump().span;
         let name = self.ident("这个函数的名字")?;
         if starts_upper(&name.name) {
@@ -363,13 +365,32 @@ impl Parser {
         }
         self.bump();
         let ret = self.ty()?;
-        if let Tok::Ident(word) = self.peek() {
-            if matches!(word.as_str(), "reads" | "stats" | "sees" | "budget" | "total") {
-                return Err(Diag::new(self.span(), format!("函数不写契约，这里却是 `{word}`")).hint("函数碰不了系统，它花的步数算在调用它的那项检查头上。契约只写在 check 上"));
+        let (mut requires, mut ensures) = (None, None);
+        loop {
+            let at = self.span();
+            match self.peek() {
+                Tok::Reserved("requires") if ensures.is_some() => return Err(Diag::new(at, "requires 要写在 ensures 的前面").hint(ORDER)),
+                Tok::Reserved("requires") if requires.is_some() => return Err(Diag::new(at, "requires 写了两次").hint("合成一条，用 && 连起来：requires n >= 0 && n <= 64")),
+                Tok::Reserved("ensures") if ensures.is_some() => return Err(Diag::new(at, "ensures 写了两次").hint("合成一条，用 && 连起来：ensures result >= 0 && result <= 64")),
+                Tok::Reserved("requires") => requires = Some(self.condition("requires", "requires n >= 0 && n <= 64")?),
+                Tok::Reserved("ensures") => ensures = Some(self.condition("ensures", "ensures result >= 0 && result <= 64")?),
+                Tok::Ident(word) if matches!(word.as_str(), "reads" | "stats" | "sees" | "budget" | "total") => {
+                    return Err(Diag::new(at, format!("函数上不写 `{word}`")).hint("函数碰不了系统，reads、budget、total 这些只写在 check 上。函数自己的契约是参数上的 max，加上 requires 和 ensures"));
+                }
+                _ => break,
             }
         }
         let body = self.block()?;
-        Ok(FnDef { span: start.to(body.span), name, params, ret, body })
+        Ok(FnDef { span: start.to(body.span), name, params, ret, requires, ensures, body })
+    }
+
+    /// `requires`、`ensures` 后面的条件。这里只管读成一个表达式；能写什么由类型那一层说。
+    fn condition(&mut self, word: &str, example: &str) -> R<Expr> {
+        self.bump();
+        if self.at(&Tok::LBrace) {
+            return Err(Diag::new(self.span(), format!("{word} 后面没有写条件")).hint(format!("比如 {example}；没有要写的就把 {word} 去掉")));
+        }
+        self.expr()
     }
 
     fn fn_param(&mut self) -> R<FnParam> {
@@ -385,10 +406,19 @@ impl Parser {
         }
         self.bump();
         let ty = self.ty()?;
+        let mut max = None;
         if matches!(self.peek(), Tok::Ident(word) if word == "max") {
-            return Err(Diag::new(self.span(), "函数的参数不写 max").hint("多长跟着调用的地方走：给它什么，就按什么算。只有探针的参数要写 max"));
+            const SHAPE: &str = "写成 line: Str max 4K：这个参数里的文字最长多少字节";
+            self.bump();
+            let span = self.span();
+            let Tok::Int(value) = *self.peek() else { return Err(self.unexpected(" max 后面的上限，一个整数").hint(SHAPE)) };
+            self.bump();
+            if value == 0 || value > MAX_INPUT {
+                return Err(Diag::new(span, format!("参数的上限要在 1 字节到 {}M 之间", MAX_INPUT >> 20)).hint(SHAPE));
+            }
+            max = Some(Max { value, span });
         }
-        Ok(FnParam { name, ty })
+        Ok(FnParam { name, ty, max })
     }
 
     /// `probe 名字(参数: Str max 8K) -> 类型 契约 { … }`
@@ -448,7 +478,7 @@ impl Parser {
                 Tok::LBrace => return Ok(out),
                 Tok::Ident(word) => word.clone(),
                 Tok::Reserved(word @ ("requires" | "ensures")) => {
-                    return Err(Diag::new(start, format!("阶段一的契约还没有 `{word}`")).hint(format!("现在能写的契约只有 {CONTRACT_WORDS}")));
+                    return Err(Diag::new(start, format!("check 的契约里没有 `{word}`")).hint(format!("requires、ensures 是写在函数（fn）上的：对参数的要求、对交出来的值的保证。check 没有参数，它的契约只有 {CONTRACT_WORDS}")));
                 }
                 _ => return Err(self.unexpected(&format!("契约（{CONTRACT_WORDS}）或者程序体的 `{{`"))),
             };

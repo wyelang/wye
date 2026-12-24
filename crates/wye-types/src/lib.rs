@@ -20,7 +20,7 @@
 pub mod check;
 pub mod exhaust;
 
-pub use check::{check, check_module, check_with};
+pub use check::{check, check_module, check_with, module_program};
 
 use wye_syntax::{Diag, Find, Sources};
 

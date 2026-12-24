@@ -34,12 +34,19 @@ pub struct Use {
     pub span: Span,
 }
 
-/// 一个函数：`fn 名字(a: Str, n: Int) -> 类型 { … }`。没有契约：它碰不了系统，花的步数算在调用它的地方。
+/// 一个函数：`fn 名字(a: Str, n: Int) -> 类型 { … }`。它碰不了系统。
+///
+/// 不带契约的，花的步数算在调用它的地方。参数上写了 `max`、或者写了 `requires`、`ensures` 的是带契约的函数：
+/// 它单独核对一次，调用的地方只看契约。这里只记写了什么；写得对不对是后面几层的事。
 #[derive(Clone, Debug, PartialEq)]
 pub struct FnDef {
     pub name: Ident,
     pub params: Vec<FnParam>,
     pub ret: Type,
+    /// `requires 条件`：对参数的要求。
+    pub requires: Option<Expr>,
+    /// `ensures 条件`：对交出来的值的承诺，条件里用 `result` 指它。
+    pub ensures: Option<Expr>,
     pub body: Block,
     pub span: Span,
 }
@@ -48,6 +55,14 @@ pub struct FnDef {
 pub struct FnParam {
     pub name: Ident,
     pub ty: Type,
+    /// `line: Str max 4K`：这个参数里的文字最长多少字节。
+    pub max: Option<Max>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Max {
+    pub value: u64,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq)]

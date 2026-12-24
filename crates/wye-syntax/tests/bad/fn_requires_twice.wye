@@ -1,0 +1,6 @@
+// 期望 4:5 requires 写了两次
+fn small(n: Int) -> Bool
+    requires n >= 0
+    requires n <= 9
+{ n == 3 }
+check f() -> Finding budget steps 100 total { if small(3) { } Finding::pass() }

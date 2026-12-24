@@ -1,0 +1,3 @@
+// 期望 2:30 这一条永远不成立
+fn f(n: Int) -> Int requires n > 9223372036854775807 { n }
+check t() -> Finding total { if f(1) == 1 { } Finding::pass() }

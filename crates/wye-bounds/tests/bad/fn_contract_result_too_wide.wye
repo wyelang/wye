@@ -1,0 +1,10 @@
+// 期望 6:11 要求参数 `n` 是 0 到 100 之间的数，这里给的可能是 0 到 200 之间的数
+fn twice(n: Int) -> Int
+    requires n >= 0 && n <= 100
+{ n + n }
+fn four(n: Int) -> Int requires n >= 0 && n <= 50 {
+    twice(twice(n))
+}
+check t() -> Finding budget steps 1000 total {
+    if four(3) > 10 { Finding::hit("大") } else { Finding::pass() }
+}

@@ -47,14 +47,65 @@ fn the_module_examples_pass_all_four_layers_and_the_sample_policy() {
                 let others = wye_syntax::modules::load(&module.uses, &mut sources, &find).unwrap();
                 let funcs = wye_types::check_module(&module, &others).unwrap_or_else(|d| panic!("{}", d.render_in(&sources)));
                 wye_perms::functions(&funcs).unwrap();
-                seen.push(format!("module {} {}", module.name, module.funcs.len()));
+                // 带契约的函数不用等人调用，在这里就单独核对；不带契约的不在这张表里。
+                let shell = wye_types::module_program(&module, &others).unwrap();
+                let alone = wye_bounds::functions(&shell).unwrap_or_else(|d| panic!("{}", d.render_in(&sources)));
+                assert_eq!(alone.len(), funcs.iter().filter(|f| f.contract.is_some()).count(), "{stem}");
+                let alone: String = alone.iter().map(|(name, steps)| format!(" {name}={steps}")).collect();
+                seen.push(format!("module {} {}{alone}", module.name, module.funcs.len()));
             }
         }
     }
-    assert_eq!(seen, ["module mount 1", "module text 3", "check tmp_mount_options 3 6690890 16384", "check weak_password_hash 2 7747291 32768"]);
+    assert_eq!(
+        seen,
+        [
+            "module login_defs 2 login_defs::field=1606693 login_defs::days=1607243",
+            "module mount 1",
+            "check password_warn_age 2 8274707 32768",
+            "module text 3",
+            "check tmp_mount_options 3 6690890 16384",
+            "check weak_password_hash 2 7747291 32768"
+        ]
+    );
     // 和不用模块的那一份是同一个数。
     let flat = std::fs::read_to_string(dir().join("14_tmp_mount_options.wye")).unwrap();
     assert_eq!(check_source(&flat, None).unwrap().2.steps(), 6_690_890);
+    let flat = std::fs::read_to_string(dir().join("15_password_warn_age.wye")).unwrap();
+    assert_eq!(check_source(&flat, None).unwrap().2.steps(), 8_274_707);
+}
+
+/// 带契约的函数单独核对出来的数：照契约里最坏的情况调用一次。步数是对着价目表手算的。
+#[test]
+fn a_contracted_function_has_a_worst_case_of_its_own() {
+    let text = "fn count(n: Int) -> Int requires n >= 0 && n <= 10 { let mut s = 0; for _ in 0..n { s += 1; } s }
+        fn same(a: Str max 1K, b: Str max 64) -> Bool { a == b }
+        fn both(a: Str max 1K) -> Bool { same(a, \"yes\") && count(3) > 0 }
+        fn open(n: Int) -> Int { n + n }";
+    let Parsed::Module(module) = wye_syntax::parse_any("m", text).unwrap() else { panic!("不是模块") };
+    let shell = wye_types::module_program(&module, &[]).unwrap();
+    let alone = wye_bounds::functions(&shell).unwrap();
+    let grains = |g: u64| g.div_ceil(64);
+    assert_eq!(
+        alone,
+        [
+            // let 3 + for 的头 3 + 十圈各 6 + 最后的 s 1。
+            ("m::count".to_string(), 7 + 6 * 10),
+            // 比较 1 + 两个变量 2；比的时候扫 63 粒，外加两段文字顶到头的长度。
+            ("m::same".to_string(), grains(3 * 64 + 63 + 1024 + 64)),
+            // && 1；左边：调用 1 + 两个参数 2 + same 的 3 步 63 粒，a 顶到 1K，另一段是 3 个字节；
+            // 右边：比较 1 + 调用 1 + 参数 1 + count 的 67 步 + 数字 1。
+            ("m::both".to_string(), grains((1 + 3 + 3) * 64 + 63 + 1024 + 3 + (4 + 67) * 64)),
+        ]
+    );
+    // 放在一个程序里也是这几个数（名字前面没有模块名）；程序体花多少是另一回事。
+    let program = format!("{text} check t() -> Finding budget steps 1000 total {{ if both(\"x\") && open(1) > 0 {{ }} Finding::pass() }}");
+    let core = wye_types::check_source(&program).unwrap();
+    let inside: Vec<(String, u64)> = wye_bounds::functions(&core).unwrap();
+    assert_eq!(inside.iter().map(|(name, steps)| (format!("m::{name}"), *steps)).collect::<Vec<_>>(), alone);
+    // 单独核对过不了的，在这里就报出来，不用等到有人调用。
+    let Parsed::Module(bad) = wye_syntax::parse_any("m", "fn count(n: Int) -> Int ensures result >= 0 { let mut s = 0; for _ in 0..n { s += 1; } s }").unwrap() else { panic!("不是模块") };
+    let d = wye_bounds::functions(&wye_types::module_program(&bad, &[]).unwrap()).unwrap_err();
+    assert!(d.msg.contains("算不出来") && d.via.is_none(), "{}", d.msg);
 }
 
 const SHARE: &str = "fn share(total: Int, parts: Int) -> Int {\n    total / parts\n}\n";

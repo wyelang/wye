@@ -1,0 +1,3 @@
+// 期望 2:29 ensures 里只能提 result
+fn f(n: Int) -> Int ensures n >= 0 { n }
+check t() -> Finding total { if f(1) == 1 { } Finding::pass() }

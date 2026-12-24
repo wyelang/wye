@@ -85,6 +85,17 @@ impl Ty {
         }
     }
 
+    /// 这种值里有没有文字。带契约的函数，这样的参数要写明最长多少字节。
+    pub fn has_text(&self) -> bool {
+        match self {
+            Ty::Str => true,
+            Ty::Option(t) | Ty::Seq(t) => t.has_text(),
+            Ty::Result(t, e) => t.has_text() || e.has_text(),
+            Ty::Tuple(items) => items.iter().any(Ty::has_text),
+            Ty::Int | Ty::Bool | Ty::Unit | Ty::Never | Ty::Finding | Ty::FsError | Ty::Listener | Ty::Proc => false,
+        }
+    }
+
     /// 不带参数的名字：`Option<Str>` 是 `Option`。
     pub fn head(&self) -> &'static str {
         match self {

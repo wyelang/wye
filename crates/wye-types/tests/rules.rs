@@ -111,6 +111,23 @@ fn a_program_is_as_big_as_it_is_with_every_call_expanded() {
     assert!(d.msg.contains("函数 `f19` ") && d.msg.contains("展开以后太大"), "{}", d.msg);
     // 50 个函数照样翻倍：数字不会绕回去，算的时候也不会真的去展开。
     assert!(doubling(50).unwrap_err().msg.contains("最多 32 个函数"));
+
+    // 带契约的函数单独核对一次，调用它的地方不再走它的函数体：同样的翻倍，写到 30 层也只是几十个表达式。
+    let promised = |n: usize| {
+        let fns: String = (1..=n).map(|k| format!("fn f{k}() -> Int ensures result >= 1 {{ f{}() + f{}() }} ", k - 1, k - 1)).collect();
+        check_source(&format!("fn f0() -> Int ensures result == 1 {{ 1 }} {fns} check t() -> Finding total {{ if f{n}() == 0 {{ }} Finding::pass() }}"))
+    };
+    for n in [1, 18, 19, 30] {
+        let program = promised(n).unwrap_or_else(|d| panic!("{n}: {}", d.msg));
+        // 程序体还是那 5 个：调用算 1 个，函数体不接进来。
+        assert_eq!(expand::check(&program).map(|s| s.nodes).map_err(|e| e.1.msg), Ok(5), "{n}");
+    }
+    // 带契约的函数里调用不带契约的，那一个照样要展开；各个单独核对的加上程序体，合起来也有上限。
+    // g 的函数体：“加”1 个、两个调用各 1 个、两份 f17，自己装得下；加上程序体那 5 个就超了。
+    let fns: String = (1..=17).map(|k| format!("fn f{k}() -> Int {{ f{}() + f{}() }} ", k - 1, k - 1)).collect();
+    assert!(3 + 2 * size(17) <= MAX_EXPANDED && 3 + 2 * size(17) + 5 > MAX_EXPANDED);
+    let d = check_source(&format!("fn f0() -> Int {{ 1 }} {fns} fn g() -> Int ensures result >= 1 {{ f17() + f17() }} check t() -> Finding total {{ if g() == 0 {{ }} Finding::pass() }}")).unwrap_err();
+    assert!(d.msg.contains("加起来太大") && d.hint.is_some_and(|h| h.contains("也写上契约")), "{}", d.msg);
 }
 
 #[test]

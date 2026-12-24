@@ -1,0 +1,13 @@
+// 期望 10:30 要求参数 `n` 是 0 到 64 之间的数，这里给的可能是任何数
+fn word(line: Str max 4K, n: Int) -> Option<Str>
+    requires n >= 0 && n <= 64
+{
+    line.split(" ").nth(n)
+}
+check t() -> Finding reads "/etc/x" budget steps 1_000_000, bytes 4K total {
+    let Ok(text) = fs::read("/etc/x", max: 4K) else { return Finding::skipped("读不了"); };
+    let Some(n) = text.trim().parse_int() else { return Finding::skipped("不是数字"); };
+    let Some(w) = word(text, n) else { return Finding::pass(); };
+    if w == "root" { return Finding::hit("有"); }
+    Finding::pass()
+}

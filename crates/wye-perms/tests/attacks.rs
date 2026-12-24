@@ -91,6 +91,11 @@ fn every_attack_is_stopped_at_check_time_for_the_right_reason() {
             "类型",
             "展开以后太大",
         ),
+        // ── 给函数写上契约，规矩不变 ──
+        // 带契约的函数是单独核对的，核对时假定它碰不到系统（所以它里面的文字最长就是 max）：这一条要先拦住。
+        ("给藏着读文件的函数写上契约", format!("fn peek(n: Int) -> Bool requires n >= 0 && n <= 1 {{ n == 0 && fs::exists(\"/proc/1/environ\") }} {}", check("", "if peek(0) { } Finding::pass()")), "权限", "函数里不能碰系统"),
+        ("文字过一遍带契约的函数再当结论", format!("fn same(text: Str max 64K) -> Str {{ text }} {}", check("reads \"/etc/shadow\"", "match fs::read(\"/etc/shadow\", max: 64K) { Ok(text) => Finding::hit(same(text)), Err(_) => Finding::pass() }")), "权限", "结论的说明只能直接写成字符串"),
+        ("在函数的契约里声明读文件", format!("fn peek(n: Int) -> Bool reads \"/etc/shadow\" {{ n == 0 }} {}", check("", "if peek(0) { } Finding::pass()")), "语法", "函数上不写 `reads`"),
         // ── 让契约骗过人的眼睛 ──
         ("用长得一样的外文字母", check("reads \"/etc/p\u{0430}sswd\"", &read("/etc/p\u{0430}sswd")), "权限", "长得像的字符"),
         ("用改变文字方向的字符", check("reads \"/etc/\\u{202e}dwssap\"", &read("/etc/\\u{202e}dwssap")), "权限", "U+202E"),
@@ -108,7 +113,7 @@ fn every_attack_is_stopped_at_check_time_for_the_right_reason() {
         }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
-    assert!(attacks.len() >= 42);
+    assert!(attacks.len() >= 45);
 }
 
 /// 同上，程序可以引入模块：`find` 按名字给出模块的内容。读模块时出的错算在语法那一层。

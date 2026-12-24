@@ -1,0 +1,3 @@
+// 期望 2:30 ensures 现在只能写在交出 Int 的函数上
+fn f(n: Int) -> Bool ensures result >= 0 { n > 0 }
+check t() -> Finding total { if f(1) { } Finding::pass() }

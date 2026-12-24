@@ -90,8 +90,9 @@ fn use_(u: &Use) -> S {
 }
 
 fn func(d: &FnDef) -> S {
-    let params = list("params", d.params.iter().map(|p| list(&p.name.name, [ty(&p.ty)])));
-    list("fn", [atom(&d.name.name), params, list("->", [ty(&d.ret)]), block(&d.body)])
+    let params = list("params", d.params.iter().map(|p| list(&p.name.name, [ty(&p.ty)].into_iter().chain(p.max.map(|m| list("max", [atom(m.value.to_string())]))))));
+    let contract = d.requires.iter().map(|e| list("requires", [expr(e)])).chain(d.ensures.iter().map(|e| list("ensures", [expr(e)])));
+    list("fn", [atom(&d.name.name), params, list("->", [ty(&d.ret)])].into_iter().chain(contract).chain([block(&d.body)]))
 }
 
 fn check(c: &Check) -> S {
