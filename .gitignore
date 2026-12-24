@@ -1,1 +1,7 @@
 target/
+# 官网文档是 site/build_docs.py 从 site/docs-src 生成的
+site/docs/
+site/llms.txt
+site/llms-full.txt
+site/sitemap.xml
+__pycache__/

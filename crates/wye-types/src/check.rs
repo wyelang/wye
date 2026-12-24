@@ -23,7 +23,10 @@ fn too_big(span: Span) -> Diag {
 }
 
 /// 程序能调用的全部函数，报错时列给模型看。
-const CALLABLE: &str = "能调用的只有：fs::read、fs::exists、fs::mode、host::listeners、host::procs、Finding::pass、Finding::hit、Finding::skipped";
+/// 报错里列出来的“能调用的函数”。从标准库表里念出来，不手写：手写的那一份在加 `fs::read_dir` 的时候漏掉过。
+fn callable() -> String {
+    format!("能调用的只有：{}", stdlib::functions().join("、"))
+}
 const TYPES: &str = "阶段一的类型：Int、Bool、Str、Option<T>、Result<T, E>、Seq<T>、Finding、FsError、Listener、Proc，以及元组";
 
 /// 类型检查，没有模块可用：程序里写了 `use` 就报错。在自己开的栈上跑（见 `wye_syntax::stack`），调用方的栈有多大都不会崩。
@@ -675,7 +678,7 @@ impl Cx {
             }
             let same_space: Vec<&str> = stdlib::functions().into_iter().filter(|f| f.split("::").next() == Some(space)).collect();
             let d = Diag::new(span, format!("标准库里没有 `{name}`{why}"));
-            return if why.is_empty() && !same_space.is_empty() { d.hint(format!("{space} 里有：{}", same_space.join("、"))) } else { d.hint(CALLABLE) };
+            return if why.is_empty() && !same_space.is_empty() { d.hint(format!("{space} 里有：{}", same_space.join("、"))) } else { d.hint(callable()) };
         };
         if self.lookup(&single.name).is_some() {
             return Diag::new(span, format!("`{name}` 是变量，不能当函数调用"));
@@ -684,7 +687,7 @@ impl Cx {
         if let Some(module) = self.sigs.iter().find(|s| s.name == name).and_then(|s| s.module.as_deref()) {
             return Diag::new(span, format!("没有 `{name}` 这个函数")).hint(format!("模块 {module} 里有一个 `{name}`，这个文件没有引入它。在文件的最前面写 use {module}::{{{name}}};"));
         }
-        Diag::new(span, format!("没有 `{name}` 这个函数")).hint(format!("要自己定义的话写在 check 的外面：fn {name}(…) -> 类型 {{ … }}。标准库里{CALLABLE}"))
+        Diag::new(span, format!("没有 `{name}` 这个函数")).hint(format!("要自己定义的话写在 check 的外面：fn {name}(…) -> 类型 {{ … }}。标准库里{}", callable()))
     }
 
     /// 一个函数：参数是最前面的几个变量，最后给出一份数据。
