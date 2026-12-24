@@ -2,8 +2,9 @@
 
 use std::rc::Rc;
 
-use wye_core::cost::{GRAIN, MAX_FILES, MAX_FILE_NAME, MAX_LISTENERS, MAX_NAME, MAX_PID, MAX_PROCS, SYSTEM};
+use wye_core::cost::{self, GRAIN, MAX_FILES, MAX_FILE_NAME, MAX_LISTENERS, MAX_NAME, MAX_PID, MAX_PROCS, SYSTEM};
 use wye_core::ir::{BinOp, Block, Expr, ExprKind, Iter, LocalId, Pat, Program, Stmt, UnOp};
+use wye_core::rules::MAX_ARRAY;
 use wye_core::stdlib::{Field, Func, Variant};
 
 use crate::system::{FsFail, Listener, Proc, System};
@@ -34,6 +35,7 @@ struct Vm<'p, 's> {
     /// 实际读进来的字节数。
     bytes: u64,
     /// 各次读取的 `max:` 加起来：和契约里的预算比的是它，不是实际读了多少。
+    /// 数组占的那一份一开始就记在里面（照程序里写着的类型算，和几丁算的是同一个数）。
     booked: u64,
     max_bytes: u64,
     /// 两张表整次检查只取一次：前后看到的是同一份，也不会在循环里反复去取。
@@ -82,7 +84,7 @@ fn datum(v: &Value) -> Option<Datum> {
         Value::Result(Ok(x)) => Datum::Ok(Box::new(datum(x)?)),
         Value::Result(Err(x)) => Datum::Err(Box::new(datum(x)?)),
         Value::Tuple(items) => Datum::Tuple(items.iter().map(datum).collect::<Option<_>>()?),
-        Value::Unit | Value::Finding(_) | Value::FsError(_) | Value::Listener(..) | Value::Proc(..) | Value::Seq(_) => return None,
+        Value::Unit | Value::Finding(_) | Value::FsError(_) | Value::Listener(..) | Value::Proc(..) | Value::Seq(_) | Value::Array(_) => return None,
     })
 }
 
@@ -90,23 +92,27 @@ impl<'p, 's> Vm<'p, 's> {
     fn new(program: &'p Program, system: &'s dyn System) -> Self {
         let c = &program.contract;
         Vm {
-        program,
-        system,
-        locals: vec![None; program.locals.len()],
-        steps: 0,
-        max_steps: c.steps.map_or(0, |l| l.value),
-        bytes: 0,
-        booked: 0,
-        max_bytes: c.bytes.map_or(0, |l| l.value),
-        listeners: None,
-        procs: None,
-        starts: program.starts().unwrap_or_default(),
-        unit: program.funcs.len(),
+            program,
+            system,
+            locals: vec![None; program.locals.len()],
+            steps: 0,
+            max_steps: c.steps.map_or(0, |l| l.value),
+            bytes: 0,
+            booked: cost::array_bytes(program),
+            max_bytes: c.bytes.map_or(0, |l| l.value),
+            listeners: None,
+            procs: None,
+            starts: program.starts().unwrap_or_default(),
+            unit: program.funcs.len(),
         }
     }
 
     /// 从头跑到尾，得到最后那个值。
     fn body(&mut self) -> Result<Value<'p>, Stop> {
+        // 数组要占多少是从程序上算出来的，一开始就记上了：预算不够就不跑。
+        if self.booked > self.max_bytes {
+            return Err(Stop::OutOfBytes);
+        }
         match self.block(&self.program.body) {
             Ok(v) | Err(Exit::Return(v)) => Ok(v),
             Err(Exit::Stop(s)) => Err(s),
@@ -256,7 +262,12 @@ impl<'p> Vm<'p, '_> {
                     self.rounds((lo..hi).map(Value::Int), pat, body)
                 }
                 Iter::Each(e) => {
-                    let Value::Seq(seq) = self.expr(e)? else { return broken("for 遍历的不是一串值") };
+                    let seq = match self.expr(e)? {
+                        Value::Seq(seq) => seq,
+                        // 数组的成员早就算好了，不用切。
+                        Value::Array(items) => return self.rounds(items.iter().cloned(), pat, body),
+                        _ => return broken("for 遍历的不是一串值"),
+                    };
                     // 遍历一个存起来的值，要重新切一遍，再付一次钱（见价目表）。
                     if !matches!(e.kind, ExprKind::Call(Func::StrLines | Func::StrSplit, _)) {
                         self.scan(seq.bytes())?;
@@ -372,6 +383,16 @@ impl<'p> Vm<'p, '_> {
             ExprKind::Binary(op, a, b) => self.binary(*op, a, b)?,
             ExprKind::Tuple(items) if items.is_empty() => Value::Unit,
             ExprKind::Tuple(items) => Value::Tuple(self.all(items)?.into()),
+            ExprKind::Array(items) => Value::Array(self.all(items)?.into()),
+            ExprKind::Index(id, index) => {
+                let i = self.int(index)?;
+                let Some(Some(Value::Array(items))) = self.locals.get(*id as usize) else { return broken("下标用在了不是数组的东西上") };
+                // 几丁核对过下标不会越界；这里还是看一眼，万一核对错了，也只是停下，不会读到别处去。
+                match usize::try_from(i).ok().and_then(|i| items.get(i)) {
+                    Some(v) => v.clone(),
+                    None => return broken("下标越界"),
+                }
+            }
             ExprKind::Block(b) => self.block(b)?,
             ExprKind::If(cond, then, other) => {
                 if self.bool(cond)? {
@@ -494,6 +515,22 @@ impl<'p> Vm<'p, '_> {
                 (Ok(i), Seq::Procs(all)) => (i < all.len()).then_some(Value::Proc(all, i)),
                 (Ok(i), seq) => seq.walk().nth(i),
             }),
+            (Func::SeqCollect, Some(Value::Seq(seq)), Some(Value::Int(max))) => {
+                let max = usize::try_from(max).unwrap_or(0).min(MAX_ARRAY as usize);
+                let mut items = Vec::new();
+                let mut fits = true;
+                for item in seq.walk() {
+                    // 多出来了：不悄悄只收前面几个，整个算没收成。
+                    if items.len() == max {
+                        fits = false;
+                        break;
+                    }
+                    self.pay(1)?;
+                    items.push(item);
+                }
+                Value::option(fits.then(|| Value::Array(items.into())))
+            }
+            (Func::ArrayLen, Some(Value::Array(items)), None) => Value::Int(items.len() as i64),
             (Func::ListenerLoopback, Some(Value::Listener(all, i)), None) => Value::Bool(all[i].loopback),
             _ => return broken("参数对不上类型"),
         })
@@ -674,6 +711,27 @@ mod tests {
         }
         // 只声明了看属性，不能拿来读内容。
         assert_eq!(go("check t() -> Finding stats \"/etc/shadow\" budget steps 10000, bytes 10000 total { match fs::read(\"/etc/shadow\", max: 9) { _ => Finding::pass() } }").0, Err(Stop::Broken("路径不在契约里")));
+    }
+
+    /// 几丁核对过下标不会越界。没有经过几丁的程序，越界了也只是停下。
+    #[test]
+    fn an_index_outside_the_array_stops() {
+        let text = |index: &str| format!("check t() -> Finding budget steps 1000, bytes 100 total {{ let a = [1, 2]; let n = 1; if a[{index}] > n {{ }} Finding::pass() }}");
+        for index in ["2", "n + 1", "n - 2", "9223372036854775807"] {
+            assert_eq!(go(&text(index)).0, Err(Stop::Broken("下标越界")), "{index}");
+        }
+        assert_eq!(go(&text("n")).0, Ok("Pass".into()));
+        assert_eq!(go(&text("n - 1")).0, Ok("Pass".into()));
+    }
+
+    /// 数组占的内存在开始之前就记上：变量 2 × 8 字节，写出来的那个式子 2 × 8 字节。
+    #[test]
+    fn arrays_are_booked_before_the_program_starts() {
+        let text = |budget: &str| format!("check t() -> Finding budget steps 1000{budget} total {{ let a = [1, 2]; if a[0] > 0 {{ }} Finding::pass() }}");
+        // let：语句 1、数组 1、两个数 2、模式 1；if：语句 1、if 1、比较 1、下标 1、两个数 2；最后 1。
+        assert_eq!(go(&text(", bytes 32")), (Ok("Pass".into()), 12));
+        assert_eq!(go(&text(", bytes 31")), (Err(Stop::OutOfBytes), 0));
+        assert_eq!(go(&text("")), (Err(Stop::OutOfBytes), 0));
     }
 
     #[test]

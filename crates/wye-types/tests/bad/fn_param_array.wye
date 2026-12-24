@@ -1,0 +1,6 @@
+// 期望 2:13 数组传不进函数
+fn first(a: [Str; max 8]) -> Str { a[0] }
+check t() -> Finding total {
+    if first(["a"]).is_empty() { }
+    Finding::pass()
+}

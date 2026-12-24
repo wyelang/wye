@@ -1,0 +1,6 @@
+// 期望 4:5 数组的成员不能改
+check t() -> Finding total {
+    let a = [1, 2];
+    a[0] = 5;
+    Finding::pass()
+}

@@ -69,8 +69,8 @@ fn expr(e: &mut Expr, f: &mut dyn FnMut(Part)) {
     f(Part::Ty(&mut e.ty));
     f(Part::Expr(e));
     match &mut e.kind {
-        ExprKind::Call(_, items) | ExprKind::Invoke(_, items) | ExprKind::Make(_, items) | ExprKind::Tuple(items) => items.iter_mut().for_each(|i| expr(i, f)),
-        ExprKind::Field(inner, _) | ExprKind::Unary(_, inner) | ExprKind::Return(inner) => expr(inner, f),
+        ExprKind::Call(_, items) | ExprKind::Invoke(_, items) | ExprKind::Make(_, items) | ExprKind::Tuple(items) | ExprKind::Array(items) => items.iter_mut().for_each(|i| expr(i, f)),
+        ExprKind::Field(inner, _) | ExprKind::Unary(_, inner) | ExprKind::Return(inner) | ExprKind::Index(_, inner) => expr(inner, f),
         ExprKind::Binary(_, a, b) => {
             expr(a, f);
             expr(b, f);
@@ -172,7 +172,7 @@ fn a_probe_is_checked_like_anything_else_but_never_shipped() {
 /// 把程序里写着的每一个类型，挨个换成别的每一种：一个都不放行。
 #[test]
 fn changing_any_type_is_refused() {
-    let others = [Ty::Int, Ty::Bool, Ty::Str, Ty::Unit, Ty::Never, Ty::Finding, Ty::FsError, Ty::Listener, Ty::Proc, Ty::option(Ty::Int), Ty::option(Ty::Str), Ty::result(Ty::Str, Ty::FsError), Ty::result(Ty::Int, Ty::FsError), Ty::seq(Ty::Str), Ty::seq(Ty::Listener), Ty::seq(Ty::Tuple(vec![Ty::Str, Ty::result(Ty::Str, Ty::FsError)])), Ty::Tuple(vec![Ty::Str, Ty::result(Ty::Str, Ty::FsError)]), Ty::Tuple(vec![Ty::Str, Ty::Str])];
+    let others = [Ty::Int, Ty::Bool, Ty::Str, Ty::Unit, Ty::Never, Ty::Finding, Ty::FsError, Ty::Listener, Ty::Proc, Ty::option(Ty::Int), Ty::option(Ty::Str), Ty::result(Ty::Str, Ty::FsError), Ty::result(Ty::Int, Ty::FsError), Ty::seq(Ty::Str), Ty::seq(Ty::Listener), Ty::seq(Ty::Tuple(vec![Ty::Str, Ty::result(Ty::Str, Ty::FsError)])), Ty::Tuple(vec![Ty::Str, Ty::result(Ty::Str, Ty::FsError)]), Ty::Tuple(vec![Ty::Str, Ty::Str]), Ty::array(Ty::Str, 7), Ty::array(Ty::Str, 8), Ty::array(Ty::Int, 7), Ty::option(Ty::array(Ty::Str, 7)), Ty::option(Ty::array(Ty::Str, 8))];
     let mut tried = 0;
     for (name, p) in examples() {
         for other in &others {
@@ -467,6 +467,167 @@ fn damaging_a_proof_is_refused() {
     let bare = pack::encode(&bare).unwrap();
     assert!(bare.starts_with(b"WYE\0\0"));
     assert_eq!(admit(&bare).unwrap_err().layer, Layer::Bounds);
+}
+
+/// 数组：类型、造数组、取下标、收成数组、说下标的理由、占的内存，改动任何一处都拒。
+#[test]
+fn damaging_an_array_is_refused() {
+    let text = "check t() -> Finding budget steps 76, bytes 160 total { let Some(parts) = \"a:b:c\".split(\":\").collect(max: 4) else { return Finding::skipped(\"太多\"); }; for i in 0..parts.len() { if parts[i].is_empty() { return Finding::hit(\"有\"); } } let ports = [22, 2222]; if ports[1] > parts.len() { } Finding::pass() }";
+    let p = wye_bounds::check_source(text, None).unwrap().0;
+    // 预算是对着价目表手算的，一点不宽（算法见 wye-bounds/tests/rules.rs 里数组那几条）：
+    //   let … else 16 步、两次切 69 + 68 粒；for 的头 4 步、最多 4 圈、每圈 10 步；let ports 5 步；if 7 步；结论 1 步。
+    //   内存：parts 这个变量 4 × 16，collect 那个式子 4 × 16；ports 这个变量 2 × 8，写出来的数组 2 × 8。
+    let ok = check(p.clone()).unwrap();
+    assert_eq!((ok.steps(), ok.bytes()), (76, 160));
+    // `parts[i]` 靠一条理由（i 比长度小）；`ports[1]` 看范围就够。
+    assert_eq!(p.proofs.iter().map(|q| q.what).collect::<Vec<_>>(), [What::Index]);
+    // 用了数组的是版本 4 的包；标成前面的版本读不通。
+    let package = pack::encode(&p).unwrap();
+    assert!(package.starts_with(b"WYE\0\x04"));
+    assert_eq!(admit(&package).unwrap().steps(), 76);
+    for version in 0..4 {
+        let mut old = package.clone();
+        old[4] = version;
+        assert!(admit(&old).is_err(), "{version}");
+    }
+
+    let refused = |what: &str, layer: Layer, why: &str, edit: &dyn Fn(&mut Program)| {
+        let mut q = p.clone();
+        edit(&mut q);
+        let refusal = check(q).expect_err(what);
+        assert!(refusal.layer == layer && refusal.msg.contains(why), "{what}: {refusal}");
+    };
+    // 理由。
+    refused("拿掉理由", Layer::Bounds, "下标可能超出数组的长度", &|q| q.proofs.clear());
+    refused("理由不用任何关系", Layer::Bounds, "", &|q| q.proofs[0].terms.clear());
+    refused("说成是上界", Layer::Bounds, "", &|q| q.proofs[0].what = What::Upper);
+    refused("挪到后一个表达式上", Layer::Bounds, "", &|q| q.proofs[0].node += 1);
+    refused("挪到前一个表达式上", Layer::Bounds, "", &|q| q.proofs[0].node -= 1);
+    refused("式子的乘数是 0", Layer::Bounds, "乘数是 0", &|q| q.proofs[0].mu = 0);
+    // 内存。
+    refused("内存少一个字节", Layer::Bounds, "", &|q| q.contract.bytes.as_mut().unwrap().value = 159);
+    refused("不写内存预算", Layer::Bounds, "", &|q| q.contract.bytes = None);
+    // 变量。
+    let local = |name: &str| p.locals.iter().position(|l| l.name == name).unwrap();
+    let (parts, ports, i) = (local("parts"), local("ports"), local("i"));
+    refused("数组放进可变的变量", Layer::Types, "", &|q| q.locals[ports].mutable = true);
+    refused("收来的数组放进可变的变量", Layer::Types, "", &|q| q.locals[parts].mutable = true);
+    for other in [Ty::array(Ty::Int, 3), Ty::array(Ty::Int, 1), Ty::array(Ty::Int, 0), Ty::array(Ty::Int, 257), Ty::array(Ty::Str, 2), Ty::array(Ty::array(Ty::Int, 2), 2), Ty::array(Ty::seq(Ty::Str), 2)] {
+        refused("变量的类型换一个数组", Layer::Types, "", &|q| q.locals[ports].ty = other.clone());
+    }
+
+    // 程序里的每一处：下标、造数组、收成数组。
+    let each = |what: &str, layer: Layer, why: &str, change: &dyn Fn(&mut Expr) -> bool| {
+        let all = each_change(&p, &|part| match part {
+            Part::Expr(e) => change(e),
+            _ => false,
+        });
+        assert!(!all.is_empty(), "{what}");
+        for q in all {
+            let refusal = check(q).expect_err(what);
+            assert!(refusal.layer == layer && refusal.msg.contains(why), "{what}: {refusal}");
+        }
+    };
+    let (parts, ports, i) = (parts as u32, ports as u32, i as u32);
+    let set = |e: &mut Expr, n: i64| match &mut e.kind {
+        ExprKind::Index(id, index) if *id == ports => {
+            index.kind = ExprKind::Int(n);
+            true
+        }
+        _ => false,
+    };
+    each("下标多一", Layer::Bounds, "下标可能超出数组的长度", &|e| set(e, 2));
+    each("下标是负数", Layer::Bounds, "下标可能是负数", &|e| set(e, -1));
+    each("取另一个数组的下标", Layer::Types, "", &|e| match &mut e.kind {
+        ExprKind::Index(id, _) => {
+            *id = if *id == ports { parts } else { ports };
+            true
+        }
+        _ => false,
+    });
+    for other in [i, u32::MAX] {
+        each("取不是数组的东西的下标", Layer::Types, "", &|e| match &mut e.kind {
+            ExprKind::Index(id, _) => {
+                *id = other;
+                true
+            }
+            _ => false,
+        });
+    }
+    each("下标不是数", Layer::Types, "", &|e| match &mut e.kind {
+        ExprKind::Index(_, index) => {
+            **index = Expr { ty: Ty::Bool, kind: ExprKind::Bool(true), at: index.at };
+            true
+        }
+        _ => false,
+    });
+    for max in [5, 3, 0, 257] {
+        each("收的个数和类型对不上", Layer::Types, "", &|e| match &mut e.kind {
+            ExprKind::Call(Func::SeqCollect, args) => {
+                args[1].kind = ExprKind::Int(max);
+                true
+            }
+            _ => false,
+        });
+    }
+    each("数组多一个成员", Layer::Types, "", &|e| match &mut e.kind {
+        ExprKind::Array(items) => {
+            items.push(items[0].clone());
+            true
+        }
+        _ => false,
+    });
+    each("数组一个成员都没有", Layer::Types, "", &|e| match &mut e.kind {
+        ExprKind::Array(items) => {
+            items.clear();
+            true
+        }
+        _ => false,
+    });
+    each("数组里混进别的类型", Layer::Types, "", &|e| match &mut e.kind {
+        ExprKind::Array(items) => {
+            items[0] = Expr { ty: Ty::Str, kind: ExprKind::Str("x".into()), at: items[0].at };
+            true
+        }
+        _ => false,
+    });
+    // 下标换成 0 是另一个守规矩的程序：照样放行，一步不差。
+    let zero = each_change(&p, &|part| match part {
+        Part::Expr(e) => set(e, 0),
+        _ => false,
+    });
+    assert_eq!(zero.len(), 1);
+    assert_eq!(check(zero.into_iter().next().unwrap()).unwrap().steps(), 76);
+
+    // 数组里套数组：各处的类型都对得上，也拒——成员只能是数据。
+    let mut q = wye_bounds::check_source("check t() -> Finding budget steps 100, bytes 100 total { let a = [1]; if a.len() > 0 { } Finding::pass() }", None).unwrap().0;
+    check(q.clone()).unwrap();
+    let two = Ty::array(Ty::array(Ty::Int, 1), 1);
+    q.locals[0].ty = two.clone();
+    let Stmt::Let { init, .. } = &mut q.body.stmts[0] else { panic!() };
+    let inner = init.clone();
+    *init = Expr { ty: two.clone(), at: inner.at, kind: ExprKind::Array(vec![inner]) };
+    let Stmt::Expr(Expr { kind: ExprKind::If(cond, ..), .. }) = &mut q.body.stmts[1] else { panic!() };
+    let ExprKind::Binary(_, len, _) = &mut cond.kind else { panic!() };
+    let ExprKind::Call(Func::ArrayLen, args) = &mut len.kind else { panic!() };
+    args[0].ty = two;
+    assert_eq!(check(q).expect_err("数组套数组").layer, Layer::Types);
+
+    // 数组进不了函数：参数换成数组，函数体和调用的地方都跟着改好，也拒。
+    let mut q = wye_bounds::check_source("fn big(n: Int) -> Bool { n > 0 } check t() -> Finding budget steps 100, bytes 100 total { if big(1) { } Finding::pass() }", None).unwrap().0;
+    check(q.clone()).unwrap();
+    let one = Ty::array(Ty::Int, 1);
+    let n = q.locals.iter().position(|l| l.name == "n").unwrap();
+    q.locals[n].ty = one.clone();
+    let Some(tail) = &mut q.funcs[0].body.tail else { panic!() };
+    let ExprKind::Binary(_, left, _) = &mut tail.kind else { panic!() };
+    let read = (**left).clone();
+    **left = Expr { ty: Ty::Int, at: read.at, kind: ExprKind::Call(Func::ArrayLen, vec![Expr { ty: one.clone(), ..read }]) };
+    let Stmt::Expr(Expr { kind: ExprKind::If(cond, ..), .. }) = &mut q.body.stmts[0] else { panic!() };
+    let ExprKind::Invoke(_, args) = &mut cond.kind else { panic!() };
+    let given = args[0].clone();
+    args[0] = Expr { ty: one, at: given.at, kind: ExprKind::Array(vec![given]) };
+    assert_eq!(check(q).expect_err("参数是数组").layer, Layer::Types);
 }
 
 /// 契约里写的关系也是程序的一部分：写得不成样子的在类型那一层拒，守不住的在预算那一层拒。

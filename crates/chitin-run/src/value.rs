@@ -183,6 +183,8 @@ pub enum Value<'p> {
     Result(Result<Rc<Value<'p>>, Rc<Value<'p>>>),
     Tuple(Rc<[Value<'p>]>),
     Seq(Seq<'p>),
+    /// 数组：成员早就算好了，造出来就不变。
+    Array(Rc<[Value<'p>]>),
 }
 
 impl Value<'_> {
@@ -194,6 +196,13 @@ impl Value<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 数组的内存是按“一个成员多宽”记账的（`wye_core::cost::width`），不是这里真正占的字节数。
+    /// 真正占的是它的固定倍数：解释器里一个值多大，钉在这里，变大了要知道。
+    #[test]
+    fn a_value_is_a_fixed_size() {
+        assert!(std::mem::size_of::<Value<'_>>() <= 80);
+    }
 
     fn pieces(seq: Seq<'_>) -> Vec<String> {
         seq.walk().map(|v| if let Value::Str(t) = v { t.as_str().to_string() } else { panic!() }).collect()

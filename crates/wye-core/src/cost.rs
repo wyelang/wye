@@ -16,9 +16,16 @@
 //!   - 拿值去对一个字符串模式，按模式里那段文字的长度算；
 //!   - `fs::read`，按实际读进来的字节数算；`fs::read_dir` 按各个文件读进来的字节数加起来算。
 //! - 碰系统的函数（[`crate::stdlib::Func::needs`]），每次另加 [`SYSTEM`] 步；`fs::read_dir` 每碰到一个文件再加 [`SYSTEM`] 步。
+//! - `Seq.collect` 每收进一项另加 1 步（最多 `max:` 项）。
+//!
+//! **内存**：读进来的文件内容按 `max:` 算；数组另算（[`array_bytes`]）：每个放着数组的变量、每处交出数组的式子，
+//! 各按装满算一份，加起来。和循环转多少圈无关——同一个变量、同一处式子，同一时刻手里只有一份。
 //!
 //! 这样“步数”和真正花的时间大致成正比：一步要么是解释器的一个动作，要么是扫过 64 字节。
 //! 解释器里扫文字的实现必须是线性的（找子串不能用“每个位置都比一遍”的写法）。
+
+use crate::ir::{ExprKind, Program};
+use crate::ty::Ty;
 
 /// 扫过这么多字节的文字算一步。
 pub const GRAIN: u64 = 64;
@@ -53,3 +60,57 @@ pub const MAX_MODE: i64 = 0o7777;
 
 /// `Proc.pid` 的范围是 0 到它。
 pub const MAX_PID: i64 = i32::MAX as i64;
+
+/// 数组里一个成员占多少字节。照编译成机器码时的占法算：数字、布尔、出错的种类一格 8 字节；
+/// 文字是“从哪里起、多长”两格（内容还在读进来的那段文字里，不另占）；`Option`、`Result` 多一格记是哪一种；元组是各成员加起来。
+pub fn width(ty: &Ty) -> u64 {
+    match ty {
+        Ty::Str => 16,
+        Ty::Option(t) => width(t).saturating_add(8),
+        Ty::Result(t, e) => width(t).max(width(e)).saturating_add(8),
+        Ty::Tuple(items) => items.iter().map(width).fold(0, u64::saturating_add),
+        _ => 8,
+    }
+}
+
+/// 这种类型的一个值里，数组一共最多占多少字节。
+pub fn held(ty: &Ty) -> u64 {
+    match ty {
+        Ty::Array(item, max) => u64::from(*max).saturating_mul(width(item)),
+        Ty::Option(t) | Ty::Seq(t) => held(t),
+        Ty::Result(t, e) => held(t).saturating_add(held(e)),
+        Ty::Tuple(items) => items.iter().map(held).fold(0, u64::saturating_add),
+        _ => 0,
+    }
+}
+
+/// 程序里的数组一共最多占多少字节：每个变量一份，每个表达式一份（读变量的那种不算——它手里的就是变量里放着的那一份）。
+///
+/// 为什么这就够了：任何时刻还活着的数组，要么放在某个变量里，要么是某个表达式刚算出来、还没交给上一层的值。
+/// 没有递归，同一个变量、同一个表达式同一时刻只有一个值；放数组的变量都不可变，读出来的值活不过变量自己。
+pub fn array_bytes(p: &Program) -> u64 {
+    let mut total = p.locals.iter().map(|l| held(&l.ty)).fold(0, u64::saturating_add);
+    crate::walk::exprs(p, &mut |e| {
+        if !matches!(e.kind, ExprKind::Local(_)) {
+            total = total.saturating_add(held(&e.ty));
+        }
+    });
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_an_array_weighs() {
+        assert_eq!(width(&Ty::Int), 8);
+        assert_eq!(width(&Ty::Str), 16);
+        assert_eq!(width(&Ty::option(Ty::Tuple(vec![Ty::Str, Ty::Int]))), 32);
+        assert_eq!(width(&Ty::result(Ty::Str, Ty::FsError)), 24);
+        assert_eq!(held(&Ty::array(Ty::Str, 8)), 128);
+        assert_eq!(held(&Ty::option(Ty::array(Ty::Int, 3))), 24);
+        assert_eq!(held(&Ty::Tuple(vec![Ty::array(Ty::Int, 3), Ty::Str, Ty::array(Ty::Str, 2)])), 56);
+        assert_eq!(held(&Ty::option(Ty::Str)), 0);
+    }
+}

@@ -77,6 +77,10 @@ struct Tally {
     with_relations: u32,
     refused_with_proofs: u32,
     refused_with_relations: u32,
+    /// 放行的、被拒的里面，用了数组的；放行的里面，下标靠理由才过的。
+    with_arrays: u32,
+    refused_with_arrays: u32,
+    with_index_proofs: u32,
     /// 把理由改坏：改了多少回；两边都还放行的（跑了）；两边都拒的。
     tampered: u32,
     tampered_still_fine: u32,
@@ -100,7 +104,7 @@ const MOST_STEPS: u64 = if cfg!(debug_assertions) { 3_000_000 } else { 200_000_0
 fn tamper(program: &mut Program, rng: &mut Rng) {
     let proofs = &mut program.proofs;
     let i = rng.below(proofs.len());
-    let what = |rng: &mut Rng| [What::Upper, What::Lower, What::Span, What::Requires(rng.below(3) as u32), What::Ensures(rng.below(3) as u32)][rng.below(5)];
+    let what = |rng: &mut Rng| [What::Upper, What::Lower, What::Span, What::Requires(rng.below(3) as u32), What::Ensures(rng.below(3) as u32), What::Index][rng.below(6)];
     match rng.below(14) {
         0 | 1 => _ = proofs.remove(i),
         2 => proofs[i].mu = [0, 1, 2, 3, u64::MAX][rng.below(5)],
@@ -210,6 +214,7 @@ fn round(seed: u64, tally: &mut Tally) {
     let at = Default::default();
     let contracted = program.funcs.iter().any(|f| f.contract.is_some());
     let related = program.funcs.iter().any(|f| f.contract.as_ref().is_some_and(|c| c.relational()));
+    let arrays = program.uses_arrays();
     // 只看范围算不出来的地方，找一找有没有别的理由。找到的挂在程序上，后面两边都照着它核对。
     wye_bounds::prove_on_this_stack(&mut program);
     let proved = !program.proofs.is_empty();
@@ -224,6 +229,7 @@ fn round(seed: u64, tally: &mut Tally) {
         tally.refused_with_contracts += u32::from(contracted);
         tally.refused_with_proofs += u32::from(proved);
         tally.refused_with_relations += u32::from(related);
+        tally.refused_with_arrays += u32::from(arrays);
         return;
     };
     program.contract.steps = Some(Limit { value: worst.steps, at });
@@ -239,6 +245,10 @@ fn round(seed: u64, tally: &mut Tally) {
     tally.admitted += 1;
     tally.with_proofs += u32::from(!program.proofs.is_empty());
     tally.with_relations += u32::from(related);
+    tally.with_arrays += u32::from(arrays);
+    tally.with_index_proofs += u32::from(program.proofs.iter().any(|p| p.what == What::Index));
+    // 用了数组的是版本 4 的包，没用的还是原来的版本。
+    assert_eq!(package.get(4) == Some(&4), arrays, "{text}");
     if !program.proofs.is_empty() {
         tampered(&program, seed, tally, &text);
     }
@@ -367,6 +377,7 @@ fn front_end_chitin_and_the_real_run_agree() {
     let closest = tallies.iter().map(|t| t.closest).fold(0.0, f64::max);
     println!("带契约的函数：放行的里面 {} 个有，拒绝的里面 {} 个有", sum(|t| t.with_contracts), sum(|t| t.refused_with_contracts));
     println!("靠关系算出来的：放行的里面 {} 个带着理由（{} 个的契约里写了关系），拒绝的里面 {} 个带着理由（{} 个的契约里写了关系）", sum(|t| t.with_proofs), sum(|t| t.with_relations), sum(|t| t.refused_with_proofs), sum(|t| t.refused_with_relations));
+    println!("数组：放行的里面 {} 个用了（{} 个的下标靠理由才过），拒绝的里面 {} 个用了", sum(|t| t.with_arrays), sum(|t| t.with_index_proofs), sum(|t| t.refused_with_arrays));
     println!("把理由改坏 {} 回：两边都拒 {} 回，两边都还放行 {} 回", sum(|t| t.tampered), sum(|t| t.tampered_refused), sum(|t| t.tampered_still_fine));
     println!("放行 {admitted}（其中 {} 个带函数，{} 个太长没跑），拒绝 {refused}，造坏了 {}；执行 {} 次：没发现 {}，命中 {}，查不了 {}；正好花到上界 {} 次，最接近的到了 {:.1}%", sum(|t| t.with_functions), sum(|t| t.too_long), sum(|t| t.discarded), sum(|t| t.runs), sum(|t| t.pass), sum(|t| t.hit), sum(|t| t.skipped), sum(|t| t.exact), closest * 100.0);
     // 造出来的程序不能一边倒，不然等于没测。
@@ -374,6 +385,7 @@ fn front_end_chitin_and_the_real_run_agree() {
     assert!(sum(|t| t.with_functions) as u64 * 5 > count, "带函数的太少");
     assert!(sum(|t| t.with_contracts) as u64 * 20 > count && sum(|t| t.refused_with_contracts) as u64 * 50 > count, "带契约的太少");
     assert!(sum(|t| t.with_proofs) as u64 * 30 > count && sum(|t| t.with_relations) as u64 * 60 > count, "带理由的太少");
+    assert!(sum(|t| t.with_arrays) as u64 * 20 > count && sum(|t| t.refused_with_arrays) as u64 * 50 > count && sum(|t| t.with_index_proofs) as u64 * 300 > count, "用数组的太少");
     assert!(sum(|t| t.tampered_refused) > 0 && sum(|t| t.tampered_still_fine) > 0, "改坏的理由没有测到两头");
     assert!(sum(|t| t.pass) > 0 && sum(|t| t.hit) > 0 && sum(|t| t.skipped) > 0 && sum(|t| t.exact) > 0);
 }

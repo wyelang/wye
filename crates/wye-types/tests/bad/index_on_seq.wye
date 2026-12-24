@@ -1,0 +1,5 @@
+// 期望 3:13 先收成数组
+check t() -> Finding total {
+    let x = "a,b".split(",")[0];
+    Finding::pass()
+}

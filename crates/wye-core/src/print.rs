@@ -53,6 +53,7 @@ pub fn program(p: &Program) -> S {
                     What::Span => "span".to_string(),
                     What::Requires(k) => format!("requires-{k}"),
                     What::Ensures(k) => format!("ensures-{k}"),
+                    What::Index => "index".to_string(),
                 };
                 let terms = proof.terms.iter().map(|(fact, by)| S::list(&format!("k{fact}"), [S::atom(by.to_string())]));
                 S::list(&format!("@{}", proof.node), [S::atom(what), S::atom(proof.mu.to_string())].into_iter().chain(terms))
@@ -89,6 +90,7 @@ pub fn ty(t: &Ty) -> S {
         Ty::Option(inner) => S::list("Option", [ty(inner)]),
         Ty::Result(ok, err) => S::list("Result", [ty(ok), ty(err)]),
         Ty::Seq(item) => S::list("Seq", [ty(item)]),
+        Ty::Array(item, max) => S::list("Array", [ty(item), S::atom(max.to_string())]),
         Ty::Tuple(items) => S::list("Tuple", items.iter().map(ty)),
         Ty::Unit => S::atom("Unit"),
         plain => S::atom(plain.head()),
@@ -130,6 +132,8 @@ pub fn expr(e: &Expr) -> S {
         // 变体的值总是写明类型：单看 `None` 看不出是哪一种 Option。
         ExprKind::Make(v, args) => S::list("make", [S::atom(v.name()), ty(&e.ty)].into_iter().chain(args.iter().map(expr))),
         ExprKind::Field(recv, field) => S::list("field", [S::atom(field.name()), expr(recv)]),
+        ExprKind::Array(items) => S::list("array", items.iter().map(expr)),
+        ExprKind::Index(id, index) => S::list("index", [local(*id), expr(index)]),
         ExprKind::Unary(op, inner) => S::list(if *op == UnOp::Not { "!" } else { "neg" }, [expr(inner)]),
         ExprKind::Binary(op, lhs, rhs) => S::list(op.symbol(), [expr(lhs), expr(rhs)]),
         ExprKind::Tuple(items) => S::list("tuple", items.iter().map(expr)),

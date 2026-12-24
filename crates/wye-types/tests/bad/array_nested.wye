@@ -1,0 +1,5 @@
+// 期望 3:14 数组里放不了 [Int; max 2]
+check t() -> Finding total {
+    let a = [[1, 2], [3, 4]];
+    Finding::pass()
+}

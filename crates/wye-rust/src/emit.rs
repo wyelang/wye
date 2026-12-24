@@ -70,6 +70,7 @@ fn ty(t: &Ty) -> R<String> {
         Ty::Option(t) => format!("Option<{}>", ty(t)?),
         Ty::Result(t, e) => format!("Result<{}, {}>", ty(t)?, ty(e)?),
         Ty::Tuple(items) => format!("({})", items.iter().map(ty).collect::<R<Vec<_>>>()?.join(", ")),
+        Ty::Array(item, _) => format!("Vec<{}>", ty(item)?),
         // 探针里的一串值只可能是从文字里切出来的。
         Ty::Seq(item) if **item == Ty::Str => "rt::Pieces<'a>".into(),
         Ty::Never | Ty::Finding | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Seq(_) => return Err(format!("生成的 Rust 里没有 {t} 这种值")),
@@ -166,7 +167,17 @@ impl Emit<'_> {
             ExprKind::Int(n) => int(*n),
             ExprKind::Str(s) => format!("{s:?}"),
             ExprKind::Bool(b) => b.to_string(),
+            // 别的值在 Rust 里都是抄一份就行的；数组不是，读它的时候写明“抄一份”。
+            ExprKind::Local(id) if e.ty.has_array() => format!("{}.clone()", self.var(*id)),
             ExprKind::Local(id) => self.var(*id),
+            // 问数组有几个成员、取其中一个，都不用把它抄一份。
+            ExprKind::Call(Func::ArrayLen, args) => match args.as_slice() {
+                [Expr { kind: ExprKind::Local(id), .. }] => format!("rt::len(&{})", self.var(*id)),
+                [other] => format!("rt::len(&{})", sub(other)?),
+                _ => return Err("生成的 Rust 里 Array.len 的参数不对".into()),
+            },
+            ExprKind::Index(id, index) => format!("rt::at(&{}, {})?", self.var(*id), sub(index)?),
+            ExprKind::Array(items) => format!("vec![{}]", all(items)?),
             ExprKind::Call(f, args) => call(*f, &args.iter().map(sub).collect::<R<Vec<_>>>()?)?,
             ExprKind::Invoke(k, args) => format!("{}({})?", self.helper(*k), all(args)?),
             ExprKind::Make(v, args) => {
@@ -231,6 +242,7 @@ fn call(f: Func, args: &[String]) -> R<String> {
         (Func::StrLines, [t]) => format!("rt::lines({t})"),
         (Func::StrSplit, [t, sep]) => format!("rt::split({t}, {sep})"),
         (Func::SeqNth, [all, n]) => format!("rt::nth({all}, {n})"),
+        (Func::SeqCollect, [all, max]) => format!("rt::collect({all}, {max})"),
         (Func::StrTrim, [t]) => format!("{t}.trim()"),
         (Func::StrIsEmpty, [t]) => format!("{t}.is_empty()"),
         (Func::StrParseInt, [t]) => format!("{t}.parse::<i64>().ok()"),

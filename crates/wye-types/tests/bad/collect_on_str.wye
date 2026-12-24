@@ -1,0 +1,5 @@
+// 期望 3:25 Str 没有 `.collect()` 这个方法
+check t() -> Finding total {
+    let Some(p) = "a,b".collect(max: 8) else { return Finding::pass(); };
+    Finding::pass()
+}

@@ -78,11 +78,11 @@ pub fn check(p: &Program) -> R<()> {
     }
 }
 
-/// 探针什么都不碰，也不下结论。
+/// 探针什么都不碰，也不下结论。内存预算只有用了数组的探针才有。
 fn pure(p: &Program) -> R<()> {
     let c = &p.contract;
-    if !c.reads.is_empty() || !c.stats.is_empty() || c.ports.is_some() || c.procs.is_some() || c.bytes.is_some() {
-        return Err("探针的契约里只能有步数预算和 total".into());
+    if !c.reads.is_empty() || !c.stats.is_empty() || c.ports.is_some() || c.procs.is_some() || (c.bytes.is_some() && !p.uses_arrays()) {
+        return Err("探针的契约里只能有步数预算和 total（用了数组的还有内存预算）".into());
     }
     let mut bad = None;
     walk::exprs(p, &mut |e| match &e.kind {

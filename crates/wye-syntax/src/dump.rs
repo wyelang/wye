@@ -124,6 +124,7 @@ pub fn ty(t: &Type) -> S {
         TypeKind::Named { name, args } if args.is_empty() => atom(&name.name),
         TypeKind::Named { name, args } => list(&name.name, args.iter().map(ty)),
         TypeKind::Tuple(items) => list("tuple", items.iter().map(ty)),
+        TypeKind::Array { item, max } => list("array", [ty(item), atom(max.value.to_string())]),
     }
 }
 
@@ -180,6 +181,8 @@ pub fn expr(e: &Expr) -> S {
         ExprKind::MethodCall { recv, name, args: a } => list(&format!(".{}", name.name), [expr(recv)].into_iter().chain(args(a))),
         ExprKind::Field { recv, name } => list("field", [expr(recv), atom(&name.name)]),
         ExprKind::Tuple(items) => list("tuple", items.iter().map(expr)),
+        ExprKind::Array(items) => list("array", items.iter().map(expr)),
+        ExprKind::Index { recv, index } => list("index", [expr(recv), expr(index)]),
         ExprKind::Block(b) => block(b),
         ExprKind::If { cond, then, else_ } => list("if", [expr(cond), block(then)].into_iter().chain(else_.iter().map(|e| expr(e)))),
         ExprKind::Match { scrutinee, arms } => list(

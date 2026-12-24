@@ -1,0 +1,6 @@
+// 期望 4:15 下标要的是 Int，这里是 Str
+check t() -> Finding total {
+    let a = [1, 2];
+    let x = a["0"];
+    Finding::pass()
+}

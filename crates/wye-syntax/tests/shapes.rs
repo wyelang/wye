@@ -76,8 +76,31 @@ fn calls_methods_fields_and_tuples() {
     assert!(err("(a)(b)").msg.contains("只能调用有名字的函数"));
     assert!(err("f(a)(b)").msg.contains("只能调用有名字的函数"));
     assert!(err("x.f()(b)").msg.contains("只能调用有名字的函数"));
-    assert!(err("x.lines()[0]").msg.contains("下标"));
-    assert!(err("[1, 2]").msg.contains("没有数组") && err("f([a])").msg.contains("没有数组"));
+}
+
+#[test]
+fn arrays_and_indexing() {
+    assert_eq!(expr("[1, 2 + 3,]"), "(array 1 (+ 2 3))", "trailing comma is fine");
+    assert_eq!(expr("[(a, b)]"), "(array (tuple a b))");
+    assert_eq!(expr("f([a])"), "(call f (array a))");
+    assert_eq!(expr("parts[0]"), "(index parts 0)");
+    assert_eq!(expr("parts[i + 1].trim()"), "(.trim (index parts (+ i 1)))", "indexing is a postfix like a method call");
+    assert_eq!(expr("-a[0]"), "(neg (index a 0))", "postfix binds tighter than unary");
+    assert_eq!(expr("a[b[0]]"), "(index a (index b 0))");
+    // 语法上什么都能接下标；只能用在数组变量上是类型检查的事。
+    assert_eq!(expr("x.lines()[0]"), "(index (.lines x) 0)");
+    assert_eq!(expr("text.split(\":\").collect(max: 8)"), "(.collect (.split text \":\") (max: 8))");
+    assert_eq!(body("let parts: [Str; max 8] = x;"), "(let parts (: (array Str 8)) x)");
+    assert_eq!(body("let p: Option<[(Str, Int); max 2]> = None;"), "(let p (: (Option (array (tuple Str Int) 2))) None)");
+    assert_eq!(body("for p in [a, b] { }"), "(for p (array a b) (block))");
+    assert!(err("[]").msg.contains("至少要有一个成员"));
+    assert!(err("a[]").msg.contains("下标里要写取第几个"));
+    assert!(err("a[1, 2]").msg.contains("`]`"));
+    assert!(err("[1, 2").msg.contains("文件到这里就结束了") || err("[1, 2").msg.contains("`]`"));
+    assert!(err("let a: [Int] = x;").hint.is_some_and(|h| h.contains("[Str; max 8]")));
+    assert!(err("let a: [Int; 8] = x;").hint.is_some_and(|h| h.contains("[Str; max 8]")));
+    assert!(err("let a: [Int; max] = x;").msg.contains("max 后面的上限"));
+    assert!(err("let a: [Int; max 8 = x;").hint.is_some_and(|h| h.contains("[Str; max 8]")));
 }
 
 #[test]
@@ -246,7 +269,7 @@ fn a_module_is_read_at_its_own_place_on_the_line() {
 fn deep_nesting_and_huge_files_are_refused_without_blowing_the_stack() {
     let nest = |open: &str, close: &str, n: usize| format!("check t() -> Finding {{ {}x{} }}", open.repeat(n), close.repeat(n));
     assert!(parse(&nest("(", ")", 40)).is_ok(), "reasonable nesting is fine");
-    for (open, close) in [("(", ")"), ("!", ""), ("-", ""), ("{", "}"), ("if a {", "}"), ("match a { _ => ", "}"), ("f(", ")"), ("a.b(", ")")] {
+    for (open, close) in [("(", ")"), ("!", ""), ("-", ""), ("{", "}"), ("if a {", "}"), ("match a { _ => ", "}"), ("f(", ")"), ("a.b(", ")"), ("[", "]"), ("a[", "]")] {
         let e = parse(&nest(open, close, 2_000)).unwrap_err();
         assert!(e.msg.contains(&format!("超过了 {MAX_DEPTH} 层")), "{open}: {}", e.msg);
     }
@@ -258,6 +281,9 @@ fn deep_nesting_and_huge_files_are_refused_without_blowing_the_stack() {
     assert!(parse(&format!("check t() -> Finding {{ {}1 }}", "1 + ".repeat(40))).is_ok());
     assert!(parse(&format!("check t() -> Finding {{ {}1 }}", "1 + ".repeat(5_000))).unwrap_err().msg.contains("太深了"));
     assert!(parse(&format!("check t() -> Finding {{ x{} }}", ".trim()".repeat(5_000))).unwrap_err().msg.contains("太深了"));
+    assert!(parse(&format!("check t() -> Finding {{ x{} }}", "[0]".repeat(5_000))).unwrap_err().msg.contains("太深了"));
+    let deep_array = format!("check t() -> Finding {{ let a: {}Int{} = x; }}", "[".repeat(5_000), "; max 2]".repeat(5_000));
+    assert!(parse(&deep_array).unwrap_err().msg.contains("太深了"));
     assert!(parse(&format!("check t() -> Finding {{ a{} }}", " || a && a == a | a & a + a * a".repeat(1_000))).unwrap_err().msg.contains("太深了"));
     // 很长但不深的程序没问题：五千条语句是平铺的。
     assert!(parse(&format!("check t() -> Finding {{ {} x }}", "n += 1;".repeat(5_000))).is_ok());

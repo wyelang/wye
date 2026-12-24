@@ -1,0 +1,5 @@
+// 期望 3:13 数组的成员只能是数据
+check t() -> Finding total {
+    let a: [Seq<Str>; max 2] = ["a".lines(), "b".lines()];
+    Finding::pass()
+}

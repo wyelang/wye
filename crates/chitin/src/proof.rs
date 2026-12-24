@@ -14,10 +14,11 @@ use std::collections::{BTreeMap, HashMap};
 
 use wye_core::ir::{BinOp, Expr, ExprKind, LocalId, Program, Proof, UnOp, What};
 use wye_core::rules::{MAX_PROOFS, MAX_TERMS};
+use wye_core::stdlib::Func;
 use wye_core::ty::Ty;
 use wye_core::walk;
 
-/// 一次式子：`Σ 系数 × 变量 + flat`。变量都是不可变的 `Int` 变量；系数是 0 的不留。
+/// 一次式子：`Σ 系数 × 变量 + flat`。变量是不可变的 `Int` 变量，或者放着数组的变量（那说的是数组有几个成员）；系数是 0 的不留。
 #[derive(Clone, Default)]
 pub(crate) struct Form {
     pub parts: BTreeMap<LocalId, i128>,
@@ -59,7 +60,7 @@ impl Form {
     }
 }
 
-/// 把表达式读成一次式子：数字、不可变的 `Int` 变量、取负、加、减、和一个数字相乘。别的都读不成。
+/// 把表达式读成一次式子：数字、不可变的 `Int` 变量、数组变量的 `.len()`、取负、加、减、和一个数字相乘。别的都读不成。
 /// 读的只是式子的样子，和变量现在在什么范围里没有关系。
 pub(crate) fn form(p: &Program, e: &Expr) -> Option<Form> {
     if e.ty != Ty::Int {
@@ -71,6 +72,14 @@ pub(crate) fn form(p: &Program, e: &Expr) -> Option<Form> {
             let l = p.locals.get(*id as usize)?;
             (!l.mutable && l.ty == Ty::Int).then(|| Form::variable(*id))
         }
+        // 放数组的变量不可变（第一层核对过），数组自己也不变：它有几个成员，走到哪里都是同一个数。
+        ExprKind::Call(Func::ArrayLen, args) => match args.as_slice() {
+            [Expr { kind: ExprKind::Local(id), .. }] => {
+                let l = p.locals.get(*id as usize)?;
+                (!l.mutable && matches!(l.ty, Ty::Array(..))).then(|| Form::variable(*id))
+            }
+            _ => None,
+        },
         ExprKind::Unary(UnOp::Neg, inner) => form(p, inner)?.scaled(-1),
         ExprKind::Binary(BinOp::Add, a, b) => form(p, a)?.add(&form(p, b)?, 1),
         ExprKind::Binary(BinOp::Sub, a, b) => form(p, a)?.add(&form(p, b)?, -1),

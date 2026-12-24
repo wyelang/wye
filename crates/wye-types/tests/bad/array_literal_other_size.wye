@@ -1,0 +1,6 @@
+// 期望 3:27 直接写出来的数组，有几个成员 max 就是几
+check t() -> Finding total {
+    let a: [Int; max 8] = [1, 2];
+    if a.len() > 0 { }
+    Finding::pass()
+}

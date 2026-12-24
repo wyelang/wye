@@ -1,0 +1,17 @@
+// 期望 4:27 最多要占 1,280 字节（读进 1 KB 文件内容，数组 256 字节），契约只给了 1 KB
+check t() -> Finding
+    reads "/etc/x"
+    budget steps 100_000, bytes 1K
+    total
+{
+    let Ok(text) = fs::read("/etc/x", max: 1K) else {
+        return Finding::skipped("读不了");
+    };
+    let Some(parts) = text.split(":").collect(max: 8) else {
+        return Finding::skipped("太多");
+    };
+    if parts.len() > 2 {
+        return Finding::hit("有");
+    }
+    Finding::pass()
+}

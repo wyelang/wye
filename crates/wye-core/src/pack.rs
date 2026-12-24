@@ -21,7 +21,7 @@
 
 use std::fmt;
 
-use crate::ir::{Arm, At, BinOp, Block, Contract, Expr, ExprKind, FnContract, Function, Grant, Iter, Limit, Local, Need, Pat, Program, Promise, Proof, Rel, Stmt, UnOp, What, VERSION, VERSION_WITH_CONTRACTS, VERSION_WITH_FUNCS, VERSION_WITH_PROOFS};
+use crate::ir::{Arm, At, BinOp, Block, Contract, Expr, ExprKind, FnContract, Function, Grant, Iter, Limit, Local, Need, Pat, Program, Promise, Proof, Rel, Stmt, UnOp, What, VERSION, VERSION_WITH_ARRAYS, VERSION_WITH_CONTRACTS, VERSION_WITH_FUNCS, VERSION_WITH_PROOFS};
 use crate::stdlib::{Field, Func, Variant};
 use crate::ty::{Ty, MAX_TY_DEPTH};
 
@@ -65,7 +65,8 @@ pub fn encode(p: &Program) -> Option<Vec<u8>> {
     if p.funcs.iter().any(|f| f.contract.as_ref().is_some_and(|c| c.needs.len() as u64 != u64::from(f.params))) {
         return None;
     }
-    let proofs = p.version() == VERSION_WITH_PROOFS;
+    // 用了数组的（版本 4）格式和版本 3 一样，只是多认几样东西：数组的类型、造数组、取下标、说下标的理由。
+    let proofs = p.version() >= VERSION_WITH_PROOFS;
     let contracts = proofs || p.version() == VERSION_WITH_CONTRACTS;
     let mut w = Writer(MAGIC.to_vec());
     w.num(u64::from(p.version()));
@@ -156,6 +157,11 @@ impl Writer {
                 self.byte(12);
                 self.list(items, Writer::ty);
             }
+            Ty::Array(t, max) => {
+                self.byte(13);
+                self.ty(t);
+                self.num(u64::from(*max));
+            }
         }
     }
 
@@ -230,6 +236,7 @@ impl Writer {
                 self.byte(4);
                 self.num(u64::from(k));
             }
+            What::Index => self.byte(5),
         }
         self.num(p.mu);
         self.list(&p.terms, |w, (fact, by)| {
@@ -368,6 +375,15 @@ impl Writer {
             }
             ExprKind::Break => self.byte(15),
             ExprKind::Continue => self.byte(16),
+            ExprKind::Array(items) => {
+                self.byte(18);
+                self.list(items, Writer::expr);
+            }
+            ExprKind::Index(id, index) => {
+                self.byte(19);
+                self.num(u64::from(*id));
+                self.expr(index);
+            }
         }
     }
 
@@ -411,7 +427,7 @@ impl Writer {
 
 /// 把一个包读成程序。读得出来只说明格式对，不说明程序守规矩——那是几丁的事。
 pub fn decode(bytes: &[u8]) -> R<Program> {
-    let mut r = Reader { bytes, at: 0, depth: 0, funcs: false, contracts: false, relations: false };
+    let mut r = Reader { bytes, at: 0, depth: 0, funcs: false, contracts: false, relations: false, arrays: false, array_seen: false };
     if bytes.len() > MAX_PACK {
         return r.bad(format!("程序包有 {} 字节，最多 {MAX_PACK}", bytes.len()));
     }
@@ -420,12 +436,13 @@ pub fn decode(bytes: &[u8]) -> R<Program> {
     }
     r.at = MAGIC.len();
     let version = r.num()?;
-    if version > u64::from(VERSION_WITH_PROOFS) {
-        return r.bad(format!("程序包是版本 {version} 的，这里只认版本 {VERSION}、{VERSION_WITH_FUNCS}、{VERSION_WITH_CONTRACTS} 和 {VERSION_WITH_PROOFS}"));
+    if version > u64::from(VERSION_WITH_ARRAYS) {
+        return r.bad(format!("程序包是版本 {version} 的，这里只认版本 {VERSION} 到 {VERSION_WITH_ARRAYS}"));
     }
     r.funcs = version >= u64::from(VERSION_WITH_FUNCS);
     r.contracts = version >= u64::from(VERSION_WITH_CONTRACTS);
-    r.relations = version == u64::from(VERSION_WITH_PROOFS);
+    r.relations = version >= u64::from(VERSION_WITH_PROOFS);
+    r.arrays = version == u64::from(VERSION_WITH_ARRAYS);
     let name = r.text()?.to_string();
     let contract = r.contract()?;
     let locals = r.list(|r| Ok(Local { name: String::new(), ty: r.ty(1)?, mutable: r.flag()? }))?;
@@ -438,8 +455,11 @@ pub fn decode(bytes: &[u8]) -> R<Program> {
     }
     let body = r.block()?;
     let proofs = if r.relations { r.list(Reader::proof)? } else { Vec::new() };
-    if r.relations && proofs.is_empty() && !funcs.iter().any(|f| f.contract.as_ref().is_some_and(FnContract::relational)) {
+    if r.relations && !r.arrays && proofs.is_empty() && !funcs.iter().any(|f| f.contract.as_ref().is_some_and(FnContract::relational)) {
         return r.bad(format!("版本 {VERSION_WITH_PROOFS} 的程序包里至少要有一条理由，或者有函数的契约里写了关系：都没有的要写成前面的版本"));
+    }
+    if r.arrays && !r.array_seen {
+        return r.bad(format!("版本 {VERSION_WITH_ARRAYS} 的程序包里至少要有一处用到数组：没有用到的要写成前面的版本"));
     }
     if r.at != bytes.len() {
         return r.bad("程序已经结束，后面还有多余的字节");
@@ -455,8 +475,12 @@ struct Reader<'a> {
     funcs: bool,
     /// 这个包是函数带契约的版本：每个函数多一段契约。
     contracts: bool,
-    /// 这个包是带理由的那个版本：契约后面多两串关系，程序体后面多一张理由表。
+    /// 这个包是带理由的版本（3 或 4）：契约后面多两串关系，程序体后面多一张理由表。
     relations: bool,
+    /// 这个包是用了数组的版本：只有它里面可以有数组的类型、造数组、取下标、收成数组、问长度。
+    arrays: bool,
+    /// 读到过数组的类型没有。
+    array_seen: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -559,6 +583,10 @@ impl<'a> Reader<'a> {
             10 => Ty::result(self.ty(depth + 1)?, self.ty(depth + 1)?),
             11 => Ty::seq(self.ty(depth + 1)?),
             12 => Ty::Tuple(self.list(|r| r.ty(depth + 1))?),
+            13 if self.arrays => {
+                self.array_seen = true;
+                Ty::array(self.ty(depth + 1)?, self.id()?)
+            }
             _ => return self.bad("不认识的类型"),
         })
     }
@@ -614,6 +642,7 @@ impl<'a> Reader<'a> {
             2 => What::Span,
             3 => What::Requires(self.id()?),
             4 => What::Ensures(self.id()?),
+            5 if self.arrays => What::Index,
             _ => return self.bad("不认识的理由"),
         };
         Ok(Proof { node, what, mu: self.num()?, terms: self.list(|r| Ok((r.id()?, r.num()?)))? })
@@ -661,6 +690,9 @@ impl<'a> Reader<'a> {
             3 => ExprKind::Local(self.id()?),
             4 => {
                 let f = self.named("函数", Func::ALL, Func::name)?;
+                if matches!(f, Func::SeqCollect | Func::ArrayLen) && !self.arrays {
+                    return self.bad(format!("版本 {VERSION_WITH_ARRAYS} 以前的程序包里不能用 {}", f.name()));
+                }
                 ExprKind::Call(f, self.list(Self::expr)?)
             }
             5 => {
@@ -692,6 +724,8 @@ impl<'a> Reader<'a> {
             15 => ExprKind::Break,
             16 => ExprKind::Continue,
             17 if self.funcs => ExprKind::Invoke(self.id()?, self.list(Self::expr)?),
+            18 if self.arrays => ExprKind::Array(self.list(Self::expr)?),
+            19 if self.arrays => ExprKind::Index(self.id()?, self.boxed()?),
             _ => return self.bad("不认识的表达式"),
         })
     }
@@ -737,7 +771,7 @@ mod tests {
     }
 
     fn reader(bytes: &[u8]) -> Reader<'_> {
-        Reader { bytes, at: 0, depth: 0, funcs: false, contracts: false, relations: false }
+        Reader { bytes, at: 0, depth: 0, funcs: false, contracts: false, relations: false, arrays: false, array_seen: false }
     }
 
     #[test]
@@ -969,6 +1003,84 @@ mod tests {
         c.promises.clear();
         p.proofs.clear();
         assert_eq!(p.version(), 2);
+    }
+
+    /// 用了数组的最小的包：`let a = [7, 8]; if a[1] == 8 { }`。
+    fn with_array() -> Program {
+        let at = At::default();
+        let int = |kind| Expr { ty: Ty::Int, kind, at };
+        let mut p = tiny();
+        p.locals.push(Local { name: String::new(), ty: Ty::array(Ty::Int, 2), mutable: false });
+        let made = Expr { ty: Ty::array(Ty::Int, 2), kind: ExprKind::Array(vec![int(ExprKind::Int(7)), int(ExprKind::Int(8))]), at };
+        p.body.stmts.push(Stmt::Let { pat: Pat::Bind(0), init: made, else_: None });
+        let taken = int(ExprKind::Index(0, Box::new(int(ExprKind::Int(1)))));
+        let cond = Expr { ty: Ty::Bool, kind: ExprKind::Binary(BinOp::Eq, Box::new(taken), Box::new(int(ExprKind::Int(8)))), at };
+        p.body.stmts.push(Stmt::Expr(Expr { ty: Ty::Unit, kind: ExprKind::If(Box::new(cond), Block { stmts: Vec::new(), tail: None, ty: Ty::Unit }, None), at }));
+        p
+    }
+
+    #[test]
+    fn arrays_make_it_version_four() {
+        let p = with_array();
+        let bytes = encode(&p).unwrap();
+        let mut want = b"WYE\0".to_vec();
+        want.push(4); // 版本
+        want.extend([1, b't', 0, 0, 0, 0, 1, 1, 0, 1]); // 名字和契约，同上
+        want.extend([1, 13, 0, 2, 0]); // 一个变量：数组，成员是 Int，最多 2 个；不可变
+        want.push(0); // 函数表：空的也要写
+        want.extend([5, 2]); // 程序体：Finding，两句话
+        want.extend([0, 1, 0]); // let，没有 else；模式是第 0 个变量
+        want.extend([13, 0, 2, 18, 2]); // 值：数组类型，造数组，两个成员
+        want.extend([0, 0, 14, 0, 0, 16]); // 数字 7、数字 8
+        want.extend([5, 3, 11]); // 一个表达式：Unit，没有 else 的 if
+        want.extend([1, 8, 2, b'=', b'=']); // 条件：Bool，==
+        want.extend([0, 19, 0]); // 左边：Int，取第 0 个变量的下标
+        want.extend([0, 0, 2]); // 下标：数字 1
+        want.extend([0, 0, 16]); // 右边：数字 8
+        want.extend([3, 0, 0]); // if 的块：Unit，空的
+        want.extend([1, 5, 4, 13]);
+        want.extend(b"Finding::pass");
+        want.push(0);
+        want.push(0); // 理由表：可以是空的
+        assert_eq!(bytes, want);
+        assert_eq!(decode(&bytes), Ok(p.clone()));
+        for cut in 0..bytes.len() {
+            assert!(decode(&bytes[..cut]).is_err(), "{cut}");
+        }
+        // 标成前面的版本：不认识数组的类型。
+        for version in 0..4 {
+            let mut old = bytes.clone();
+            old[4] = version;
+            assert!(decode(&old).is_err(), "{version}");
+        }
+        let mut old = bytes.clone();
+        old[4] = 3;
+        assert!(decode(&old).unwrap_err().msg.contains("不认识的类型"));
+        // 版本 4 而哪里都没有数组：同一个程序的另一种写法，不收。
+        let mut q = tiny();
+        q.proofs.push(Proof { node: 0, what: What::Upper, mu: 1, terms: Vec::new() });
+        let mut none = encode(&q).unwrap();
+        assert_eq!(none[4], 3);
+        none[4] = 4;
+        assert!(decode(&none).unwrap_err().msg.contains("至少要有一处用到数组"), "{:?}", decode(&none));
+        // 说下标的理由只有这个版本认得。
+        let mut q = p.clone();
+        q.proofs.push(Proof { node: 4, what: What::Index, mu: 1, terms: Vec::new() });
+        let with_proof = encode(&q).unwrap();
+        assert!(with_proof.ends_with(&[1, 4, 5, 1, 0]));
+        assert_eq!(decode(&with_proof), Ok(q));
+        let mut odd = with_proof.clone();
+        let at = odd.len() - 3;
+        odd[at] = 6;
+        assert!(decode(&odd).unwrap_err().msg.contains("不认识的理由"));
+        // 收成数组、问长度，前面的版本里不能用。
+        for f in [Func::SeqCollect, Func::ArrayLen] {
+            let mut q = tiny();
+            q.body.stmts.push(Stmt::Expr(Expr { ty: Ty::Int, kind: ExprKind::Call(f, Vec::new()), at: At::default() }));
+            let old = encode(&q).unwrap();
+            assert_eq!(old[4], 0);
+            assert!(decode(&old).unwrap_err().msg.contains("以前的程序包里不能用"), "{:?}", decode(&old));
+        }
     }
 
     #[test]

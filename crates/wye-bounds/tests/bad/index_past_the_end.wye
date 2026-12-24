@@ -1,0 +1,19 @@
+// 期望 14:18 下标可能超出数组 `parts` 的长度
+check t() -> Finding
+    reads "/etc/x"
+    budget steps 100_000, bytes 2K
+    total
+{
+    let Ok(text) = fs::read("/etc/x", max: 1K) else {
+        return Finding::skipped("读不了");
+    };
+    let Some(parts) = text.split(":").collect(max: 8) else {
+        return Finding::skipped("太多");
+    };
+    for i in 0..parts.len() + 1 {
+        if parts[i].is_empty() {
+            return Finding::hit("有");
+        }
+    }
+    Finding::pass()
+}

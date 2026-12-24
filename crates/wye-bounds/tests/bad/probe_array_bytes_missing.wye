@@ -1,0 +1,13 @@
+// 期望 2:7 契约里没有写内存预算
+probe third(line: Str max 64) -> Str
+    budget steps 1000
+    total
+{
+    let Some(parts) = line.split(":").collect(max: 8) else {
+        return "";
+    };
+    if parts.len() < 3 {
+        return "";
+    }
+    parts[2]
+}

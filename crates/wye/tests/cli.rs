@@ -25,7 +25,7 @@ fn scratch(name: &str, text: &[u8]) -> String {
 fn the_examples_pass_all_four_layers() {
     let (code, out, err) = wye(&["check", "examples"]);
     assert_eq!((code, err.as_str()), (0, ""), "{out}");
-    assert_eq!(out.matches("通过（语法、类型、权限、预算）").count(), 16, "{out}");
+    assert_eq!(out.matches("通过（语法、类型、权限、预算）").count(), 17, "{out}");
     // 靠变量之间的关系算出来的地方，说一声；别的样例没有这句话。
     assert_eq!(out.matches("带着 1 条理由：有的地方是靠变量之间的关系算出来的，节点上的几丁会照着理由再核对一遍").count(), 1, "{out}");
     assert_eq!(out.matches("靠变量之间的关系").count(), 1, "{out}");
@@ -33,7 +33,7 @@ fn the_examples_pass_all_four_layers() {
 
     let (code, out, _) = wye(&["check", "--policy", "examples/sample.policy", "examples"]);
     assert_eq!(code, 0);
-    assert_eq!(out.matches("通过（语法、类型、权限、预算、示例的政策）").count(), 16, "{out}");
+    assert_eq!(out.matches("通过（语法、类型、权限、预算、示例的政策）").count(), 17, "{out}");
 
     let (code, out, _) = wye(&["check", "--card", "examples/07_ssh_password_login.wye"]);
     assert_eq!(code, 0);
@@ -42,7 +42,7 @@ fn the_examples_pass_all_four_layers() {
     }
 
     let (code, out, _) = wye(&["parse", "examples"]);
-    assert_eq!((code, out.matches("语法通过").count()), (0, 16));
+    assert_eq!((code, out.matches("语法通过").count()), (0, 17));
     assert!(out.contains("只看了语法，没有核对"));
 }
 

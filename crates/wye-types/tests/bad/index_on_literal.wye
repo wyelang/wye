@@ -1,0 +1,5 @@
+// 期望 3:13 下标只能用在变量上
+check t() -> Finding total {
+    let x = [1, 2][0];
+    Finding::pass()
+}

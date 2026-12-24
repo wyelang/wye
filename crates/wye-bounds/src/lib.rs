@@ -43,6 +43,7 @@ use wye_syntax::{Diag, Find, Sources, Span};
 pub struct Bounds {
     steps: u64,
     bytes: u64,
+    arrays: u64,
     budget_steps: u64,
     budget_bytes: Option<u64>,
 }
@@ -53,9 +54,14 @@ impl Bounds {
         self.steps
     }
 
-    /// 最多读进这么多字节的文件内容。
+    /// 最多占这么多字节：读进来的文件内容，加上数组。
     pub fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    /// 其中数组占的。
+    pub fn arrays(&self) -> u64 {
+        self.arrays
     }
 
     /// 契约里给的步数预算。
@@ -63,7 +69,7 @@ impl Bounds {
         self.budget_steps
     }
 
-    /// 契约里给的内存预算；不读文件的检查可以不写。
+    /// 契约里给的内存预算；不读文件、不用数组的检查可以不写。
     pub fn budget_bytes(&self) -> Option<u64> {
         self.budget_bytes
     }
@@ -72,21 +78,27 @@ impl Bounds {
     pub fn text(&self) -> String {
         let mut out = "上限（已核对：最坏情况也不会超过）\n".to_string();
         out += &format!("  步数：最坏 {} 步，预算 {} 步\n", thousands(self.steps), thousands(self.budget_steps));
+        let files = self.bytes.saturating_sub(self.arrays);
         out += &match (self.bytes, self.budget_bytes) {
             (0, None) => "  内存：不读文件\n".to_string(),
             (0, Some(budget)) => format!("  内存：不读文件，预算 {}\n", size(budget)),
-            (bytes, budget) => format!("  内存：最多读进 {} 文件内容，预算 {}\n", size(bytes), size(budget.unwrap_or(bytes))),
+            (bytes, budget) if self.arrays == 0 => format!("  内存：最多读进 {} 文件内容，预算 {}\n", size(bytes), size(budget.unwrap_or(bytes))),
+            (bytes, budget) if files == 0 => format!("  内存：不读文件，数组最多占 {}，预算 {}\n", size(bytes), size(budget.unwrap_or(bytes))),
+            (bytes, budget) => format!("  内存：最多读进 {} 文件内容，数组最多占 {}，预算 {}\n", size(files), size(self.arrays), size(budget.unwrap_or(bytes))),
         };
-        out += "  一定终止：循环都有上界；不会除以零，算术不会溢出\n";
+        out += if self.arrays == 0 { "  一定终止：循环都有上界；不会除以零，算术不会溢出\n" } else { "  一定终止：循环都有上界；不会除以零，算术不会溢出，下标不会越界\n" };
         out
     }
 
     /// 一行话里的那一段。
     pub fn summary(&self) -> String {
+        let files = self.bytes.saturating_sub(self.arrays);
         let bytes = match (self.bytes, self.budget_bytes) {
             (0, None) => "不读文件".to_string(),
             (0, Some(budget)) => format!("不读文件（预算 {}）", size(budget)),
-            (bytes, budget) => format!("读进 {}（预算 {}）", size(bytes), size(budget.unwrap_or(bytes))),
+            (bytes, budget) if self.arrays == 0 => format!("读进 {}（预算 {}）", size(bytes), size(budget.unwrap_or(bytes))),
+            (bytes, budget) if files == 0 => format!("不读文件，数组 {}（预算 {}）", size(bytes), size(budget.unwrap_or(bytes))),
+            (bytes, budget) => format!("读进 {}，数组 {}（预算 {}）", size(files), size(self.arrays), size(budget.unwrap_or(bytes))),
         };
         format!("最坏 {} 步（预算 {}）；{bytes}；一定终止", thousands(self.steps), thousands(self.budget_steps))
     }
@@ -107,17 +119,28 @@ pub fn check_on_this_stack(program: &Program) -> Result<Bounds, Diag> {
         }
         Some(limit) => limit.value,
     };
+    // 数组占的那一部分：只看程序里写了哪些数组，和走哪条路、转几圈没有关系。
+    let arrays = wye_core::cost::array_bytes(program).min(bytes);
+    let files = bytes - arrays;
     match c.bytes {
-        None if bytes > 0 => return Err(Diag::new(name, "契约里没有写内存预算").hint(format!("这项检查最多读进 {} 文件内容。在 budget 里加上：bytes {}", size(bytes), literal(bytes)))),
-        Some(limit) if limit.value < bytes => {
+        None if bytes > 0 && arrays == 0 => return Err(Diag::new(name, "契约里没有写内存预算").hint(format!("这项检查最多读进 {} 文件内容。在 budget 里加上：bytes {}", size(bytes), literal(bytes)))),
+        None if bytes > 0 && files == 0 => return Err(Diag::new(name, "契约里没有写内存预算").hint(format!("这项检查的数组最多占 {}。在 budget 里加上：bytes {}", size(bytes), literal(bytes)))),
+        None if bytes > 0 => return Err(Diag::new(name, "契约里没有写内存预算").hint(format!("这项检查最多占 {}：读进 {} 文件内容，数组 {}。在 budget 里加上：bytes {}", size(bytes), size(files), size(arrays), literal(bytes)))),
+        Some(limit) if limit.value < bytes && arrays == 0 => {
             return Err(Diag::new(span(limit.at), format!("最多要读进 {} 文件内容，契约只给了 {}", size(bytes), size(limit.value))).hint(format!("把它改成 bytes {}；或者把读取的 max: 调小。各次读取的 max: 是加起来算的，在循环里读的按圈数算", literal(bytes))));
+        }
+        Some(limit) if limit.value < bytes && files == 0 => {
+            return Err(Diag::new(span(limit.at), format!("数组最多要占 {}，契约只给了 {}", size(bytes), size(limit.value))).hint(format!("把它改成 bytes {}；或者把数组的 max: 调小。数组是按“最多几个成员”算的，程序里每提到一次算一份", literal(bytes))));
+        }
+        Some(limit) if limit.value < bytes => {
+            return Err(Diag::new(span(limit.at), format!("最多要占 {}（读进 {} 文件内容，数组 {}），契约只给了 {}", size(bytes), size(files), size(arrays), size(limit.value))).hint(format!("把它改成 bytes {}；或者把读取的 max:、数组的 max: 调小。数组是按“最多几个成员”算的，程序里每提到一次算一份", literal(bytes))));
         }
         _ => {}
     }
     if !c.total {
         return Err(Diag::new(name, "契约里没有写 total").hint("total 的意思是：不崩溃、一定终止。这一条已经核对过了，在契约的最后加上 total"));
     }
-    Ok(Bounds { steps, bytes, budget_steps, budget_bytes: c.bytes.map(|l| l.value) })
+    Ok(Bounds { steps, bytes, arrays, budget_steps, budget_bytes: c.bytes.map(|l| l.value) })
 }
 
 /// 解析、类型检查、权限检查、预算检查；给了政策的话再对一遍政策。都在同一条自己开的线程上做完。

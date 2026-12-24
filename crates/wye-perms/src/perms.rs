@@ -66,10 +66,12 @@ pub fn functions(funcs: &[wye_core::ir::Function]) -> R<()> {
 }
 
 /// 探针什么都不碰：契约里没有权限，程序里没有碰系统的调用，也不下结论。
+/// 内存预算只有用了数组的探针才写：别的探针什么都不占。
 fn pure(program: &Program) -> R<()> {
-    const HINT: &str = "探针只算给它的那几段文字，契约里只写 budget steps 和 total。要看文件、端口、进程，写成 check";
+    const HINT: &str = "探针只算给它的那几段文字，契约里只写 budget steps 和 total（用了数组的再写 bytes）。要看文件、端口、进程，写成 check";
     let c = &program.contract;
-    let grant = c.reads.iter().chain(&c.stats).map(|g| g.at).chain(c.ports).chain(c.procs).chain(c.bytes.map(|l| l.at)).min_by_key(|at| at.start);
+    let bytes = c.bytes.filter(|_| !program.uses_arrays());
+    let grant = c.reads.iter().chain(&c.stats).map(|g| g.at).chain(c.ports).chain(c.procs).chain(bytes.map(|l| l.at)).min_by_key(|at| at.start);
     if let Some(at) = grant {
         return Err(Diag::new(span(at), "探针的契约里不能有这一项").hint(HINT));
     }

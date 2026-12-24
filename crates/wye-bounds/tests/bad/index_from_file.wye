@@ -1,0 +1,23 @@
+// 期望 19:14 下标可能是负数
+check t() -> Finding
+    reads "/etc/x"
+    budget steps 100_000, bytes 2K
+    total
+{
+    let Ok(text) = fs::read("/etc/x", max: 1K) else {
+        return Finding::skipped("读不了");
+    };
+    let Some(parts) = text.split(":").collect(max: 8) else {
+        return Finding::skipped("太多");
+    };
+    if parts.len() < 1 {
+        return Finding::skipped("空的");
+    }
+    let Some(n) = parts[0].parse_int() else {
+        return Finding::skipped("不是数字");
+    };
+    if parts[n].is_empty() {
+        return Finding::hit("有");
+    }
+    Finding::pass()
+}

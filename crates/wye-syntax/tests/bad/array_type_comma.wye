@@ -1,0 +1,5 @@
+// 期望 3:16 数组的类型写成 [Str; max 8]
+check t() -> Finding total {
+    let a: [Int, 2] = [1, 2];
+    Finding::pass()
+}

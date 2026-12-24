@@ -120,7 +120,7 @@ impl Measure<'_> {
         self.nodes = self.nodes.saturating_add(1);
         let inner = match &e.kind {
             ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Local(_) | ExprKind::Break | ExprKind::Continue => 0,
-            ExprKind::Call(_, items) | ExprKind::Make(_, items) | ExprKind::Tuple(items) => self.all(items),
+            ExprKind::Call(_, items) | ExprKind::Make(_, items) | ExprKind::Tuple(items) | ExprKind::Array(items) => self.all(items),
             // 调用一次，函数体就接在这里。带契约的函数核对时不接（它单独核对过了），执行时还是要走进去：个数不加，层数照加。
             ExprKind::Invoke(k, args) => {
                 let callee = self.done.get(*k as usize).copied().unwrap_or_default();
@@ -129,7 +129,7 @@ impl Measure<'_> {
                 }
                 self.all(args).max(callee.size.depth)
             }
-            ExprKind::Field(inner, _) | ExprKind::Unary(_, inner) | ExprKind::Return(inner) => self.expr(inner),
+            ExprKind::Field(inner, _) | ExprKind::Unary(_, inner) | ExprKind::Return(inner) | ExprKind::Index(_, inner) => self.expr(inner),
             ExprKind::Binary(_, a, b) => self.expr(a).max(self.expr(b)),
             ExprKind::Block(b) => self.block(b),
             ExprKind::If(cond, then, other) => {

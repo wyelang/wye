@@ -13,11 +13,16 @@
 //!
 //! 范围说不清的地方（`hi - lo` 会不会是负的），程序可以带着理由来，见 `proof.rs`。这里一边走一边自己记变量之间的关系，
 //! 碰到挂着理由的地方，照理由把记下的关系加起来，算出来的范围和原来的取重叠的部分。理由只核对，不找。
+//!
+//! 数组：值里记着它有几个成员。`a[i]` 要 `i` 不是负数、比成员的个数小——看范围看得出来就行；看不出来的，
+//! 式子上要挂着理由（在一次式子里，放数组的变量代表它有几个成员）。数组占的内存不看走哪条路，
+//! 照程序里写着的类型加起来（`wye_core::cost::array_bytes`），和读进来的文件算在同一个预算里。
 
 use wye_core::cost::{GRAIN, MAX_FILES, MAX_FILE_NAME, MAX_LISTENERS, MAX_MODE, MAX_NAME, MAX_PID, MAX_PORT, MAX_PROCS, SYSTEM};
 use std::collections::HashSet;
 
 use wye_core::ir::{BinOp, Block, Expr, ExprKind, FnContract, Function, Iter, LocalId, Need, Pat, Program, Proof, Rel, Stmt, UnOp, What};
+use wye_core::rules::MAX_ARRAY;
 use wye_core::stdlib::{Field, Func, Variant};
 use wye_core::ty::Ty;
 use wye_core::walk;
@@ -31,7 +36,7 @@ const STEP: u128 = GRAIN as u128;
 /// 扫文字不足 64 字节按一步收：往上取整，每次最多多收这么多粒。
 const ROUND_UP: u128 = GRAIN as u128 - 1;
 
-/// 核对。放行的话给出（最坏的步数，最多读进的字节数）。
+/// 核对。放行的话给出（最坏的步数，最多占的字节数：读进来的文件加上数组）。
 pub fn check(p: &Program) -> R<(u64, u64)> {
     let (steps, bytes) = worst(p)?;
     let c = &p.contract;
@@ -42,7 +47,7 @@ pub fn check(p: &Program) -> R<(u64, u64)> {
     }
     match c.bytes {
         Some(l) if u128::from(l.value) >= bytes => {}
-        Some(l) => return Err(format!("最多要读进 {bytes} 字节，契约只给了 {} 字节", l.value)),
+        Some(l) => return Err(format!("最多要占 {bytes} 字节，契约只给了 {} 字节", l.value)),
         None if bytes == 0 => {}
         None => return Err("契约里没有内存预算".into()),
     }
@@ -82,10 +87,12 @@ fn worst(p: &Program) -> R<(u128, u128)> {
     notes.all_used()?;
     let left: Vec<LocalId> = bill.by_len.iter().map(|(v, _)| *v).collect();
     run.settle(&left, &mut bill);
-    if bill.flat == u128::MAX || run.bytes == u128::MAX {
+    // 数组占的：只看程序里写了哪些数组，和转几圈没有关系。
+    let bytes = run.bytes.saturating_add(u128::from(wye_core::cost::array_bytes(p)));
+    if bill.flat == u128::MAX || bytes >= u128::from(u64::MAX) {
         return Err("最坏情况大到算不出来".into());
     }
-    Ok((bill.flat.div_ceil(STEP), run.bytes))
+    Ok((bill.flat.div_ceil(STEP), bytes))
 }
 
 /// 带契约的函数单独走过一遍以后，记下来给调用的地方用的。
@@ -165,6 +172,8 @@ enum Val {
     /// 每一项的样子；最多几项；从哪段文字里切出来的（端口表、进程表不是切出来的）。
     /// 目录下的一串文件没有“那段文字”，但各个文件的内容加起来有上限，也记在这里。
     Seq(Box<Val>, u64, Option<Text>),
+    /// 数组：每个成员的样子；有几个成员。
+    Arr(Box<Val>, Span),
 }
 
 const SHAPE: &str = "值的样子和类型对不上";
@@ -178,6 +187,7 @@ fn join(a: Val, b: Val) -> R<Val> {
         (Val::Int(x), Val::Int(y)) => Val::Int(x.hull(y)),
         (Val::Str(s), Val::Str(t)) => Val::Str(text(s, t)),
         (Val::Opt(x), Val::Opt(y)) => Val::Opt(Box::new(join(*x, *y)?)),
+        (Val::Arr(x, n), Val::Arr(y, m)) => Val::Arr(Box::new(join(*x, *y)?), n.hull(m)),
         (Val::Res(x, e), Val::Res(y, f)) => Val::Res(Box::new(join(*x, *y)?), Box::new(join(*e, *f)?)),
         (Val::Tup(xs), Val::Tup(ys)) if xs.len() == ys.len() => Val::Tup(xs.into_iter().zip(ys).map(|(x, y)| join(x, y)).collect::<R<_>>()?),
         (Val::Seq(x, n, s), Val::Seq(y, m, t)) => Val::Seq(Box::new(join(*x, *y)?), n.max(m), s.zip(t).map(|(s, t)| text(s, t))),
@@ -191,7 +201,7 @@ fn forget(v: &mut Val, gone: &dyn Fn(LocalId) -> bool) {
     match v {
         Val::Void | Val::Any | Val::Int(_) => {}
         Val::Str(t) => cut(t),
-        Val::Opt(x) => forget(x, gone),
+        Val::Opt(x) | Val::Arr(x, _) => forget(x, gone),
         Val::Res(x, e) => {
             forget(x, gone);
             forget(e, gone);
@@ -209,7 +219,7 @@ fn each_text(v: &mut Val, f: &mut dyn FnMut(&mut Text)) {
     match v {
         Val::Void | Val::Any | Val::Int(_) => {}
         Val::Str(t) => f(t),
-        Val::Opt(x) => each_text(x, f),
+        Val::Opt(x) | Val::Arr(x, _) => each_text(x, f),
         Val::Res(x, e) => {
             each_text(x, f);
             each_text(e, f);
@@ -232,7 +242,7 @@ fn adopt(v: &mut Val, piece: LocalId, whole: Option<LocalId>) {
     match v {
         Val::Void | Val::Any | Val::Int(_) => {}
         Val::Str(t) => swap(t),
-        Val::Opt(x) => adopt(x, piece, whole),
+        Val::Opt(x) | Val::Arr(x, _) => adopt(x, piece, whole),
         Val::Res(x, e) => {
             adopt(x, piece, whole);
             adopt(e, piece, whole);
@@ -385,10 +395,10 @@ impl<'a> Run<'a> {
 
     // ── 关系和理由 ────────────────────────────────────────
 
-    /// 一个变量现在的范围。只有不可变的整数有；别的当作什么都可能。
+    /// 一个变量现在的范围。不可变的整数有；放数组的变量，说的是它有几个成员；别的当作什么都可能。
     fn span_now(&self, id: LocalId) -> (i64, i64) {
         match self.vals.get(id as usize) {
-            Some(Some(Val::Int(Span(lo, hi)))) => (*lo, *hi),
+            Some(Some(Val::Int(Span(lo, hi)) | Val::Arr(_, Span(lo, hi)))) => (*lo, *hi),
             _ => (i64::MIN, i64::MAX),
         }
     }
@@ -683,6 +693,7 @@ impl<'a> Run<'a> {
                 };
                 Val::Seq(Box::new(self.any(item)), max, text)
             }
+            Ty::Array(item, max) => Val::Arr(Box::new(self.any(item)), Span(0, i64::from(*max))),
             Ty::Bool | Ty::Unit | Ty::Finding | Ty::FsError | Ty::Listener | Ty::Proc => Val::Any,
         }
     }
@@ -874,6 +885,8 @@ impl<'a> Run<'a> {
                 let (v, mut bill) = self.expr(seq)?;
                 let (item, max, whole) = match v {
                     Val::Seq(item, max, whole) => (*item, max, whole),
+                    // 数组：有几个成员转几圈。成员早就切好了，不用再扫。
+                    Val::Arr(item, Span(_, most)) => (*item, most.max(0) as u64, None),
                     Val::Void => (Val::Void, 0, None),
                     _ => return Err(SHAPE.into()),
                 };
@@ -957,6 +970,22 @@ impl<'a> Run<'a> {
         Ok(id)
     }
 
+    /// `a[i]` 不会越界：`i` 不是负数，而且比数组的成员少。
+    /// `e` 是整个式子，说“比成员的个数小”的理由挂在它上面；`i`、`len` 是下标和成员个数的范围。
+    fn within(&self, e: &Expr, array: LocalId, index: &Expr, i: Span, len: Span) -> R<()> {
+        if i.0 < 0 {
+            self.refuse("下标可能是负数", ())?;
+        }
+        // 只看范围够不够：下标最大的时候，也比成员最少的时候小。
+        let by_span = i.1 < len.0;
+        // 不够的要有理由：下标 − 成员的个数 + 1 ≤ 0。
+        let f = proof::form(self.program, index).and_then(|f| f.add(&Form::variable(array), -1)).and_then(|f| f.moved(1));
+        if !self.shown(e, What::Index, f.as_ref())? && !by_span {
+            self.refuse("下标可能超出数组的长度", ())?;
+        }
+        Ok(())
+    }
+
     fn all(&mut self, items: &[Expr]) -> R<(Vec<Val>, Bill)> {
         let (mut vals, mut bill) = (Vec::new(), Bill::default());
         for e in items {
@@ -1017,6 +1046,16 @@ impl<'a> Run<'a> {
                 };
                 (val, bill)
             }
+            ExprKind::Binary(op @ (BinOp::And | BinOp::Or), a, b) => {
+                // 解释器只在左边是真（`&&`）或假（`||`）的时候才算右边：核对右边的时候，左边说的算已知的。
+                let (_, mut bill) = self.expr(a)?;
+                let undo = self.mark();
+                self.assume(a, *op == BinOp::And);
+                let (_, c) = self.expr(b)?;
+                self.restore(undo);
+                bill.add(c);
+                (Val::Any, bill)
+            }
             ExprKind::Binary(op, a, b) => {
                 let (x, mut bill) = self.expr(a)?;
                 let (y, c) = self.expr(b)?;
@@ -1037,6 +1076,30 @@ impl<'a> Run<'a> {
             ExprKind::Tuple(items) => {
                 let (vals, bill) = self.all(items)?;
                 (if vals.is_empty() { Val::Any } else { Val::Tup(vals) }, bill)
+            }
+            ExprKind::Array(items) => {
+                let (vals, bill) = self.all(items)?;
+                let count = vals.len() as i64;
+                let mut item = Val::Void;
+                for v in vals {
+                    item = join(item, v)?;
+                }
+                (Val::Arr(Box::new(item), Span(count, count)), bill)
+            }
+            ExprKind::Index(id, index) => {
+                let (i, bill) = self.expr(index)?;
+                let l = self.local(*id)?;
+                let val = match &self.vals[*id as usize] {
+                    Some(Val::Arr(item, len)) if !l.mutable => {
+                        let (item, len) = ((**item).clone(), *len);
+                        self.within(e, *id, index, int(&i)?, len)?;
+                        item
+                    }
+                    // 这个数组不会有值：这里走不到。
+                    Some(Val::Void) if !l.mutable => Val::Void,
+                    _ => return Err(SHAPE.into()),
+                };
+                (val, bill)
             }
             ExprKind::Block(b) => self.block(b)?,
             ExprKind::If(cond, then, other) => {
@@ -1141,7 +1204,7 @@ impl<'a> Run<'a> {
             bill.pay(u128::from(SYSTEM) * STEP);
         }
         let texts: Vec<Text> = vals.iter().filter_map(|v| if let Val::Str(t) = v { Some(*t) } else { None }).collect();
-        if f.scans() && f != Func::SeqNth {
+        if f.scans() && !matches!(f, Func::SeqNth | Func::SeqCollect) {
             bill.add(Self::scan(&texts));
         }
         // 接收者（`Str` 的方法）那段文字。类型核对过，一定有；接收者不会有值时，当作空的。
@@ -1183,6 +1246,29 @@ impl<'a> Run<'a> {
                     bill.add(Self::scan(whole.as_slice()));
                     Val::Opt(item)
                 }
+                Some(Val::Void) => Val::Void,
+                _ => return Err(SHAPE.into()),
+            },
+            Func::SeqCollect => {
+                // 最多收几个，只能直接写成数字。
+                let max = match args.get(1).map(|a| &a.kind) {
+                    Some(ExprKind::Int(n)) if (1..=i64::from(MAX_ARRAY)).contains(n) => n.unsigned_abs(),
+                    _ => return Err("collect 的 max 只能直接写成一个 1 到 256 之间的数字".into()),
+                };
+                match vals.into_iter().next() {
+                    Some(Val::Seq(item, count, whole)) => {
+                        // 和取第 n 项一样要从头切起；收进来的每个成员另收一步。
+                        bill.add(Self::scan(whole.as_slice()));
+                        let most = count.min(max);
+                        bill.pay(STEP.saturating_mul(u128::from(most)));
+                        opt(Val::Arr(item, Span(0, most as i64)))
+                    }
+                    Some(Val::Void) => Val::Void,
+                    _ => return Err(SHAPE.into()),
+                }
+            }
+            Func::ArrayLen => match vals.first() {
+                Some(Val::Arr(_, len)) => Val::Int(*len),
                 Some(Val::Void) => Val::Void,
                 _ => return Err(SHAPE.into()),
             },
@@ -1241,12 +1327,21 @@ impl<'a> Run<'a> {
         self.facts(cond, truth, &mut facts);
         for (id, to) in facts {
             let slot = &mut self.vals[id as usize];
-            let Some(Val::Int(now)) = slot else { continue };
+            // 整数变量说的是它的值；放数组的变量说的是它有几个成员。
+            let now = match slot {
+                Some(Val::Int(now) | Val::Arr(_, now)) => *now,
+                _ => continue,
+            };
             let both = Span(now.0.max(to.0), now.1.min(to.1));
             // 没有重叠：这段代码走不到，不用管。
-            if both.0 <= both.1 {
-                self.undo.push((id, slot.replace(Val::Int(both))));
+            if both.0 > both.1 {
+                continue;
             }
+            let narrowed = match slot {
+                Some(Val::Arr(item, _)) => Val::Arr(item.clone(), both),
+                _ => Val::Int(both),
+            };
+            self.undo.push((id, slot.replace(narrowed)));
         }
         if self.notes.on() {
             self.learn(cond, truth);
@@ -1275,10 +1370,10 @@ impl<'a> Run<'a> {
                 self.facts(b, truth, out);
             }
             ExprKind::Binary(op, a, b) => {
-                if let (ExprKind::Local(id), Some(c)) = (&a.kind, self.known(b)) {
-                    out.extend(side(*op, truth, false, c).map(|s| (*id, s)));
-                } else if let (Some(c), ExprKind::Local(id)) = (self.known(a), &b.kind) {
-                    out.extend(side(*op, truth, true, c).map(|s| (*id, s)));
+                if let (Some(id), Some(c)) = (about(a), self.known(b)) {
+                    out.extend(side(*op, truth, false, c).map(|s| (id, s)));
+                } else if let (Some(c), Some(id)) = (self.known(a), about(b)) {
+                    out.extend(side(*op, truth, true, c).map(|s| (id, s)));
                 }
             }
             _ => {}
@@ -1299,6 +1394,18 @@ impl<'a> Run<'a> {
             },
             _ => None,
         }
+    }
+}
+
+/// 比大小的这一边说的是哪个变量：变量自己；或者数组变量的 `.len()`，那说的是它有几个成员。
+fn about(e: &Expr) -> Option<LocalId> {
+    match &e.kind {
+        ExprKind::Local(id) => Some(*id),
+        ExprKind::Call(Func::ArrayLen, args) => match args.as_slice() {
+            [Expr { kind: ExprKind::Local(id), .. }] => Some(*id),
+            _ => None,
+        },
+        _ => None,
     }
 }
 

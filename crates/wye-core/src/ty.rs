@@ -38,6 +38,8 @@ pub enum Ty {
     Result(Box<Ty>, Box<Ty>),
     /// 一串值，只能用 `for` 遍历或者用 `.nth()` 取其中一个。
     Seq(Box<Ty>),
+    /// 数组：收好了的一串值，最多这么多个。可以按下标取、问有几个、用 `for` 遍历。源程序里写成 `[Str; max 8]`。
+    Array(Box<Ty>, u32),
     /// 两个以上成员的元组。
     Tuple(Vec<Ty>),
 }
@@ -55,6 +57,10 @@ impl Ty {
         Ty::Seq(Box::new(item))
     }
 
+    pub fn array(item: Ty, max: u32) -> Ty {
+        Ty::Array(Box::new(item), max)
+    }
+
     /// 这个类型在不在上限以内（[`MAX_TY_NODES`]、[`MAX_TY_DEPTH`]）。数到超了就停，不会把一个巨大的类型走完。
     pub fn fits(&self) -> bool {
         fn walk(ty: &Ty, depth: usize, left: &mut usize) -> bool {
@@ -63,7 +69,7 @@ impl Ty {
             }
             *left -= 1;
             match ty {
-                Ty::Option(t) | Ty::Seq(t) => walk(t, depth + 1, left),
+                Ty::Option(t) | Ty::Seq(t) | Ty::Array(t, _) => walk(t, depth + 1, left),
                 Ty::Result(t, e) => walk(t, depth + 1, left) && walk(e, depth + 1, left),
                 Ty::Tuple(items) => items.iter().all(|t| walk(t, depth + 1, left)),
                 Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::FsError | Ty::Listener | Ty::Proc => true,
@@ -74,14 +80,25 @@ impl Ty {
     }
 
     /// 探针能交出去的值：数字、布尔、文字，和由它们拼成的 Option、Result、元组。
-    /// 一串值（`Seq`）、结论、系统里的东西都不行。
+    /// 一串值（`Seq`）、数组、结论、系统里的东西都不行。数组的成员、函数的参数和返回值也只能是这样的值。
     pub fn is_data(&self) -> bool {
         match self {
             Ty::Int | Ty::Bool | Ty::Str => true,
             Ty::Option(t) => t.is_data(),
             Ty::Result(t, e) => t.is_data() && e.is_data(),
             Ty::Tuple(items) => items.iter().all(Ty::is_data),
-            Ty::Unit | Ty::Never | Ty::Finding | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Seq(_) => false,
+            Ty::Unit | Ty::Never | Ty::Finding | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Seq(_) | Ty::Array(..) => false,
+        }
+    }
+
+    /// 这种值里有没有数组。有的话，它只能放在不可变的变量里。
+    pub fn has_array(&self) -> bool {
+        match self {
+            Ty::Array(..) => true,
+            Ty::Option(t) | Ty::Seq(t) => t.has_array(),
+            Ty::Result(t, e) => t.has_array() || e.has_array(),
+            Ty::Tuple(items) => items.iter().any(Ty::has_array),
+            Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::FsError | Ty::Listener | Ty::Proc => false,
         }
     }
 
@@ -89,7 +106,7 @@ impl Ty {
     pub fn has_text(&self) -> bool {
         match self {
             Ty::Str => true,
-            Ty::Option(t) | Ty::Seq(t) => t.has_text(),
+            Ty::Option(t) | Ty::Seq(t) | Ty::Array(t, _) => t.has_text(),
             Ty::Result(t, e) => t.has_text() || e.has_text(),
             Ty::Tuple(items) => items.iter().any(Ty::has_text),
             Ty::Int | Ty::Bool | Ty::Unit | Ty::Never | Ty::Finding | Ty::FsError | Ty::Listener | Ty::Proc => false,
@@ -111,6 +128,7 @@ impl Ty {
             Ty::Option(_) => "Option",
             Ty::Result(..) => "Result",
             Ty::Seq(_) => "Seq",
+            Ty::Array(..) => "Array",
             Ty::Tuple(_) => "元组",
         }
     }
@@ -123,6 +141,7 @@ impl fmt::Display for Ty {
             Ty::Option(t) => write!(f, "Option<{t}>"),
             Ty::Result(t, e) => write!(f, "Result<{t}, {e}>"),
             Ty::Seq(t) => write!(f, "Seq<{t}>"),
+            Ty::Array(t, max) => write!(f, "[{t}; max {max}]"),
             Ty::Tuple(items) => {
                 f.write_str("(")?;
                 for (i, t) in items.iter().enumerate() {
@@ -147,6 +166,16 @@ mod tests {
         assert_eq!(Ty::option(Ty::Tuple(vec![Ty::Str, Ty::Int])).to_string(), "Option<(Str, Int)>");
         assert_eq!(Ty::result(Ty::seq(Ty::Str), Ty::FsError).to_string(), "Result<Seq<Str>, FsError>");
         assert_eq!(Ty::Unit.to_string(), "()");
+        assert_eq!(Ty::option(Ty::array(Ty::Str, 8)).to_string(), "Option<[Str; max 8]>");
+    }
+
+    #[test]
+    fn arrays_are_not_data_and_are_found_wherever_they_hide() {
+        let parts = Ty::array(Ty::Str, 8);
+        assert!(!parts.is_data() && parts.has_array() && parts.has_text());
+        assert!(Ty::option(parts.clone()).has_array() && Ty::Tuple(vec![Ty::Int, parts.clone()]).has_array());
+        assert!(!Ty::option(Ty::Tuple(vec![Ty::Str, Ty::Int])).has_array());
+        assert!(!Ty::array(Ty::Int, 3).has_text() && parts.fits());
     }
 
     #[test]

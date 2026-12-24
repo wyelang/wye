@@ -85,8 +85,12 @@ fn no_corner_of_the_program_escapes() {
         "return if X { Finding::hit(\"有\") } else { Finding::pass() };",
         "if X { Finding::hit(\"有\") } else { Finding::pass() }",
         "{ { { if X { } } } } Finding::pass()",
+        "let a = [true, X]; for b in a { if b { } } Finding::pass()",
+        "for b in [X] { if b { } } Finding::pass()",
+        "let a = [1, 2]; if a[if X { 0 } else { 1 }] > 0 { } Finding::pass()",
+        "let Some(a) = \"a:b\".split(if X { \":\" } else { \",\" }).collect(max: 4) else { return Finding::pass(); }; if a.len() > 0 { } Finding::pass()",
     ];
-    assert_eq!(corners.len(), 28);
+    assert_eq!(corners.len(), 32);
     for corner in corners {
         // 没塞东西时，这段程序本身是通得过的：下面被拒，只能是因为塞进去的那一次调用。
         let plain = source("", &corner.replace('X', "true"));

@@ -1,0 +1,7 @@
+// 期望 2:14 函数交不出数组
+fn pair() -> [Int; max 2] { [1, 2] }
+check t() -> Finding total {
+    let p = pair();
+    if p.len() > 0 { }
+    Finding::pass()
+}

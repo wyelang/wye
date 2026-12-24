@@ -1,0 +1,6 @@
+// 期望 4:41 if 的两个分支要给出同一种值
+check t() -> Finding total {
+    let a = [1, 2];
+    let c = if a.len() > 1 { a } else { [3, 4, 5] };
+    Finding::pass()
+}

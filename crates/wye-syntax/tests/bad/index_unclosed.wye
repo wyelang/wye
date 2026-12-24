@@ -1,0 +1,6 @@
+// 期望 4:16 这里应该是 `]`
+check t() -> Finding total {
+    let a = [1, 2];
+    let b = a[0;
+    Finding::pass()
+}

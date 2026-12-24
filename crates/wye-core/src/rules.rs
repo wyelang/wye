@@ -28,6 +28,8 @@ pub const MAX_TERMS: usize = 16;
 pub const MAX_RELS: usize = 16;
 /// 一个程序最多带这么多条理由。
 pub const MAX_PROOFS: usize = 4096;
+/// 一个数组最多这么多个成员。
+pub const MAX_ARRAY: u32 = 256;
 
 /// 哪里不合规矩，怎么改。
 #[derive(Clone, Debug, PartialEq, Eq)]

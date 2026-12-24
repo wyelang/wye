@@ -30,12 +30,17 @@ fn admit_typed(text: &str, typed: Result<wye_core::ir::Program, wye_syntax::Diag
     };
     let at = Default::default();
     wye_bounds::prove(&mut program).unwrap();
+    // 用了数组的探针要写内存预算，别的不许写。
+    let arrays = program.uses_arrays();
     let Ok(worst) = wye_bounds::measure(&program) else {
         program.contract.steps = Some(Limit { value: u64::MAX, at });
+        program.contract.bytes = arrays.then_some(Limit { value: u64::MAX, at });
         chitin::check(program).expect_err(text);
         return None;
     };
+    assert_eq!(worst.bytes > 0, arrays, "{text}");
     program.contract.steps = Some(Limit { value: worst.steps, at });
+    program.contract.bytes = arrays.then_some(Limit { value: worst.bytes, at });
     wye_bounds::check(&program).unwrap();
     let admitted = chitin::check(program).unwrap_or_else(|e| panic!("前端放行了，几丁没有：{e}\n{text}"));
     assert_eq!(admitted.steps(), worst.steps, "{text}");

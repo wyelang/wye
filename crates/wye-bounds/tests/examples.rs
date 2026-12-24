@@ -1,4 +1,4 @@
-//! `wye/examples/*.wye`：16 个样例四层都过，预算是按算出来的最坏情况写的，少给一步都过不了。
+//! `wye/examples/*.wye`：17 个样例四层都过，预算是按算出来的最坏情况写的，少给一步都过不了。
 
 use std::path::{Path, PathBuf};
 
@@ -29,7 +29,8 @@ fn sample_policy() -> Policy {
 /// 每个样例最坏要多少步、读进多少字节。价目表或者算法一变，这张表就会对不上：
 /// 那时要回头看的是 `wye_core::cost` 和 README 4.3，不是把新数字抄进来了事。
 /// 01、07、10 这三个数是对着价目表用手算过的（算式在 `rules.rs` 里同样写法的测试旁边）；其余的是钉在这里防止悄悄变化。
-const WORST: [(&str, u64, u64); 16] = [
+const WORST: [(&str, u64, u64); 17] = [
+    // 最后一个用了数组：64K 的文件，加上数组的 224 字节（变量 parts 一份，collect 交出来的那个值一份，各 7 × 16）。
     ("01_file_exists.wye", 69, 0),
     ("02_file_contains.wye", 8_280, 256 << 10),
     ("03_file_lacks.wye", 8_285, 256 << 10),
@@ -46,12 +47,13 @@ const WORST: [(&str, u64, u64); 16] = [
     ("14_tmp_mount_options.wye", 6_690_890, 16 << 10),
     ("15_password_warn_age.wye", 8_274_707, 32 << 10),
     ("16_local_port_range.wye", 2_792_670, 64 << 10),
+    ("17_system_account_shell.wye", 7_180_478, (64 << 10) + 224),
 ];
 
 #[test]
 fn every_example_has_a_worst_case_and_a_budget_that_covers_it() {
     let all = examples();
-    assert_eq!(all.len(), 16);
+    assert_eq!(all.len(), 17);
     let policy = sample_policy();
     for ((name, text), (want_name, steps, bytes)) in all.iter().zip(WORST) {
         assert_eq!(name, want_name);
@@ -63,7 +65,14 @@ fn every_example_has_a_worst_case_and_a_budget_that_covers_it() {
         // 预算够用，但不是随手写个大数：不到最坏情况的一倍半。
         assert!(bounds.budget_steps() >= steps && bounds.budget_steps() < steps + steps / 2, "{name}: 最坏 {steps} 步，预算 {}", bounds.budget_steps());
         // 读文件的样例写了 bytes，而且正好是读取上限的总和；不读文件的没写。
-        assert_eq!(bounds.budget_bytes(), (bytes > 0).then_some(bytes), "{name}");
+        // 用了数组的另加数组占的那一点，预算往上取到整 K。
+        match bounds.arrays() {
+            0 => assert_eq!(bounds.budget_bytes(), (bytes > 0).then_some(bytes), "{name}"),
+            arrays => {
+                assert_eq!((arrays, name.as_str()), (224, "17_system_account_shell.wye"));
+                assert_eq!(bounds.budget_bytes(), Some(bytes.next_multiple_of(1 << 10)), "{name}");
+            }
+        }
         // 卡片是一行一行的普通文字，上面不再有“还没有核对”。
         let full = wye_bounds::card(&card, &bounds);
         assert!(full.chars().all(|c| c == '\n' || !c.is_control()) && !full.contains("还没有核对"), "{name}");

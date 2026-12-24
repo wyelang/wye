@@ -680,8 +680,17 @@ fn a_difference_between_two_numbers_can_bound_a_loop() {
     assert!(refused(READS, &format!("{READ} {TWO} {LOW} if hi >= lo && hi <= lo + 10 {{ }} {looped} {PASS}")).contains("算不出来"));
     // 关系只用来说明“算不出来的地方其实没事”，不替别的检查开脱：lo 没限住，lo + 10 照样可能溢出。
     assert!(refused(READS, &format!("{READ} {TWO} if hi < lo || hi > lo + 10 {{ {LEAVE} }} {looped} {PASS}")).contains("超出 Int 范围"));
-    // `a || b` 里算 b 的时候，还不知道 a 不成立：hi - lo 写在同一个条件里是算不了的，要拆成两个 if。
-    assert!(refused(READS, &format!("{READ} {TWO} {LOW} if hi < lo || hi - lo > 10 {{ {LEAVE} }} {looped} {PASS}")).contains("超出 Int 范围"));
+    // `a || b` 里只有 a 不成立才去算 b：算 hi - lo 的时候已经知道 hi 不比 lo 小。步数和上面 `near` 那一种一样。
+    assert_eq!(with(&format!("{LOW} if hi < lo || hi - lo > 10 {{ {LEAVE} }} {looped}")) - plain, 13 + 15 + 3 + round(10));
+    // `a && b` 里只有 a 成立才去算 b。语句 1 + if 1 + && 1 + 两个比较 3 + 5 + 分支 4。
+    assert_eq!(with(&format!("{LOW} if lo <= hi && hi - lo <= 10 {{ {LEAVE} }}")) - plain, 13 + 15);
+    // 方向反了就不行：`a || b` 的 b 是在 a 不成立的时候算的，那时候 hi 比 lo 小，差可以小到装不下。
+    assert!(refused(READS, &format!("{READ} {TWO} {LOW} if lo <= hi || hi - lo <= 10 {{ {LEAVE} }} {PASS}")).contains("超出 Int 范围"));
+    // 左边知道的事出了这个 `&&` 就不算数了。
+    assert!(refused(READS, &format!("{READ} {TWO} {LOW} if (lo <= hi && hi - lo <= 10) || hi - lo > 20 {{ {LEAVE} }} {PASS}")).contains("超出 Int 范围"));
+    // 除数也一样：左边说了它比 0 大，右边才除。语句 1 + if 1 + && 1 + 比较 3 + (除法 3 + 比较 2) + 分支 4。
+    assert_eq!(with(&format!("if lo > 0 && 100 / lo > 3 {{ {LEAVE} }} if hi == 0 {{ }}")) - plain, 15 + 5); // 后面那个用一下 hi 的 if 是 5 步
+    assert!(refused(READS, &format!("{READ} {TWO} if lo > 0 || 100 / lo > 3 {{ {LEAVE} }} if hi == 0 {{ }} {PASS}")).contains("除数"));
     assert!(worst(READS, &format!("{READ} {TWO} {LOW} if hi < lo {{ {LEAVE} }} if hi > lo + 10 {{ {LEAVE} }} if hi - lo > 5 {{ {HIT} }} {PASS}")).is_ok());
 }
 
@@ -794,4 +803,155 @@ fn a_relation_can_show_a_divisor_is_not_zero() {
     assert_eq!(program.proofs.iter().map(|p| p.what).collect::<Vec<_>>(), [wye_core::ir::What::Lower]);
     // 只知道不比 lo 小：差可能是 0。
     assert!(refused(READS, &format!("{READ} {TWO} {small} if hi < lo {{ {LEAVE} }} {divide} {PASS}")).contains("除数可能是 0"));
+}
+
+/// 一行最多 4 段，收成数组。let：语句 1 + 模式 2 + collect 1 + split 1 + 两段文字 2 + 数字 1 = 8 步；
+/// 切一遍 63 + 5 + 1 粒；收的时候从头再切一遍 63 + 5 粒；收进来的每个成员 1 步（5 个字节最多 6 段，数组最多 4 个：4 步）；else 里 4 步。
+const PARTS: &str = "let Some(parts) = \"a:b:c\".split(\":\").collect(max: 4) else { return Finding::skipped(\"太多\"); };";
+const PARTS_GRAINS: u64 = (8 + 4 + 4) * 64 + 69 + 68;
+
+#[test]
+fn an_array_costs_its_members_and_an_index_is_one_more_node() {
+    // 直接写出来的数组：语句 1 + 模式 1 + 数组 1 + 三个数 3。
+    // if：语句 1 + if 1 + 比较 1 + 下标 1 + 里面的数 1 + len 1 + 变量 1。被取下标的那个数组不是一个表达式，不另算。
+    assert_eq!(steps("", &format!("let a = [1, 2, 3]; if a[2] > a.len() {{ }} {PASS}")), 6 + 7 + 1);
+    // 收来的数组（见 PARTS）。外面的 if：语句 1 + if 1 + 比较 1 + len 1 + 变量 1 + 数 1；里面的 if 是块的值：if 1 + is_empty 1 + 下标 1 + 数 1 + 离开 4；结论 1。
+    assert_eq!(steps("", &format!("{PARTS} if parts.len() > 2 {{ if parts[2].is_empty() {{ {HIT} }} }} {PASS}")), from_grains(PARTS_GRAINS + (6 + 8 + 1) * 64));
+    // `max:` 多一个，多一步；这串值本来就没有那么多的时候，按它最多有几个算（"a:b:c" 5 个字节，最多 6 段）。
+    let collect = |max: u32| steps("", &format!("let Some(parts) = \"a:b:c\".split(\":\").collect(max: {max}) else {{ return Finding::skipped(\"太多\"); }}; if parts.len() > 2 {{ }} {PASS}"));
+    assert_eq!(collect(5) - collect(4), 1);
+    assert_eq!(collect(6) - collect(5), 1);
+    assert_eq!(collect(7), collect(6));
+    assert_eq!(collect(256), collect(6));
+    // 一个一个走：圈数是数组最多有几个；不用再切，不另收扫文字的钱。for：语句 1 + 变量 1；每圈：圈 1 + 模式 1 + if 1 + 调用 1 + 变量 1 + 离开 4。
+    assert_eq!(steps("", &format!("{PARTS} for p in parts {{ if p.is_empty() {{ {HIT} }} }} {PASS}")), from_grains(PARTS_GRAINS + (2 + 4 * 9 + 1) * 64));
+    // 成员是从那段文字里切出来的，每个最长就是那段文字的长度。走数组不摊：每圈都按最长的收，比一次 63 + 5 + 1 粒。
+    assert_eq!(steps("", &format!("{PARTS} for p in parts {{ if p == \"x\" {{ {HIT} }} }} {PASS}")), from_grains(PARTS_GRAINS + (2 + 4 * 10 + 1) * 64 + 4 * 69));
+    // 直接写出来的数组拿来走：for 语句 1 + 数组 1 + 两段文字 2；两圈。
+    assert_eq!(steps("", &format!("for p in [\"/a\", \"/b\"] {{ if p.is_empty() {{ {HIT} }} }} {PASS}")), 4 + 2 * 9 + 1);
+    // 成员是元组：let 语句 1 + 模式 1 + 数组 1 + 两个元组各 3；取出来拆开：语句 1 + 模式 3 + 下标 1 + 数 1；if：语句 1 + if 1 + && 1 + 调用 2 + 比较 3。
+    assert_eq!(steps("", &format!("let a = [(\"a\", 1), (\"b\", 2)]; let (x, y) = a[1]; if x.is_empty() && y > 0 {{ }} {PASS}")), 9 + 6 + 8 + 1);
+}
+
+/// 下标不会越界：要么看范围就知道，要么带一条理由（下标 − 长度 + 1 <= 0），理由挂在取下标的那个式子上。
+#[test]
+fn an_index_is_shown_to_be_inside_the_array() {
+    use wye_core::ir::What;
+    let whats = |body: &str| proved("", "", &format!("{body} {PASS}")).unwrap_or_else(|d| panic!("{body}\n{}", d.msg)).1.proofs.iter().map(|p| p.what).collect::<Vec<_>>();
+    let no = |body: &str| refused("", &format!("{body} {PASS}"));
+    let take = format!("if parts[2].is_empty() {{ {HIT} }}");
+    // 直接写出来的数组，长度是知道的：看范围就够，不带理由。
+    assert!(whats("let a = [1, 2, 3]; if a[2] > 0 { }").is_empty());
+    assert_eq!(no("let a = [1, 2, 3]; if a[3] > 0 { }"), "下标超出了数组 `a` 的长度：它只有 3 个成员，下标最大到 2");
+    assert_eq!(no("let a = [1, 2, 3]; if a[-1] > 0 { }"), "下标可能是负数");
+    // 收来的数组只知道最多几个：先看够不够长。条件把数组的长度收窄了，还是看范围，不带理由。
+    assert_eq!(no(&format!("{PARTS} {take}")), "下标可能超出数组 `parts` 的长度：它可能一个成员都没有");
+    assert!(whats(&format!("{PARTS} if parts.len() > 2 {{ {take} }}")).is_empty());
+    assert!(whats(&format!("{PARTS} if parts.len() < 3 {{ {LEAVE} }} {take}")).is_empty());
+    assert!(whats(&format!("{PARTS} if parts.len() != 3 {{ {LEAVE} }} {take}")).is_empty());
+    assert!(whats(&format!("{PARTS} if parts.len() == 3 {{ {take} }}")).is_empty());
+    assert!(whats(&format!("{PARTS} if 2 < parts.len() {{ {take} }}")).is_empty());
+    assert_eq!(no(&format!("{PARTS} if parts.len() < 2 {{ {LEAVE} }} {take}")), "下标可能超出数组 `parts` 的长度：只知道它至少有 2 个成员");
+    assert_eq!(no(&format!("{PARTS} if parts[4].is_empty() {{ {HIT} }}")), "下标超出了数组 `parts` 的长度：它最多 4 个成员，下标最大到 3");
+    // 条件里没有离开，出了 if 就不算数。
+    assert!(no(&format!("{PARTS} if parts.len() > 2 {{ }} {take}")).contains("它可能一个成员都没有"));
+    // 看的是另一个数组的长度：不算数。
+    assert!(no(&format!("{PARTS} let other = [1, 2, 3]; if other.len() > 2 {{ {take} }}")).contains("它可能一个成员都没有"));
+
+    // 下标是循环变量：光看范围不够（i 最大到 3，数组可能是空的），要靠“i 比长度小”。一条理由。
+    let walk = format!("{PARTS} for i in 0..parts.len() {{ if parts[i].is_empty() {{ {HIT} }} }}");
+    assert_eq!(whats(&walk), [What::Index]);
+    // for：语句 1 + 数 1 + len 1 + 变量 1；每圈：圈 1 + 模式 1 + if 1 + 调用 1 + 下标 1 + 变量 1 + 离开 4；最多 4 圈；结论 1。
+    assert_eq!(steps("", &format!("{walk} {PASS}")), from_grains(PARTS_GRAINS + (4 + 4 * 10 + 1) * 64));
+    // 前一个和后一个比：i 从 1 开始，i - 1 不是负数（看范围），比长度小要理由；parts[i] 又一条。
+    assert_eq!(whats(&format!("{PARTS} for i in 1..parts.len() {{ if parts[i - 1] == parts[i] {{ {HIT} }} }}")), [What::Index, What::Index]);
+    // 走过了头、往后多看一个、往前多看一个：都拒。
+    assert!(no(&format!("{PARTS} for i in 0..parts.len() + 1 {{ if parts[i].is_empty() {{ {HIT} }} }}")).contains("下标可能超出数组 `parts` 的长度"));
+    assert!(no(&format!("{PARTS} for i in 0..parts.len() {{ if parts[i + 1].is_empty() {{ {HIT} }} }}")).contains("下标可能超出数组 `parts` 的长度"));
+    assert_eq!(no(&format!("{PARTS} for i in 0..parts.len() {{ if parts[i - 1].is_empty() {{ {HIT} }} }}")), "下标可能是负数");
+    // 自己比：if 里面知道 i 比长度小。
+    // for：语句 1 + 两个数 2；每圈：圈 1 + 模式 1 + 外面的 if 5（if、比较、变量、len、变量）+ 里面的 if 8；10 圈。
+    let guarded = format!("{PARTS} for i in 0..10 {{ if i < parts.len() {{ if parts[i].is_empty() {{ {HIT} }} }} }}");
+    assert_eq!(whats(&guarded), [What::Index]);
+    assert_eq!(steps("", &format!("{guarded} {PASS}")), from_grains(PARTS_GRAINS + (3 + 10 * 15 + 1) * 64));
+
+    // 长度先放进变量：这个变量就是长度，判断它等于判断长度。
+    let named = format!("{PARTS} let n = parts.len(); if n < 3 {{ {LEAVE} }} {take}");
+    assert_eq!(whats(&named), [What::Index]);
+    // let：语句 1 + 模式 1 + len 1 + 变量 1；if：语句 1 + if 1 + 比较 3 + 离开 4；if：语句 1 + if 1 + 调用 1 + 下标 1 + 数 1 + 离开 4；结论 1。
+    assert_eq!(steps("", &format!("{named} {PASS}")), from_grains(PARTS_GRAINS + (4 + 9 + 9 + 1) * 64));
+    // 最后一个：长度减一。减出来可能是 -1，先挡住。
+    assert_eq!(whats(&format!("{PARTS} let last = parts.len() - 1; if last < 0 {{ {LEAVE} }} if parts[last].is_empty() {{ {HIT} }}")), [What::Index]);
+    assert_eq!(no(&format!("{PARTS} let last = parts.len() - 1; if parts[last].is_empty() {{ {HIT} }}")), "下标可能是负数");
+    // 从文字里来的数当下标：两头都要限住。
+    let from_text = |guard: &str| format!("{PARTS} let Some(n) = \"2\".parse_int() else {{ {LEAVE} }}; {guard} if parts[n].is_empty() {{ {HIT} }}");
+    assert_eq!(no(&from_text("")), "下标可能是负数");
+    assert!(no(&from_text(&format!("if n < 0 {{ {LEAVE} }}"))).contains("下标可能超出数组 `parts` 的长度"));
+    assert_eq!(whats(&from_text(&format!("if n < 0 || n >= parts.len() {{ {LEAVE} }}"))), [What::Index]);
+    // 可变的计数器当下标：它的范围是算出来的。最多加两回（0 到 2）、数组有 3 个：看范围就够；最多加三回就不行了。
+    let counted = |rounds: u32| format!("let a = [1, 2, 3]; let mut n = 0; for i in 0..{rounds} {{ if i > 5 {{ n += 1; }} }} if a[n] > 0 {{ }}");
+    assert!(whats(&counted(2)).is_empty());
+    assert_eq!(no(&counted(3)), "下标可能超出数组 `a` 的长度：它只有 3 个成员");
+}
+
+/// 数组占的内存：每个成员按类型算（Int、Bool 8 字节，Str 16 字节，Option 再加 8 字节，元组是各项加起来），乘上最多几个。
+/// 放数组的每个变量算一份，程序里每一处算出数组的式子算一份（读变量不算）。和走哪条路、转几圈没有关系。
+#[test]
+fn arrays_count_toward_memory() {
+    let bytes = |contract: &str, body: &str| worst(contract, &format!("{body} {PASS}")).unwrap_or_else(|d| panic!("{body}\n{}", d.msg)).bytes;
+    // 变量 3 × 8，写出来的那个式子 3 × 8。
+    assert_eq!(bytes("", "let a = [1, 2, 3]; if a[2] > a.len() { }"), 24 + 24);
+    // 没有放进变量的也算。
+    assert_eq!(bytes("", &format!("for p in [\"/a\", \"/b\"] {{ if p.is_empty() {{ {HIT} }} }}")), 2 * 16);
+    // 收来的按 `max:` 算，不管实际收到几个：变量 4 × 16，collect 那个式子 4 × 16。
+    assert_eq!(bytes("", &format!("{PARTS} if parts.len() > 2 {{ }}")), 64 + 64);
+    // 成员是 (Str, Int)：一个 24 字节。
+    assert_eq!(bytes("", "let a = [(\"a\", 1), (\"b\", 2)]; let (x, y) = a[1]; if x.is_empty() && y > 0 { }"), 48 + 48);
+    // 成员是 Option<Int>：一个 16 字节。
+    assert_eq!(bytes("", "let a = [Some(1), None, Some(3)]; match a[0] { Some(_) => {}, None => {} }"), 48 + 48);
+    // 换个名字是又一个变量；if、else 的那个块、写出来的两个数组各是一处式子：三个变量 72，四处式子 96。
+    assert_eq!(bytes("", "let a = [1, 2, 3]; let b = a; let c = if b.len() > 2 { b } else { [4, 5, 6] }; if a[0] + c[0] > 0 { }"), 72 + 96);
+    // 在循环里收：同一个变量同一时刻只放着一个，不按圈数乘。和读进来的文件内容加在一起。
+    let looped = format!("{READ} for line in text.lines() {{ let Some(parts) = line.split(\":\").collect(max: 3) else {{ continue; }}; if parts.len() > 1 {{ if parts[1].is_empty() {{ {HIT} }} }} }}");
+    assert_eq!(bytes(READS, &looped), 1024 + 48 + 48);
+    // 函数里的数组也算，调用几次都只算一份：变量 8 × 16，collect 那个式子 8 × 16。
+    let third = "fn third(line: Str) -> Str { let Some(p) = line.split(\":\").collect(max: 8) else { return \"\"; }; if p.len() < 3 { return \"\"; } p[2] }";
+    assert_eq!(with_fns(third, "", &format!("if third(\"a:b:c\") == third(\"x\") {{ }} {PASS}")).unwrap().bytes, 128 + 128);
+}
+
+#[test]
+fn the_memory_budget_covers_arrays() {
+    let check = |contract: &str, body: &str| check_source(&program(contract, body), None).map(|(_, card, bounds)| (wye_bounds::line(&card, &bounds), wye_bounds::card(&card, &bounds))).map_err(|d| (d.msg, d.hint.unwrap_or_default()));
+    // 最坏 14 步、数组 48 字节（见上面两条）。
+    let body = format!("let a = [1, 2, 3]; if a[2] > a.len() {{ }} {PASS}");
+    let (line, card) = check("budget steps 14, bytes 48 total", &body).unwrap();
+    assert_eq!(line, "什么都不碰；1 种结论；最坏 14 步（预算 14）；不读文件，数组 48 字节（预算 48 字节）；一定终止");
+    assert!(card.ends_with("\n上限（已核对：最坏情况也不会超过）\n  步数：最坏 14 步，预算 14 步\n  内存：不读文件，数组最多占 48 字节，预算 48 字节\n  一定终止：循环都有上界；不会除以零，算术不会溢出，下标不会越界\n"), "{card}");
+    // 不能不写，不能窄；报错里给出该写多少。
+    assert_eq!(check("budget steps 14 total", &body).unwrap_err(), ("契约里没有写内存预算".to_string(), "这项检查的数组最多占 48 字节。在 budget 里加上：bytes 48".to_string()));
+    assert_eq!(check("budget steps 14, bytes 47 total", &body).unwrap_err(), ("数组最多要占 48 字节，契约只给了 47 字节".to_string(), "把它改成 bytes 48；或者把数组的 max: 调小。数组是按“最多几个成员”算的，程序里每提到一次算一份".to_string()));
+    // 又读文件又用数组：加起来。读 1K；parts 这个变量 8 × 16，collect 那个式子 8 × 16。
+    let both = format!("{READ} let Some(parts) = text.split(\":\").collect(max: 8) else {{ return Finding::skipped(\"太多\"); }}; if parts.len() > 0 {{ }} {PASS}");
+    assert_eq!(check("reads \"/etc/x\" budget steps 1000, bytes 1K total", &both).unwrap_err().0, "最多要占 1,280 字节（读进 1 KB 文件内容，数组 256 字节），契约只给了 1 KB");
+    assert_eq!(check("reads \"/etc/x\" budget steps 1000 total", &both).unwrap_err().1, "这项检查最多占 1,280 字节：读进 1 KB 文件内容，数组 256 字节。在 budget 里加上：bytes 1_280");
+    let (line, card) = check("reads \"/etc/x\" budget steps 1000, bytes 2K total", &both).unwrap();
+    assert!(line.ends_with("读进 1 KB，数组 256 字节（预算 2 KB）；一定终止"), "{line}");
+    assert!(card.contains("\n  内存：最多读进 1 KB 文件内容，数组最多占 256 字节，预算 2 KB\n"), "{card}");
+    // 没用数组的程序，卡片上一个字不变。
+    let (_, card) = check("budget steps 1 total", PASS).unwrap();
+    assert!(card.ends_with("  内存：不读文件\n  一定终止：循环都有上界；不会除以零，算术不会溢出\n"), "{card}");
+}
+
+/// 探针用了数组也要写内存预算；没用数组的探针照旧不许写（权限那一层拦的）。
+#[test]
+fn a_probe_with_arrays_states_its_memory() {
+    let probe = |budget: &str| format!("probe third(line: Str max 64) -> Str budget {budget} total {{ let Some(parts) = line.split(\":\").collect(max: 8) else {{ return \"\"; }}; if parts.len() < 3 {{ return \"\"; }} parts[2] }}");
+    // parts 这个变量 8 × 16，collect 那个式子 8 × 16。
+    let (_, _, bounds) = check_source(&probe("steps 1000, bytes 256"), None).unwrap_or_else(|d| panic!("{}", d.msg));
+    assert_eq!((bounds.bytes(), bounds.arrays()), (256, 256));
+    assert_eq!(check_source(&probe("steps 1000"), None).unwrap_err().msg, "契约里没有写内存预算");
+    assert_eq!(check_source(&probe("steps 1000, bytes 255"), None).unwrap_err().msg, "数组最多要占 256 字节，契约只给了 255 字节");
+    let plain = check_source("probe p(a: Str max 9) -> Bool budget steps 9, bytes 9 total { a.is_empty() }", None).unwrap_err();
+    assert_eq!(plain.msg, "探针的契约里不能有这一项");
+    assert!(plain.hint.unwrap().contains("用了数组的再写 bytes"));
 }

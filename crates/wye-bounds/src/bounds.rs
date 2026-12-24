@@ -17,13 +17,18 @@
 //! 程序可以带着理由（[`wye_core::ir::Proof`]），这里照着核对；理由是 [`prove`] 找出来的，找的那部分不可信，核对的这部分才算数。
 //!
 //! 会停，靠的是三件事：语法里没有 `while`，函数不能调用自己（S1、S9）；每个 `for` 遍历的东西都有上界（这里核对）；
-//! 标准库里没有不会停的函数。不崩溃，靠的是：没有下标和 `unwrap`（S1、S2）；
-//! 除数不会是 0、算术不会溢出（这里核对）。
+//! 标准库里没有不会停的函数。不崩溃，靠的是：没有 `unwrap`（S1、S2）；
+//! 除数不会是 0、算术不会溢出、下标不会越界（这里核对）。
+//!
+//! 数组（S14）：值里记着它有几个成员（[`Abs::Arr`]）。`parts[i]` 要 `i` 不是负数、比长度小：
+//! 光看范围看得出来就过（`if parts.len() < 7 { continue; }` 以后取 `parts[6]`）；不然靠关系——
+//! 在一次式子里，放数组的变量就代表它的长度，所以 `for i in 0..parts.len()` 里的 `parts[i]` 有理由可找。
 
 use wye_core::cost::{GRAIN, MAX_FILES, MAX_FILE_NAME, MAX_LISTENERS, MAX_MODE, MAX_NAME, MAX_PID, MAX_PORT, MAX_PROCS, SYSTEM};
 use std::collections::HashSet;
 
 use wye_core::ir::{At, BinOp, Block, Expr, ExprKind, FnContract, Function, Iter, LocalId, Need, Pat, Program, Rel, Stmt, UnOp, What};
+use wye_core::rules::MAX_ARRAY;
 use wye_core::stdlib::{Field, Func, Variant};
 use wye_core::ty::Ty;
 use wye_core::walk;
@@ -53,7 +58,7 @@ const WORK: u64 = 4_000_000;
 pub struct Measured {
     /// 最坏要这么多步。
     pub steps: u64,
-    /// 各次 `fs::read`、`fs::read_dir` 的 `max:` 加起来（在循环里的按圈数算）。
+    /// 各次 `fs::read`、`fs::read_dir` 的 `max:` 加起来（在循环里的按圈数算），再加上数组占的（`wye_core::cost::array_bytes`）。
     pub bytes: u64,
 }
 
@@ -130,8 +135,9 @@ fn run(program: &Program, notes: &Notes) -> R<Measured> {
     let left: Vec<LocalId> = cost.per.keys().copied().collect();
     cost.settle(&left, &cx.root_max);
     let steps = cost.fixed.div_ceil(u128::from(GRAIN));
-    match (u64::try_from(steps), u64::try_from(cx.bytes)) {
-        (Ok(steps), Ok(bytes)) if cost.fixed < u128::MAX && cx.bytes < u128::MAX => Ok(Measured { steps, bytes }),
+    let held = cx.bytes.saturating_add(u128::from(wye_core::cost::array_bytes(program)));
+    match (u64::try_from(steps), u64::try_from(held)) {
+        (Ok(steps), Ok(bytes)) if cost.fixed < u128::MAX && held < u128::from(u64::MAX) => Ok(Measured { steps, bytes }),
         _ => Err(Diag::new(span(program.at), "最坏情况下要花的步数或内存太大，算不出来").hint("把循环的圈数、读取的 max: 调小；循环套循环时，圈数是乘起来的")),
     }
 }
@@ -356,10 +362,10 @@ impl<'a> Cx<'a> {
         self.notes.seek && !self.quiet
     }
 
-    /// 不可变的 `Int` 变量现在在什么范围里；别的什么都不知道。
+    /// 不可变的 `Int` 变量现在在什么范围里；放数组的变量，是它的长度在什么范围里；别的什么都不知道。
     fn range_now(&self, id: LocalId) -> (i64, i64) {
         match self.vals.get(id as usize) {
-            Some(Some(Abs::Int(r))) => (r.lo, r.hi),
+            Some(Some(Abs::Int(r) | Abs::Arr(_, r))) => (r.lo, r.hi),
             _ => (i64::MIN, i64::MAX),
         }
     }
@@ -713,6 +719,7 @@ impl<'a> Cx<'a> {
                 };
                 Abs::Seq(Box::new(self.top(item)), count)
             }
+            Ty::Array(item, max) => Abs::Arr(Box::new(self.top(item)), Range { lo: 0, hi: i64::from(*max) }),
             Ty::Never => Abs::Nothing,
             Ty::Bool | Ty::Unit | Ty::Finding | Ty::FsError | Ty::Listener | Ty::Proc => Abs::Plain,
         }
@@ -728,6 +735,10 @@ impl<'a> Cx<'a> {
             (Abs::Res(x, e), Ty::Result(t, f)) => Abs::Res(Box::new(self.fit(*x, t)), Box::new(self.fit(*e, f))),
             (Abs::Tuple(items), Ty::Tuple(tys)) if items.len() == tys.len() => Abs::Tuple(items.into_iter().zip(tys).map(|(x, t)| self.fit(x, t)).collect()),
             (Abs::Seq(x, count), Ty::Seq(t)) => Abs::Seq(Box::new(self.fit(*x, t)), count),
+            (Abs::Arr(x, len), Ty::Array(t, max)) => {
+                let all = Range { lo: 0, hi: i64::from(*max) };
+                Abs::Arr(Box::new(self.fit(*x, t)), len.meet(all).unwrap_or(all))
+            }
             (_, ty) => self.top(ty),
         }
     }
@@ -983,6 +994,8 @@ impl<'a> Cx<'a> {
                 cost.add(&c);
                 let (item, count) = match self.fit(abs, &seq.ty) {
                     Abs::Seq(item, count) => (*item, count),
+                    // 数组：有几个成员转几圈。成员早就切好了，不用再扫，也没有“各段加起来不超过整段”这回事。
+                    Abs::Arr(item, len) => (*item, Count { max: len.hi.max(0) as u64, text: None }),
                     // 这里不会有值：一圈也不转。
                     _ => (Abs::Nothing, Count { max: 0, text: None }),
                 };
@@ -1121,6 +1134,17 @@ impl<'a> Cx<'a> {
                 };
                 (abs, cost)
             }
+            ExprKind::Binary(op @ (BinOp::And | BinOp::Or), a, b) => {
+                // 右边只在左边是真（`&&`）或假（`||`）的时候才算：算右边的时候，左边说的就是已知的。
+                // 账照两边都算了来记。
+                let (_, mut cost) = self.expr(a)?;
+                let undo = self.mark();
+                self.assume(a, *op == BinOp::And);
+                let (_, c) = self.expr(b)?;
+                self.restore(undo);
+                cost.add(&c);
+                (Abs::Plain, cost)
+            }
             ExprKind::Binary(op, a, b) => {
                 let (x, mut cost) = self.expr(a)?;
                 let (y, c) = self.expr(b)?;
@@ -1141,6 +1165,33 @@ impl<'a> Cx<'a> {
             ExprKind::Tuple(items) => {
                 let (vals, cost) = self.all(items)?;
                 (if vals.is_empty() { Abs::Plain } else { Abs::Tuple(vals) }, cost)
+            }
+            ExprKind::Array(items) => {
+                let (vals, cost) = self.all(items)?;
+                let len = Range::one(vals.len() as i64);
+                let item = vals.into_iter().try_fold(Abs::Nothing, join);
+                let item = match (item, &e.ty) {
+                    (Some(item), _) => item,
+                    (None, Ty::Array(t, _)) => self.top(t),
+                    (None, _) => Abs::Plain,
+                };
+                (Abs::Arr(Box::new(item), len), cost)
+            }
+            ExprKind::Index(id, index) => {
+                let (i, cost) = self.expr(index)?;
+                let item = match self.read(*id) {
+                    Abs::Arr(item, len) => {
+                        self.within(e, *id, index, Self::range_of(&i), len)?;
+                        *item
+                    }
+                    // 这个数组不会有值：这里走不到。
+                    Abs::Nothing => Abs::Nothing,
+                    _ => {
+                        self.within(e, *id, index, Self::range_of(&i), Range { lo: 0, hi: i64::from(MAX_ARRAY) })?;
+                        self.top(&e.ty)
+                    }
+                };
+                (item, cost)
             }
             ExprKind::Block(b) => self.block(b)?,
             ExprKind::If(cond, then, other) => {
@@ -1239,6 +1290,40 @@ impl<'a> Cx<'a> {
         Ok((abs, cost))
     }
 
+    /// `array[index]` 不会越界：下标不是负数，而且比数组的长度小。
+    /// `e` 是整个式子（说“比长度小”的理由挂在它上面），`i` 是下标的范围，`len` 是数组长度的范围。
+    fn within(&self, e: &Expr, array: LocalId, index: &Expr, mut i: Range, len: Range) -> R<()> {
+        let name = self.program.locals.get(array as usize).map_or("?", |l| l.name.as_str());
+        if i.lo < 0 {
+            i = self.tighten(index, i)?;
+        }
+        if i.lo < 0 {
+            return self.fail(index.at, "下标可能是负数", "下标从 0 数起。先判断再取：if i >= 0 { … }；从文件里解析出来的数要先限制住范围", ());
+        }
+        // 光看范围：下标最大的时候，也比数组最短的时候小。
+        let by_range = i.hi < len.lo;
+        // 不然要有理由：下标 − 长度 + 1 ≤ 0。
+        let form = lin(self.program, index).and_then(|f| f.plus(&Lin::var(array), -1)).and_then(|f| f.shift(1));
+        if !self.proved(e, What::Index, form.as_ref(), !by_range)? && !by_range {
+            let hint = match index.kind {
+                ExprKind::Int(n) => format!("先看数组够不够长再取：if {name}.len() > {n} {{ … {name}[{n}] … }}；在循环里可以写 if {name}.len() <= {n} {{ continue; }}"),
+                _ => format!("先判断再取：if i < {name}.len() {{ … {name}[i] … }}（i 是下标）；或者用 for i in 0..{name}.len() 来走"),
+            };
+            // 怎么都够不着的：不是“可能”，是一定。
+            if len.hi <= i.lo {
+                let has = if len.lo == len.hi { format!("只有 {} 个成员", len.hi) } else { format!("最多 {} 个成员", len.hi) };
+                return self.fail(index.at, &format!("下标超出了数组 `{name}` 的长度：它{has}，下标最大到 {}", len.hi - 1), "下标从 0 数起：有 n 个成员的数组，最后一个是 [n - 1]", ());
+            }
+            let most = match len.lo {
+                0 => "它可能一个成员都没有".to_string(),
+                n if n == len.hi => format!("它只有 {n} 个成员"),
+                n => format!("只知道它至少有 {n} 个成员"),
+            };
+            return self.fail(index.at, &format!("下标可能超出数组 `{name}` 的长度：{most}"), &hint, ());
+        }
+        Ok(())
+    }
+
     fn all(&mut self, items: &[Expr]) -> R<(Vec<Abs>, Cost)> {
         let (mut vals, mut cost) = (Vec::with_capacity(items.len()), Cost::default());
         for item in items {
@@ -1256,7 +1341,7 @@ impl<'a> Cx<'a> {
         }
         // 接收者（或者第一个参数）是文字的话，它是什么样。
         let recv = vals.first().and_then(|v| self.text_of(v)).unwrap_or(Text { root: None, max: 0 });
-        if func.scans() && func != Func::SeqNth {
+        if func.scans() && !matches!(func, Func::SeqNth | Func::SeqCollect) {
             let texts: Vec<Text> = vals.iter().filter(|v| matches!(v, Abs::Str(_))).filter_map(|v| self.text_of(v)).collect();
             cost.add(&self.scan(&texts));
         }
@@ -1302,6 +1387,32 @@ impl<'a> Cx<'a> {
                 }
                 Some(Abs::Nothing) => Abs::Nothing,
                 _ => self.top(&e.ty),
+            },
+            Func::SeqCollect => {
+                // 最多收几个，写在类型上（类型那一层核对过它和 `max:` 后面的数字是同一个）。
+                let max = match &e.ty {
+                    Ty::Option(inner) => match **inner {
+                        Ty::Array(_, max) => u64::from(max),
+                        _ => u64::from(MAX_ARRAY),
+                    },
+                    _ => u64::from(MAX_ARRAY),
+                };
+                match vals.into_iter().next() {
+                    Some(Abs::Seq(item, count)) => {
+                        // 和取第 n 项一样要从头切起；收进来的每一个成员另收一步。
+                        cost.add(&self.scan(&count.text.into_iter().collect::<Vec<_>>()));
+                        let most = count.max.min(max);
+                        cost.add_fixed(NODE.saturating_mul(u128::from(most)));
+                        Abs::Opt(Box::new(Abs::Arr(item, Range { lo: 0, hi: most as i64 })))
+                    }
+                    Some(Abs::Nothing) => Abs::Nothing,
+                    _ => self.top(&e.ty),
+                }
+            }
+            Func::ArrayLen => match vals.first() {
+                Some(Abs::Arr(_, len)) => Abs::Int(*len),
+                Some(Abs::Nothing) => Abs::Nothing,
+                _ => Abs::Int(Range { lo: 0, hi: i64::from(MAX_ARRAY) }),
             },
         };
         Ok((abs, cost))
@@ -1375,15 +1486,20 @@ impl<'a> Cx<'a> {
         })
     }
 
-    /// 接下来的代码里 `cond` 是真（或假）：把能由它收窄的整数变量收窄。只管不可变的变量和写明的数字比大小。
+    /// 接下来的代码里 `cond` 是真（或假）：把能由它收窄的整数变量收窄。只管不可变的变量（或者数组变量的 `.len()`）和写明的数字比大小。
     fn assume(&mut self, cond: &Expr, truth: bool) {
         let mut facts = Vec::new();
         self.facts(cond, truth, &mut facts);
         for (id, range) in facts {
-            let Some(Some(Abs::Int(now))) = self.vals.get(id as usize) else { continue };
             // 和已经知道的范围没有重叠：这段代码走不到，不用管。
-            let Some(narrowed) = now.meet(range) else { continue };
-            let old = self.vals[id as usize].replace(Abs::Int(narrowed));
+            let narrowed = match self.vals.get(id as usize) {
+                Some(Some(Abs::Int(now))) => now.meet(range).map(Abs::Int),
+                // 说的是数组的长度。
+                Some(Some(Abs::Arr(item, now))) => now.meet(range).map(|len| Abs::Arr(item.clone(), len)),
+                _ => None,
+            };
+            let Some(narrowed) = narrowed else { continue };
+            let old = self.vals[id as usize].replace(narrowed);
             self.undo.push((id, old));
         }
         if self.notes.active() {
@@ -1419,9 +1535,9 @@ impl<'a> Cx<'a> {
             }
             ExprKind::Binary(op, a, b) => {
                 // 统一成“变量 op 数字”。数字在左边时把比较反过来：3 < x 就是 x > 3。
-                let (id, c, op) = match (&a.kind, self.constant(b), &b.kind, self.constant(a)) {
-                    (ExprKind::Local(id), Some(c), _, _) => (*id, c, *op),
-                    (_, _, ExprKind::Local(id), Some(c)) => (*id, c, flip(*op)),
+                let (id, c, op) = match (subject(a), self.constant(b), subject(b), self.constant(a)) {
+                    (Some(id), Some(c), _, _) => (id, c, *op),
+                    (_, _, Some(id), Some(c)) => (id, c, flip(*op)),
                     _ => return,
                 };
                 let range = match if truth { op } else { negate(op) } {
@@ -1455,6 +1571,18 @@ impl<'a> Cx<'a> {
     }
 }
 
+/// 比大小的一边说的是哪个变量：变量自己，或者数组变量的 `.len()`（那就是在说它的长度）。
+fn subject(e: &Expr) -> Option<LocalId> {
+    match &e.kind {
+        ExprKind::Local(id) => Some(*id),
+        ExprKind::Call(Func::ArrayLen, args) => match args.as_slice() {
+            [Expr { kind: ExprKind::Local(id), .. }] => Some(*id),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 const OVERFLOW: &str = "这里可能算出超出 Int 范围的数";
 const OVERFLOW_HINT: &str = "Int 是 64 位整数，算术不能溢出。从文件里解析出来的数字可以任意大：先用 if 把它限制在一个范围里再算，比如 if n >= 0 && n < 1_000_000 { … }。可变的变量只有 += 和 -= 这样的累加算得出范围，别的算法请把结果放进一个新的 let 变量";
 
@@ -1485,7 +1613,7 @@ fn texts(abs: &mut Abs, f: &mut dyn FnMut(&mut Text)) {
     match abs {
         Abs::Nothing | Abs::Plain | Abs::Int(_) => {}
         Abs::Str(t) => f(t),
-        Abs::Opt(x) => texts(x, f),
+        Abs::Opt(x) | Abs::Arr(x, _) => texts(x, f),
         Abs::Res(x, e) => {
             texts(x, f);
             texts(e, f);

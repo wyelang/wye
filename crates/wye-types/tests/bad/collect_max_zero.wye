@@ -1,0 +1,5 @@
+// 期望 3:49 `max:` 要在 1 到 256 之间
+check t() -> Finding total {
+    let Some(p) = "a,b".split(",").collect(max: 0) else { return Finding::pass(); };
+    Finding::pass()
+}

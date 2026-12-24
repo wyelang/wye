@@ -138,9 +138,6 @@ impl Parser {
         match self.peek() {
             Tok::Reserved(word) => reserved(word, self.span()),
             Tok::Eof => Diag::new(self.prev_end(), format!("文件到这里就结束了，还缺{want}")),
-            // 该写一个值的地方出现 `[`：是想写数组。别处出现的是想用下标。
-            Tok::LBracket if want == "一个表达式" => Diag::new(self.span(), "Wye 里没有数组：不能写 `[a, b]`").hint("几样东西各写一遍。同一段程序要用在几样东西上：写成函数（fn），每样调用一次"),
-            Tok::LBracket => Diag::new(self.span(), "阶段一不支持用下标取元素").hint("下标可能越界。用 .nth(n)，它返回 Option，再用 let … else 或 match 取出来"),
             _ => Diag::new(self.span(), format!("这里应该是{want}，却是{}", self.got())),
         }
     }
@@ -613,6 +610,24 @@ impl Parser {
             let items = self.list(Tok::RParen, " `)`", Self::ty)?;
             self.no_one_tuple(items.len(), start)?;
             TypeKind::Tuple(items)
+        } else if self.eat(&Tok::LBracket) {
+            // [Str; max 8]：成员的类型，分号，最多几个。
+            const SHAPE: &str = "数组的类型写成 [Str; max 8]：成员的类型，分号，max 后面是最多几个";
+            let item = self.ty()?;
+            if !self.eat(&Tok::Semi) {
+                return Err(self.unexpected(" `;`").hint(SHAPE));
+            }
+            if !matches!(self.peek(), Tok::Ident(word) if word == "max") {
+                return Err(self.unexpected(" max").hint(SHAPE));
+            }
+            self.bump();
+            let span = self.span();
+            let Tok::Int(value) = *self.peek() else { return Err(self.unexpected(" max 后面的上限，一个整数").hint(SHAPE)) };
+            self.bump();
+            if !self.eat(&Tok::RBracket) {
+                return Err(self.unexpected(" `]`").hint(SHAPE));
+            }
+            TypeKind::Array { item: Box::new(item), max: Max { value, span } }
         } else {
             let name = self.ident("一个类型")?;
             if !starts_upper(&name.name) {
@@ -664,6 +679,7 @@ impl Parser {
                     if let Some(op) = op {
                         let target = match expr.kind {
                             ExprKind::Path(mut segs) if segs.len() == 1 && !starts_upper(&segs[0].name) => segs.remove(0),
+                            ExprKind::Index { .. } => return Err(Diag::new(expr.span, "数组的成员不能改").hint("数组造出来就不变。要一组不一样的值，另写一个数组")),
                             _ => return Err(Diag::new(expr.span, "赋值的左边只能是一个变量").hint("先用 let mut 声明变量，再给它赋值")),
                         };
                         self.bump();
@@ -690,7 +706,6 @@ impl Parser {
         }
         let diag = Diag::new(self.prev_end(), "这一句后面少了分号 `;`");
         Err(match self.peek() {
-            Tok::LBracket => self.unexpected(""),
             Tok::Reserved(word) => reserved(word, self.span()),
             Tok::Ident(_) | Tok::Int(_) | Tok::Str(_) => diag.hint(format!("分号后面才是下一句；如果这两部分本来是一个表达式，中间少了运算符（后面是{}）", self.got().trim_start())),
             _ => diag,
@@ -794,6 +809,16 @@ impl Parser {
                         Expr { span: e.span.to(name.span), kind: ExprKind::Field { recv: Box::new(e), name } }
                     };
                 }
+                Tok::LBracket => {
+                    self.chain(&mut links)?;
+                    self.bump();
+                    if self.at(&Tok::RBracket) {
+                        return Err(Diag::new(self.span(), "下标里要写取第几个").hint("从 0 数起：parts[0] 是第一个"));
+                    }
+                    let index = self.expr()?;
+                    self.expect(Tok::RBracket, " `]`")?;
+                    e = Expr { span: e.span.to(self.prev_end()), kind: ExprKind::Index { recv: Box::new(e), index: Box::new(index) } };
+                }
                 Tok::LParen => {
                     // 只认“名字(参数)”。`(f)(x)` 里的名字被括号包着（表达式比名字本身起得早），不算。
                     let callee = match e.kind {
@@ -851,6 +876,13 @@ impl Parser {
                     return Ok(Expr { span: start.to(self.prev_end()), kind: inner.kind });
                 }
                 ExprKind::Tuple(items)
+            }
+            Tok::LBracket => {
+                self.bump();
+                if self.at(&Tok::RBracket) {
+                    return Err(Diag::new(start.to(self.span()), "数组里至少要有一个成员").hint("空的数组看不出成员是什么类型，也没有用处"));
+                }
+                ExprKind::Array(self.list(Tok::RBracket, " `]`", Self::expr)?)
             }
             Tok::LBrace => ExprKind::Block(self.block()?),
             Tok::If => return self.if_expr(),

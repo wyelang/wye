@@ -1,0 +1,6 @@
+// 期望 4:19 下标里要写取第几个
+check t() -> Finding total {
+    let a = [1, 2];
+    let b = 1 + a[];
+    Finding::pass()
+}

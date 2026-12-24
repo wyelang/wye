@@ -1,0 +1,5 @@
+// 期望 3:17 数组的成员要是同一种值
+check t() -> Finding total {
+    let a = [1, "二"];
+    Finding::pass()
+}

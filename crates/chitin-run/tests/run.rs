@@ -256,6 +256,45 @@ fn steps_add_up() {
     }
 }
 
+/// 数组：收成数组、问长度、取下标、一个一个走。步数照价目表手算。
+#[test]
+fn arrays() {
+    let go = |body: &str| {
+        let admitted = compile("", body);
+        let ran = run_on_this_stack(&admitted, &Sandbox::default());
+        assert!(ran.steps <= admitted.steps() && ran.bytes == 0, "{body}");
+        let said = match ran.outcome {
+            Ok(Finding::Hit(_)) => "命中",
+            Ok(Finding::Pass) => "没发现",
+            Ok(Finding::Skipped(_)) => "查不了",
+            Err(_) => "停了",
+        };
+        (said, ran.steps, admitted.bytes())
+    };
+    let parts = |text: &str, rest: &str| format!("let Some(parts) = \"{text}\".split(\":\").collect(max: 4) else {{ return Finding::skipped(\"x\"); }}; {rest}");
+    let third = "if parts.len() > 2 && parts[2] == \"c\" { Finding::hit(\"y\") } else { Finding::pass() }";
+    // let：语句 1；collect 1、split 1、两段文字 2、切一遍（5 + 1 个字节）1、数字 1、收的时候从头再切一遍（5 个字节）1、收进来三个 3；模式 Some 1、名字 1。
+    // if 1、&& 1；左边：比较 1、len 1、变量 1、数 1；右边：比较 1、下标 1、数 1、文字 1、比两段文字 1；走进去的那一支 2。
+    // 内存是事先算好的：parts 这个变量 4 × 16 字节，collect 那个式子 4 × 16 字节。
+    assert_eq!(go(&parts("a:b:c", third)), ("命中", 13 + 13, 128));
+    // 只有两段：右边不看。if 1、&& 1、左边 4；另一支是一个块 1、调用 1。收进来两个。
+    assert_eq!(go(&parts("a:b", third)), ("没发现", 12 + 8, 128));
+    // 正好 4 段：收得下。
+    assert_eq!(go(&parts("a:b:c:d", third)), ("命中", 14 + 13, 128));
+    // 5 段：收到第 4 个以后看见还有，整个是 None，不是悄悄只收前 4 个。收了 4 个付 4 步；模式只试了 Some 1；else 里：语句 1、return 1、调用 1、文字 1。
+    assert_eq!(go(&parts("a:b:c:d:e", third)), ("查不了", 12 + 1 + 4, 128));
+    // 直接写出来的数组；按下标走一遍，再一个一个走一遍。
+    // let ports：语句 1、数组 1、三个数 3、模式 1。let mut n：3。
+    // 第一个 for：语句 1、两头 3（数 1、len 1、变量 1）；每圈：圈 1、模式 1、if 1、比较 1、下标 1、变量 1、数 1；443 那一圈再加语句 1、加法 3。
+    // 第二个 for：语句 1、变量 1；每圈：圈 1、模式 1、if 1、比较 3；80 那一圈再加 4。
+    // 最后：if 1、比较 3、走进去的那一支 2。
+    let walk = "let ports = [22, 80, 443]; let mut n = 0; for i in 0..ports.len() { if ports[i] > 100 { n += 1; } } for p in ports { if p == 80 { n += 10; } } if n == 11 { Finding::hit(\"y\") } else { Finding::pass() }";
+    assert_eq!(go(walk), ("命中", 6 + 3 + 4 + (3 * 7 + 4) + 2 + (3 * 6 + 4) + 6, 24 + 24));
+    // 成员是元组；数组放在元组里、放在 Option 里、换个名字，都是同一个数组。
+    let moved = "let a = [(\"甲\", 1), (\"乙\", 2)]; let b = (a, 7); let (c, _) = b; let d = Some(c); match d { Some(e) => { let (name, n) = e[1]; if name == \"乙\" && n == e.len() { Finding::hit(\"y\") } else { Finding::pass() } }, None => Finding::skipped(\"x\") }";
+    assert_eq!(go(moved).0, "命中");
+}
+
 /// 调用自己定义的函数。步数照价目表手算：调用 1 步，参数照算，函数体走到哪算到哪。
 #[test]
 fn calling_a_function() {
@@ -383,7 +422,7 @@ fn example(name: &str) -> Admitted {
     chitin::check(program).unwrap_or_else(|e| panic!("{e} {name}"))
 }
 
-/// 十六个样例，各在有问题和没问题的环境里跑一遍；要读文件的，再试一次读不到。
+/// 十七个样例，各在有问题和没问题的环境里跑一遍；要读文件的，再试一次读不到。
 #[test]
 fn the_examples_say_what_they_should() {
     let hit = |m| Ok(Finding::Hit(m));
@@ -396,6 +435,7 @@ fn the_examples_say_what_they_should() {
     let fstab = "file /etc/fstab";
     let defs = "file /etc/login.defs";
     let ports = "file /etc/sysctl.conf net.ipv4.ip_local_port_range";
+    let passwd = "file /etc/passwd";
     let (two, odd) = ("本机端口范围写得不对：要两个数字", "本机端口范围写得不对：上限比下限小，或者超出了 1 到 65535");
     let cases: Vec<(&str, String, Result<Finding, Stop>)> = vec![
         ("01_file_exists", "file /etc/ld.so.preload x".into(), hit("存在 /etc/ld.so.preload")),
@@ -487,6 +527,17 @@ fn the_examples_say_what_they_should() {
         ("16_local_port_range", format!("{ports} = 500 600\\n#net.ipv4.ip_local_port_range = 1 2\\n net.ipv4.ip_local_port_range = 20000 60000\\n"), pass.clone()),
         ("16_local_port_range", "file /etc/sysctl.conf ;net.ipv4.ip_local_port_range = 1 2\\nvm.swappiness = 1\\n".into(), skipped("没有设置本机端口范围，用的是系统默认的")),
         ("16_local_port_range", "".into(), skipped("读不到 /etc/sysctl.conf")),
+        ("17_system_account_shell", format!("{passwd} root:x:0:0:root:/root:/bin/bash\\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\\nbob:x:1000:1000::/home/bob:/bin/bash\\n"), pass.clone()),
+        ("17_system_account_shell", format!("{passwd} root:x:0:0:root:/root:/bin/bash\\n\\nsync:x:4:65534:sync:/bin:/bin/sync\\nwww:x:33:33::/var/www: /bin/false \\n"), pass.clone()),
+        ("17_system_account_shell", format!("{passwd} root:x:0:0:root:/root:/bin/bash\\nmysql:x:27:27::/var/lib/mysql:/bin/bash\\n"), hit("有系统账号带着能登录的 shell")),
+        // shell 那一段是空的，登录时用的是 /bin/sh；这里照程序写的，空的不算。
+        ("17_system_account_shell", format!("{passwd} games:x:5:60:games:/usr/games:\\n"), pass.clone()),
+        // 段数不对的行：多了是 None（不会悄悄只看前七段），少了是数组不够长——都在取下标之前就离开了。
+        ("17_system_account_shell", format!("{passwd} mysql:x:27:27::/var/lib/mysql:/bin/bash:extra\\n"), hit("/etc/passwd 里有一行不止七段")),
+        ("17_system_account_shell", format!("{passwd} mysql:x:27:27::/var/lib/mysql\\n"), hit("/etc/passwd 里有一行不到七段")),
+        ("17_system_account_shell", format!("{passwd} x\\n"), hit("/etc/passwd 里有一行不到七段")),
+        ("17_system_account_shell", format!("{passwd} mysql:x:abc:27::/var/lib/mysql:/bin/bash\\n"), hit("/etc/passwd 里有一行的 UID 不是数字")),
+        ("17_system_account_shell", "".into(), skipped("读不到 /etc/passwd")),
     ];
     for (name, facts, want) in &cases {
         let admitted = example(name);
@@ -496,7 +547,7 @@ fn the_examples_say_what_they_should() {
     }
     let mut covered: Vec<_> = cases.iter().map(|c| c.0).collect();
     covered.dedup();
-    assert_eq!(covered.len(), 16);
+    assert_eq!(covered.len(), 17);
 }
 
 /// `examples/modules/` 里的程序：函数是从同一个目录下的模块引入的。走的是完整的一条路，打成包、过几丁、再执行。

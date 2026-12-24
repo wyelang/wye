@@ -1,0 +1,16 @@
+// 读懂 /etc/passwd 里的一行：给出（用户名，UID，登录 shell）。不是正好 7 段、UID 不是数字的行是 None。
+probe passwd_line(line: Str max 4K) -> Option<(Str, Int, Str)>
+    budget steps 240, bytes 224
+    total
+{
+    let Some(parts) = line.split(":").collect(max: 7) else {
+        return None;
+    };
+    if parts.len() != 7 {
+        return None;
+    }
+    let Some(uid) = parts[2].parse_int() else {
+        return None;
+    };
+    Some((parts[0], uid, parts[6]))
+}

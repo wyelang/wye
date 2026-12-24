@@ -35,6 +35,9 @@ pub enum T {
     Files,
     File,
     Content,
+    /// 数组：成员是文字的，成员是整数的。最多几个各不相同，所以只从变量里拿，不拿两个去合。
+    Strs,
+    Nums,
 }
 
 struct Var {
@@ -126,6 +129,9 @@ impl Gen {
 
     /// 一个给出 `ty` 的表达式。
     fn expr(&mut self, ty: T, depth: u32) -> String {
+        if matches!(ty, T::Strs | T::Nums) {
+            return self.var(ty).unwrap_or_default();
+        }
         if depth == 0 || self.rng.chance(35) {
             if let Some(v) = self.var(ty) {
                 return v;
@@ -149,7 +155,15 @@ impl Gen {
             };
         }
         match ty {
-            T::Int => match self.rng.below(if depth == 0 { 1 } else { 9 }) {
+            T::Int => match self.rng.below(if depth == 0 { 1 } else { 11 }) {
+                8 if self.has(T::Strs) || self.has(T::Nums) => {
+                    let ty = if self.has(T::Strs) && (!self.has(T::Nums) || self.rng.chance(60)) { T::Strs } else { T::Nums };
+                    format!("{}.len()", self.expr(ty, 0))
+                }
+                9 if self.has(T::Nums) => {
+                    let (a, k) = (self.expr(T::Nums, 0), self.rng.pick(&["0", "1", "3"]));
+                    format!("(if {a}.len() > {k} {{ {a}[{k}] }} else {{ 0 }})")
+                }
                 1 => format!("({} {} {})", self.expr(T::Int, d), self.rng.pick(&["+", "-", "&", "|"]), self.expr(T::Int, d)),
                 2 => format!("({} {} {})", self.expr(T::Int, d), self.rng.pick(&["/", "%", "*"]), self.rng.pick(&["2", "3", "10", "-7"])),
                 3 => format!("(-{})", self.expr(T::Int, d)),
@@ -165,7 +179,30 @@ impl Gen {
                 }
                 _ => self.rng.pick(&["0", "1", "2", "7", "13", "100", "0o644"]).to_string(),
             },
-            T::Bool => match self.rng.below(if depth == 0 { 1 } else { 12 }) {
+            T::Bool => match self.rng.below(if depth == 0 { 1 } else { 14 }) {
+                // `&&`、`||` 右边靠左边才算得过去的：下标、除数。十回里有一回方向是反的，该被拒。
+                10 | 11 if self.has(T::Strs) || self.has(T::Nums) => {
+                    let ty = if self.has(T::Strs) && (!self.has(T::Nums) || self.rng.chance(60)) { T::Strs } else { T::Nums };
+                    let (a, k) = (self.expr(ty, 0), self.rng.pick(&["0", "1", "2", "5"]));
+                    let other = self.expr(if ty == T::Strs { T::Str } else { T::Int }, d.min(1));
+                    let (and, or) = if self.rng.chance(10) { ("||", "&&") } else { ("&&", "||") };
+                    match self.rng.below(3) {
+                        0 => format!("({a}.len() > {k} {and} {a}[{k}] == {other})"),
+                        1 => format!("({k} >= {a}.len() {or} {a}[{k}] != {other})"),
+                        _ => format!("(!({a}.len() <= {k}) {and} ({a}[{k}] == {other} {and} {a}[0] == {other}))"),
+                    }
+                }
+                12 | 13 => match self.steady() {
+                    Some(n) => {
+                        let (and, or) = if self.rng.chance(10) { ("||", "&&") } else { ("&&", "||") };
+                        match self.rng.below(3) {
+                            0 => format!("({n} > 0 {and} (100 / {n}) > 1)"),
+                            1 => format!("({n} >= 0 {or} (7 % {n}) == 0)"),
+                            _ => format!("(({n} < -2 {or} {n} > 5) {and} (1000 / {n}) != 3)"),
+                        }
+                    }
+                    None => "true".into(),
+                },
                 1 => format!("({} {} {})", self.expr(T::Int, d), self.rng.pick(&["<", "<=", ">", ">=", "==", "!="]), self.expr(T::Int, d)),
                 2 => format!("({} {} {})", self.expr(T::Bool, d), self.rng.pick(&["&&", "||", "==", "!="]), self.expr(T::Bool, d)),
                 3 => format!("(!{})", self.expr(T::Bool, d)),
@@ -176,7 +213,11 @@ impl Gen {
                 9 if self.has(T::Listener) => format!("{}.loopback()", self.expr(T::Listener, 0)),
                 _ => self.rng.pick(&["true", "false"]).to_string(),
             },
-            T::Str => match self.rng.below(if depth == 0 { 1 } else { 6 }) {
+            T::Str => match self.rng.below(if depth == 0 { 1 } else { 7 }) {
+                5 if self.has(T::Strs) => {
+                    let (a, k) = (self.expr(T::Strs, 0), self.rng.pick(&["0", "1", "6"]));
+                    format!("(if {k} < {a}.len() {{ {a}[{k}] }} else {{ \"\" }})")
+                }
                 1 | 2 => format!("({}).trim()", self.expr(T::Str, d)),
                 3 if self.has(T::Listener) => format!("{}.process", self.expr(T::Listener, 0)),
                 4 if self.has(T::Proc) => format!("{}.name", self.expr(T::Proc, 0)),
@@ -202,7 +243,7 @@ impl Gen {
                 "host::procs()".into()
             }
             // 只能从表里来；没有的话由调用方避开。
-            T::Listener | T::Proc | T::Files | T::File | T::Content => self.var(ty).unwrap_or_default(),
+            T::Listener | T::Proc | T::Files | T::File | T::Content | T::Strs | T::Nums => self.var(ty).unwrap_or_default(),
         }
     }
 
@@ -373,7 +414,7 @@ impl Gen {
                 T::Pair => format!("let (_, _) = {n}; "),
                 T::File => format!("let (_, _) = {n}; "),
                 T::Content => format!("match {n} {{ Ok(_) => {{}}, Err(_) => {{}} }} "),
-                T::Lines | T::Ports | T::Procs | T::Files => format!("for _ in {n} {{ }} "),
+                T::Lines | T::Ports | T::Procs | T::Files | T::Strs | T::Nums => format!("for _ in {n} {{ }} "),
                 T::Listener => format!("if {n}.loopback() {{ }} "),
                 T::Proc => format!("if {n}.pid > 1 {{ }} "),
             };
@@ -384,8 +425,37 @@ impl Gen {
     fn stmt(&mut self, depth: u32) -> String {
         const TYPES: [T; 10] = [T::Int, T::Int, T::Bool, T::Str, T::Str, T::Lines, T::OptStr, T::Pair, T::OptPair, T::OptInt];
         let d = depth.saturating_sub(1);
-        match self.rng.below(if depth == 0 { 4 } else { 21 }) {
+        match self.rng.below(if depth == 0 { 4 } else { 26 }) {
             19 => self.related(d),
+            21 | 22 => {
+                // 收成数组。多出来就是 None。
+                let (e, v, bail) = (self.expr(T::Lines, 2), self.fresh(), self.leave());
+                let max = self.rng.pick(&["1", "2", "3", "8", "8", "64", "256"]);
+                if self.rng.chance(20) {
+                    // 两条路各收一回，合起来再拆。
+                    let (c, other, o) = (self.expr(T::Bool, 1), self.expr(T::Lines, 2), self.fresh());
+                    self.declare(&v, T::Strs, false, false);
+                    return format!("let {o} = if {c} {{ ({e}).collect(max: {max}) }} else {{ ({other}).collect(max: {max}) }}; let Some({v}) = {o} else {{ {bail} }}; ");
+                }
+                self.declare(&v, T::Strs, false, false);
+                format!("let Some({v}) = ({e}).collect(max: {max}) else {{ {bail} }}; ")
+            }
+            23 => {
+                // 直接写出来的数组；有时两条路各写一个，个数一样。
+                let ty = if self.rng.chance(60) { T::Strs } else { T::Nums };
+                let item = if ty == T::Strs { T::Str } else { T::Int };
+                let (n, v) = (1 + self.rng.below(4), self.fresh());
+                let written = |g: &mut Gen| format!("[{}]", (0..n).map(|_| g.expr(item, 1)).collect::<Vec<_>>().join(", "));
+                let e = if self.rng.chance(25) {
+                    let c = self.expr(T::Bool, 1);
+                    format!("if {c} {{ {} }} else {{ {} }}", written(self), written(self))
+                } else {
+                    written(self)
+                };
+                self.declare(&v, ty, false, false);
+                format!("let {v} = {e}; ")
+            }
+            24 | 25 if self.has(T::Strs) || self.has(T::Nums) => self.indexed(d),
             20 => {
                 // 从一个数走到它加上一点：两头的范围可以很宽，圈数只有那一点。
                 let Some(lo) = self.steady() else { return String::new() };
@@ -489,6 +559,52 @@ impl Gen {
                 let (ty, item) = [(T::Lines, T::Str), (T::Lines, T::Str), (T::Lines, T::Str), (T::Ports, T::Listener), (T::Procs, T::Proc)][self.rng.below(if self.probe.is_none() { 5 } else { 3 })];
                 let (e, v) = (self.expr(ty, 2), self.fresh());
                 self.looped(&v, item, &e, d)
+            }
+        }
+    }
+
+    /// 拿一个数组来用：按下标取（先看够不够长的、不看的、下标是算出来的）、一个一个走、按下标走。
+    /// 不看就取、下标走过了头的那几种，除非长度本来就知道，两边都该拒。
+    fn indexed(&mut self, depth: u32) -> String {
+        let ty = if self.has(T::Strs) && (!self.has(T::Nums) || self.rng.chance(60)) { T::Strs } else { T::Nums };
+        let item = if ty == T::Strs { T::Str } else { T::Int };
+        let a = self.expr(ty, 0);
+        let k = self.rng.pick(&["0", "0", "1", "2", "7", "255", "256"]);
+        let x = self.fresh();
+        match self.rng.below(12) {
+            0..=2 => {
+                let bail = self.leave();
+                self.declare(&x, item, false, false);
+                format!("if {a}.len() <= {k} {{ {bail} }} let {x} = {a}[{k}]; ")
+            }
+            // 长度先放进变量里：要靠“这个变量就是它的长度”。
+            3 | 4 => {
+                let (n, bail) = (self.fresh(), self.leave());
+                self.declare(&x, item, false, false);
+                format!("let {n} = {a}.len(); if {n} < {k} + 1 {{ {bail} }} let {x} = {a}[{k}]; ")
+            }
+            5 => {
+                self.declare(&x, item, false, false);
+                format!("let {x} = {a}[{k}]; ")
+            }
+            6 => {
+                let i = self.expr(T::Int, 1);
+                self.declare(&x, item, false, false);
+                format!("let {x} = {a}[{i}]; ")
+            }
+            7 => self.looped(&x, item, &a, depth),
+            _ => {
+                let i = self.fresh();
+                let (from, to) = [("0", ""), ("0", ""), ("0", ""), ("1", ""), ("0", " - 1"), ("0", " + 1"), ("-1", "")][self.rng.below(7)];
+                let at = [i.clone(), i.clone(), i.clone(), format!("{i} + 1"), format!("{a}.len() - 1 - {i}"), format!("{i} - 1")][self.rng.below(6)].clone();
+                let mark = self.vars.len();
+                self.vars.push(Var { name: i.clone(), ty: T::Int, mutable: false, used: true, wild: false });
+                self.declare(&x, item, false, false);
+                self.loops += 1;
+                let body = self.block(depth);
+                self.loops -= 1;
+                let rest = self.close(mark);
+                format!("for {i} in {from}..{a}.len(){to} {{ let {x} = {a}[{at}]; {rest}{} ", &body[2..])
             }
         }
     }

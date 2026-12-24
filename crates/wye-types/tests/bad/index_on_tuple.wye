@@ -1,0 +1,6 @@
+// 期望 4:13 元组不能按下标取
+check t() -> Finding total {
+    let t = (1, 2);
+    let x = t[0];
+    Finding::pass()
+}

@@ -8,7 +8,7 @@
 use wye_core::cost::MAX_PARAMS;
 use wye_core::expand;
 use wye_core::ir::{self, At, LocalId};
-use wye_core::rules::{MAX_FUNCS, MAX_RELS};
+use wye_core::rules::{MAX_ARRAY, MAX_FUNCS, MAX_RELS};
 use wye_core::stdlib::{self, Func, Variant};
 use wye_core::ty::{Ty, MAX_TUPLE, MAX_TY_DEPTH, MAX_TY_NODES};
 use wye_syntax::ast::{self, AssignOp, BinOp, ClauseKind, ExprKind, PatKind, StmtKind, TypeKind, UnOp};
@@ -27,7 +27,10 @@ fn too_big(span: Span) -> Diag {
 fn callable() -> String {
     format!("能调用的只有：{}", stdlib::functions().join("、"))
 }
-const TYPES: &str = "阶段一的类型：Int、Bool、Str、Option<T>、Result<T, E>、Seq<T>、Finding、FsError、Listener、Proc，以及元组";
+const TYPES: &str = "类型有：Int、Bool、Str、Option<T>、Result<T, E>、Seq<T>、Finding、FsError、Listener、Proc，元组，和数组 [T; max N]";
+
+/// 数组的成员只能是什么。
+const ITEMS: &str = "数组的成员只能是数据：Int、Bool、Str，和由它们拼成的 Option、Result、元组";
 
 /// 类型检查，没有模块可用：程序里写了 `use` 就报错。在自己开的栈上跑（见 `wye_syntax::stack`），调用方的栈有多大都不会崩。
 pub fn check(file: &ast::File) -> R<ir::Program> {
@@ -251,6 +254,7 @@ fn signatures(cx: &Cx, file: &Source, check: Option<&ast::Check>) -> R<Vec<Sig>>
             if !ty.is_data() {
                 return Err(Diag::new(p.ty.span, format!("函数的参数不能是 {ty}")).hint(match ty {
                     Ty::Seq(_) => "一串值传不进函数。把那段文字（Str）传进去，在函数里面再 .lines() 或 .split(\"…\")".to_string(),
+                    _ if ty.has_array() => "数组传不进函数。把要用的那几个成员取出来再传：f(parts[0], parts[1])".to_string(),
                     Ty::Listener | Ty::Proc => "把要用的那几项取出来再传：端口号、进程名这些".to_string(),
                     _ => format!("参数{DATA}"),
                 }));
@@ -262,6 +266,7 @@ fn signatures(cx: &Cx, file: &Source, check: Option<&ast::Check>) -> R<Vec<Sig>>
             return Err(Diag::new(f.ret.span, format!("函数交不出 {ret}")).hint(match ret {
                 Ty::Finding => "结论只能由 check 自己下。让函数交出 Bool 或 Option<…>，由 check 决定写哪一个 Finding".to_string(),
                 Ty::Unit => "函数碰不了系统，什么都不交出来就等于什么都没做。写明它交出什么，比如 -> Bool".to_string(),
+                _ if ret.has_array() => "函数交不出数组。要几个值就交一个元组：-> (Str, Str)".to_string(),
                 _ => format!("交出来的{DATA}"),
             }));
         }
@@ -663,7 +668,11 @@ fn renumber(e: &mut ir::Expr, base: LocalId, index: &[u32]) {
             *k = index[*k as usize];
             args.iter_mut().for_each(|a| renumber(a, base, index));
         }
-        ir::ExprKind::Call(_, items) | ir::ExprKind::Make(_, items) | ir::ExprKind::Tuple(items) => items.iter_mut().for_each(|i| renumber(i, base, index)),
+        ir::ExprKind::Call(_, items) | ir::ExprKind::Make(_, items) | ir::ExprKind::Tuple(items) | ir::ExprKind::Array(items) => items.iter_mut().for_each(|i| renumber(i, base, index)),
+        ir::ExprKind::Index(id, inner) => {
+            *id += base;
+            renumber(inner, base, index);
+        }
         ir::ExprKind::Field(inner, _) | ir::ExprKind::Unary(_, inner) | ir::ExprKind::Return(inner) => renumber(inner, base, index),
         ir::ExprKind::Binary(_, a, b) => {
             renumber(a, base, index);
@@ -872,6 +881,7 @@ fn same(got: &Ty, want: &Ty, span: Span, what: &str) -> R<()> {
         (Ty::Str, Ty::Int) => d.hint("这里要的是文字，写成带引号的字符串"),
         (_, Ty::Option(inner)) if **inner == *want => d.hint("这个值可能没有，先拆开：let Some(x) = … else { … };"),
         (_, Ty::Result(ok, _)) if **ok == *want => d.hint("这一步可能失败，先拆开：let Ok(x) = … else { … };"),
+        (Ty::Array(a, _), Ty::Array(b, _)) if a == b => d.hint("最多几个成员是数组类型的一部分。直接写出来的数组，有几个成员 max 就是几；收来的数组，max 就是 .collect(max: N) 里的 N"),
         _ => d,
     })
 }
@@ -915,6 +925,7 @@ fn pat_mismatch(span: Span, ty: &Ty, what: &str) -> Diag {
         Ty::Option(_) => d.hint("Option 的模式是 Some(x) 和 None"),
         Ty::Result(..) => d.hint("Result 的模式是 Ok(x) 和 Err(e)"),
         Ty::Tuple(items) => d.hint(format!("元组的模式要把 {} 个成员都写出来，用不上的写 `_`", items.len())),
+        Ty::Array(..) => d.hint("数组不能用模式拆开。用变量名接住，再按下标取：parts[0]"),
         Ty::Finding | Ty::Listener | Ty::Proc | Ty::Seq(_) => d.hint("这种值拆不开，只能用变量名或 `_` 接住"),
         _ => d,
     }
@@ -1066,6 +1077,16 @@ impl Cx {
                 many if many.len() > MAX_TUPLE => Err(Diag::new(t.span, format!("元组最多 {MAX_TUPLE} 个成员"))),
                 many => Ok(Ty::Tuple(many.iter().map(|i| self.resolve(i)).collect::<R<_>>()?)),
             },
+            TypeKind::Array { item, max } => {
+                let inner = self.resolve(item)?;
+                if !inner.is_data() {
+                    return Err(Diag::new(item.span, format!("数组里放不了 {inner}")).hint(ITEMS));
+                }
+                if max.value == 0 || max.value > u64::from(MAX_ARRAY) {
+                    return Err(Diag::new(max.span, format!("数组最多几个成员，要写 1 到 {MAX_ARRAY} 之间的数")));
+                }
+                Ok(Ty::array(inner, max.value as u32))
+            }
             TypeKind::Named { name, args } => {
                 let (ty, arity): (fn(Vec<Ty>) -> Ty, usize) = match name.name.as_str() {
                     "Int" => (|_| Ty::Int, 0),
@@ -1082,7 +1103,8 @@ impl Cx {
                         let d = Diag::new(name.span, format!("不认识的类型 `{other}`"));
                         return Err(match other {
                             "String" | "Text" => d.hint("文字的类型叫 Str"),
-                            "Vec" | "List" | "Array" | "Iter" => d.hint("一串值的类型叫 Seq<T>"),
+                            "Vec" | "List" | "Array" => d.hint("数组的类型写成 [Str; max 8]；边走边切出来的一串值叫 Seq<T>"),
+                            "Iter" => d.hint("一串值的类型叫 Seq<T>"),
                             "I64" | "I32" | "U64" | "U32" | "Usize" | "Integer" | "Number" => d.hint("整数只有一种，叫 Int"),
                             "Boolean" => d.hint("布尔值的类型叫 Bool"),
                             _ => d.hint(TYPES),
@@ -1130,6 +1152,9 @@ impl Cx {
                 if let Some(want) = &want {
                     same(&init_ir.ty, want, value_span(init), "左边写明")?;
                 }
+                if *mutable && init_ir.ty.has_array() {
+                    return Err(Diag::new(pat.span, "数组不能放进可变的变量").hint("数组造出来就不变。去掉 mut；要换一组值，另起一个名字"));
+                }
                 // else 里看不到这个 let 声明的变量，所以先查 else，再声明。
                 let else_ir = match else_ {
                     Some(b) => {
@@ -1163,13 +1188,13 @@ impl Cx {
                     ast::Iter::Expr(e) => {
                         let it = self.value(e, None)?;
                         let item = match &it.ty {
-                            Ty::Seq(item) => (**item).clone(),
+                            Ty::Seq(item) | Ty::Array(item, _) => (**item).clone(),
                             other => {
                                 let hint = match other {
                                     Ty::Str => "要一行一行看就写 .lines()，要按分隔符拆开就写 .split(\"…\")",
                                     Ty::Int => "要数数就写范围：for i in 0..10 { … }",
                                     Ty::Option(_) | Ty::Result(..) => "先把它拆开：let Some(x) = … else { … }; 或 let Ok(x) = … else { … };",
-                                    _ => "能遍历的有：text.lines()、text.split(\"…\")、host::listeners()、host::procs()，以及 下界..上界",
+                                    _ => "能遍历的有：text.lines()、text.split(\"…\")、host::listeners()、host::procs()、数组，以及 下界..上界",
                                 };
                                 return Err(Diag::new(e.span, format!("for 要遍历一串值，这里是 {other}")).hint(hint));
                             }
@@ -1270,10 +1295,51 @@ impl Cx {
             ExprKind::MethodCall { recv, name, args } => {
                 let recv_ir = self.value(recv, None)?;
                 let Some(f) = stdlib::method(&recv_ir.ty, &name.name) else { return Err(no_such_method(&recv_ir.ty, name)) };
-                let ret = f.ret(Some(&recv_ir.ty));
+                let mut ret = f.ret(Some(&recv_ir.ty));
                 let mut all = vec![recv_ir];
                 all.extend(self.args(f, args, name.span.to(e.span))?);
+                if f == Func::SeqCollect {
+                    ret = self.collected(&all, name.span.to(e.span))?;
+                }
                 (ret, ir::ExprKind::Call(f, all))
+            }
+            ExprKind::Array(items) => {
+                if items.len() > MAX_ARRAY as usize {
+                    return Err(Diag::new(e.span, format!("数组最多 {MAX_ARRAY} 个成员，这里有 {} 个", items.len())));
+                }
+                let hint = match want {
+                    Some(Ty::Array(item, _)) => Some((**item).clone()),
+                    _ => None,
+                };
+                let mut out: Vec<ir::Expr> = Vec::new();
+                for item in items {
+                    let first = out.first().map(|x| x.ty.clone());
+                    let x = self.value(item, first.as_ref().or(hint.as_ref()))?;
+                    match &first {
+                        Some(first) => same(&x.ty, first, value_span(item), "数组的成员要是同一种值：前面的成员")?,
+                        None if !x.ty.is_data() => return Err(Diag::new(value_span(item), format!("数组里放不了 {}", x.ty)).hint(ITEMS)),
+                        None => {}
+                    }
+                    out.push(x);
+                }
+                let Some(first) = out.first() else { return Err(Diag::new(e.span, "数组里至少要有一个成员")) };
+                (Ty::array(first.ty.clone(), out.len() as u32), ir::ExprKind::Array(out))
+            }
+            ExprKind::Index { recv, index } => {
+                let recv_ir = self.value(recv, None)?;
+                let item = match &recv_ir.ty {
+                    Ty::Array(item, _) => (**item).clone(),
+                    Ty::Seq(_) => return Err(Diag::new(recv.span, "一串值是边走边切出来的，不能按下标取").hint("先收成数组：let Some(parts) = … .collect(max: 8) else { … }; 再写 parts[0]。只取一个的话用 .nth(n)，它给出 Option")),
+                    Ty::Str => return Err(Diag::new(recv.span, "文字不能按下标取").hint("要看开头用 .starts_with(\"…\")，要拆开用 .split(\"…\") 或 .split_once(\"…\")")),
+                    Ty::Tuple(_) => return Err(Diag::new(recv.span, "元组不能按下标取").hint("用模式把元组拆开：let (a, b) = …;")),
+                    other => return Err(Diag::new(recv.span, format!("下标只能用在数组上，这里是 {other}"))),
+                };
+                let ir::ExprKind::Local(id) = recv_ir.kind else {
+                    return Err(Diag::new(recv.span, "下标只能用在变量上").hint("先给这个数组起个名字：let parts = …; 再写 parts[0]"));
+                };
+                let index_ir = self.value(index, Some(&Ty::Int))?;
+                same(&index_ir.ty, &Ty::Int, value_span(index), "下标")?;
+                (item, ir::ExprKind::Index(id, Box::new(index_ir)))
             }
             ExprKind::Field { recv, name } => {
                 let recv_ir = self.value(recv, None)?;
@@ -1387,7 +1453,7 @@ impl Cx {
             }
         };
         // 类型只有在这两处会越包越大。
-        if matches!(kind, ir::ExprKind::Tuple(_) | ir::ExprKind::Make(..)) && !ty.fits() {
+        if matches!(kind, ir::ExprKind::Tuple(_) | ir::ExprKind::Make(..) | ir::ExprKind::Array(_) | ir::ExprKind::Call(Func::SeqCollect, _)) && !ty.fits() {
             return Err(too_big(e.span));
         }
         Ok(ir::Expr { ty, kind, at: at(e.span) })
@@ -1453,6 +1519,26 @@ impl Cx {
             _ => (Ty::FsError, Vec::new()),
         };
         Ok((ty, ir::ExprKind::Make(v, items)))
+    }
+
+    /// `一串值.collect(max: N)` 交出什么：`Option<[T; max N]>`。`all` 是接收者和 `max:` 后面的那个值。
+    fn collected(&self, all: &[ir::Expr], call: Span) -> R<Ty> {
+        const SHAPE: &str = "写法：text.split(\":\").collect(max: 8)。这串值不止 8 个的时候给出 None，不会悄悄只收前 8 个";
+        let (Some(recv), Some(max)) = (all.first(), all.get(1)) else { return Err(Diag::new(call, "`.collect()` 少了参数 `max`").hint(SHAPE)) };
+        let at = Span { start: max.at.start, end: max.at.end };
+        let ir::ExprKind::Int(n) = max.kind else {
+            return Err(Diag::new(at, "`max:` 后面只能直接写一个数字").hint("数组最多几个成员是它类型的一部分，要一眼看得出来。".to_string() + SHAPE));
+        };
+        if !(1..=i64::from(MAX_ARRAY)).contains(&n) {
+            return Err(Diag::new(at, format!("`max:` 要在 1 到 {MAX_ARRAY} 之间")).hint(SHAPE));
+        }
+        match stdlib::collected(&recv.ty, n) {
+            Some(ty) => Ok(ty),
+            None => Err(match &recv.ty {
+                Ty::Seq(item) => Diag::new(call, format!("{item} 收不进数组")).hint(format!("{ITEMS}。端口表、进程表直接用 for 遍历")),
+                other => Diag::new(call, format!("`.collect()` 只能用在一串值上，这里是 {other}")),
+            }),
+        }
     }
 
     /// 把实际参数对到函数的参数上，按函数声明的顺序排好。
@@ -1641,6 +1727,7 @@ fn no_such_method(ty: &Ty, name: &ast::Ident) -> Diag {
     let d = Diag::new(name.span, format!("{ty} 没有 `.{method}()` 这个方法"));
     let methods = stdlib::methods_of(ty);
     match ty {
+        Ty::Array(..) => d.hint("数组只有 .len()。取成员用下标：parts[0]；一个一个走用 for x in parts { … }"),
         _ if !methods.is_empty() => d.hint(format!("{} 能用的方法：{}", ty.head(), methods.join("、"))),
         Ty::Option(_) | Ty::Result(..) => d.hint("Option 和 Result 没有方法。用 match 或 let … else 把它拆开，再用里面的值"),
         Ty::Int => d.hint("Int 没有方法，只能做运算和比较"),

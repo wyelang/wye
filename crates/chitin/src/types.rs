@@ -5,12 +5,15 @@
 //! 程序自己定义的函数也在这里核对：它只收数据、只交数据；只能调用排在它前面的函数（所以没有递归）；
 //! 每个函数的变量在表里占连着的一段，别的函数和程序体碰不到；把调用都展开以后，程序不会太大、套得不会太深。
 //! 函数带着契约的话，契约要写得成样子：要求和参数一样多、对得上参数的类型，写的关系只提 `Int` 参数；守不守得住是第三层的事。
+//!
+//! 数组：成员只能是数据，最多 [`MAX_ARRAY`] 个；里面有数组的值只能放在不可变的变量里（第三层算内存、认长度都靠这一条）；
+//! 下标只能用在变量上；下标越不越界是第三层的事。
 
 use wye_core::cost::{MAX_INPUT, MAX_PARAMS};
 use wye_core::expand;
 use wye_core::ir::{BinOp, Block, Expr, ExprKind, FnContract, Iter, LocalId, Need, Pat, Program, Rel, Stmt, UnOp};
-use wye_core::rules::{MAX_FUNCS, MAX_RELS};
-use wye_core::stdlib;
+use wye_core::rules::{MAX_ARRAY, MAX_FUNCS, MAX_RELS};
+use wye_core::stdlib::{self, Func};
 use wye_core::ty::{Ty, MAX_TUPLE};
 
 use crate::cover::{self, covers};
@@ -88,7 +91,7 @@ pub fn check(p: &Program) -> R<()> {
     expand::check(p).map(|_| ()).map_err(|(_, e)| e.msg)
 }
 
-/// 一个值的类型：不太大，元组是 2 到 8 个成员，里面没有 `Never`。
+/// 一个值的类型：不太大，元组是 2 到 8 个成员，里面没有 `Never`；数组的成员是数据，最多几个在 1 到 [`MAX_ARRAY`] 之间。
 fn well_formed(t: &Ty) -> R<()> {
     fn parts(t: &Ty) -> R<()> {
         match t {
@@ -96,6 +99,8 @@ fn well_formed(t: &Ty) -> R<()> {
             Ty::Tuple(items) if !(2..=MAX_TUPLE).contains(&items.len()) => Err(format!("元组有 {} 个成员", items.len())),
             Ty::Tuple(items) => items.iter().try_for_each(parts),
             Ty::Option(t) | Ty::Seq(t) => parts(t),
+            Ty::Array(item, max) if !item.is_data() || !(1..=MAX_ARRAY).contains(max) => Err(format!("数组 {t} 不成样子")),
+            Ty::Array(item, _) => parts(item),
             Ty::Result(t, e) => parts(t).and_then(|()| parts(e)),
             Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Finding | Ty::FsError | Ty::Listener | Ty::Proc => Ok(()),
         }
@@ -224,6 +229,10 @@ impl Cx<'_> {
         if l.mutable && !plain {
             return Err(format!("变量 ${id} 不能是可变的"));
         }
+        // 数组造出来就不变，放它的变量也不能变：第三层拿变量当它的长度用，算内存时一个变量只算一份。
+        if l.mutable && l.ty.has_array() {
+            return Err(format!("变量 ${id} 里有数组，不能是可变的"));
+        }
         self.life[id as usize] = Life::Live;
         self.live.push(id);
         Ok(())
@@ -284,7 +293,7 @@ impl Cx<'_> {
                     Iter::Each(e) => {
                         self.value(e)?;
                         match &e.ty {
-                            Ty::Seq(item) => (**item).clone(),
+                            Ty::Seq(item) | Ty::Array(item, _) => (**item).clone(),
                             other => return Err(format!("for 遍历的是 {other}")),
                         }
                     }
@@ -360,7 +369,37 @@ impl Cx<'_> {
                 for (p, a) in params.iter().zip(args) {
                     want(&a.ty, &p.ty, f.name())?;
                 }
-                f.ret(recv)
+                match (f, recv, args) {
+                    // 收成数组：最多几个只能直接写成数字，它就是交出来的类型里的那个数。
+                    (Func::SeqCollect, Some(recv), [Expr { kind: ExprKind::Int(max), .. }]) => match stdlib::collected(recv, *max) {
+                        Some(ty) => ty,
+                        None => return Err(format!("{recv} 收不成最多 {max} 个成员的数组")),
+                    },
+                    (Func::SeqCollect, ..) => return Err("collect 的 max 只能直接写成一个数字".into()),
+                    _ => f.ret(recv),
+                }
+            }
+            ExprKind::Array(items) => {
+                items.iter().try_for_each(|i| self.value(i))?;
+                let Some(first) = items.first() else { return Err("数组里一个成员都没有".into()) };
+                if items.len() > MAX_ARRAY as usize {
+                    return Err(format!("数组的成员超过了 {MAX_ARRAY} 个"));
+                }
+                if !first.ty.is_data() {
+                    return Err(format!("数组的成员是 {}，不是数据", first.ty));
+                }
+                for i in items {
+                    want(&i.ty, &first.ty, "数组的成员")?;
+                }
+                Ty::array(first.ty.clone(), items.len() as u32)
+            }
+            ExprKind::Index(id, index) => {
+                let item = match &self.local(*id)?.ty {
+                    Ty::Array(item, _) => (**item).clone(),
+                    other => return Err(format!("下标用在了 {other} 上")),
+                };
+                self.typed(index, &Ty::Int, "下标")?;
+                item
             }
             ExprKind::Invoke(k, args) => {
                 let k = *k as usize;

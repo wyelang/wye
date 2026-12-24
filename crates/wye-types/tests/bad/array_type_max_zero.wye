@@ -1,0 +1,5 @@
+// 期望 3:22 要写 1 到 256 之间的数
+check t() -> Finding total {
+    let a: [Int; max 0] = [1];
+    Finding::pass()
+}

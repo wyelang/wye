@@ -72,6 +72,8 @@ pub(crate) enum Abs {
     Tuple(Vec<Abs>),
     /// 一串值：每一项是什么样，一共多少项。
     Seq(Box<Abs>, Count),
+    /// 数组：每个成员是什么样，有几个成员。
+    Arr(Box<Abs>, Range),
 }
 
 /// 两条路各给出一个值，合起来是什么样。两个值的形状对不上就是 `None`（类型检查过的程序里不会出现）。
@@ -82,6 +84,7 @@ pub(crate) fn join(a: Abs, b: Abs) -> Option<Abs> {
         (Abs::Int(x), Abs::Int(y)) => Abs::Int(x.hull(y)),
         (Abs::Str(x), Abs::Str(y)) => Abs::Str(x.join(y)),
         (Abs::Opt(x), Abs::Opt(y)) => Abs::Opt(Box::new(join(*x, *y)?)),
+        (Abs::Arr(x, m), Abs::Arr(y, n)) => Abs::Arr(Box::new(join(*x, *y)?), m.hull(n)),
         (Abs::Res(x, e), Abs::Res(y, f)) => Abs::Res(Box::new(join(*x, *y)?), Box::new(join(*e, *f)?)),
         (Abs::Tuple(xs), Abs::Tuple(ys)) if xs.len() == ys.len() => Abs::Tuple(xs.into_iter().zip(ys).map(|(x, y)| join(x, y)).collect::<Option<Vec<_>>>()?),
         (Abs::Seq(x, c), Abs::Seq(y, d)) => {
@@ -110,7 +113,7 @@ pub(crate) fn strip_if(abs: &mut Abs, gone: &dyn Fn(LocalId) -> bool) {
     match abs {
         Abs::Nothing | Abs::Plain | Abs::Int(_) => {}
         Abs::Str(t) => forget(t),
-        Abs::Opt(x) => strip_if(x, gone),
+        Abs::Opt(x) | Abs::Arr(x, _) => strip_if(x, gone),
         Abs::Res(x, e) => {
             strip_if(x, gone);
             strip_if(e, gone);
@@ -136,7 +139,7 @@ pub(crate) fn reroot(abs: &mut Abs, piece: LocalId, whole: Option<LocalId>) {
     match abs {
         Abs::Nothing | Abs::Plain | Abs::Int(_) => {}
         Abs::Str(t) => swap(t),
-        Abs::Opt(x) => reroot(x, piece, whole),
+        Abs::Opt(x) | Abs::Arr(x, _) => reroot(x, piece, whole),
         Abs::Res(x, e) => {
             reroot(x, piece, whole);
             reroot(e, piece, whole);
@@ -174,6 +177,10 @@ mod tests {
         // 形状对不上：说不出合起来是什么。
         assert_eq!(join(Abs::Int(a), Abs::Plain), None);
         assert_eq!(join(Abs::Tuple(vec![Abs::Plain]), Abs::Tuple(vec![Abs::Plain, Abs::Plain])), None);
+        // 两个数组：成员合起来，个数取能包住两边的范围。
+        let arr = |text, lo, hi| Abs::Arr(Box::new(Abs::Str(text)), Range { lo, hi });
+        assert_eq!(join(arr(line, 3, 3), arr(word, 0, 8)), Some(arr(Text { root: None, max: 100 }, 0, 8)));
+        assert_eq!(join(arr(line, 3, 3), Abs::Plain), None);
         // 两串值：一串是切出来的，一串不是，合起来就只知道最多多少项。
         let cut = Abs::Seq(Box::new(Abs::Str(line)), Count { max: 101, text: Some(line) });
         let table = Abs::Seq(Box::new(Abs::Str(word)), Count { max: 500, text: None });

@@ -12,10 +12,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use wye_core::ir::{BinOp, Expr, ExprKind, LocalId, Program, Proof, UnOp, What};
 use wye_core::rules::{MAX_PROOFS, MAX_TERMS};
+use wye_core::stdlib::Func;
 use wye_core::ty::Ty;
 use wye_core::walk;
 
-/// 一次式子：几个变量各乘上系数，加上一个常数。变量只能是不可变的 `Int` 变量。
+/// 一次式子：几个变量各乘上系数，加上一个常数。变量只能是不可变的 `Int` 变量，或者放着数组的变量——那说的是数组的长度。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Lin {
     /// 按变量编号从小到大排，系数不是 0。
@@ -72,7 +73,7 @@ impl Lin {
     }
 }
 
-/// 这个表达式写成一次式子。只认数字、不可变的 `Int` 变量、取负、加、减、乘一个数字；别的都是 `None`。
+/// 这个表达式写成一次式子。只认数字、不可变的 `Int` 变量、数组变量的 `.len()`、取负、加、减、乘一个数字；别的都是 `None`。
 /// 只看式子的样子，不看变量现在的范围：同一个式子，走到哪里读出来都一样。
 pub(crate) fn lin(program: &Program, e: &Expr) -> Option<Lin> {
     if e.ty != Ty::Int {
@@ -81,6 +82,11 @@ pub(crate) fn lin(program: &Program, e: &Expr) -> Option<Lin> {
     match &e.kind {
         ExprKind::Int(v) => Some(Lin::constant(i128::from(*v))),
         ExprKind::Local(id) => program.locals.get(*id as usize).filter(|l| !l.mutable && l.ty == Ty::Int).map(|_| Lin::var(*id)),
+        // 数组造出来就不变，放它的变量也不可变：它的长度和一个不可变的整数一样，走到哪里都是同一个数。
+        ExprKind::Call(Func::ArrayLen, args) => match args.as_slice() {
+            [Expr { kind: ExprKind::Local(id), .. }] => program.locals.get(*id as usize).filter(|l| !l.mutable && matches!(l.ty, Ty::Array(..))).map(|_| Lin::var(*id)),
+            _ => None,
+        },
         ExprKind::Unary(UnOp::Neg, inner) => lin(program, inner)?.times(-1),
         ExprKind::Binary(op @ (BinOp::Add | BinOp::Sub), a, b) => lin(program, a)?.plus(&lin(program, b)?, if *op == BinOp::Add { 1 } else { -1 }),
         ExprKind::Binary(BinOp::Mul, a, b) => {

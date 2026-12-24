@@ -3,7 +3,7 @@
 pub enum Refused {
     /// 给的文字比契约里写的 `max` 长。
     TooLong,
-    /// 算术出了范围。几丁核对过不会发生；万一核对错了，也只是没有结果，不会崩。
+    /// 算术出了范围，或者下标越界。几丁核对过不会发生；万一核对错了，也只是没有结果，不会崩。
     Broken,
 }
 
@@ -50,6 +50,28 @@ impl<'a> Iterator for Pieces<'a> {
 
 pub fn nth<'a>(mut all: Pieces<'a>, n: i64) -> Option<&'a str> {
     all.nth(usize::try_from(n).ok()?)
+}
+
+/// 收成数组。比 `max` 个多就是 `None`：不悄悄只收前面几个。
+pub fn collect<'a>(all: Pieces<'a>, max: i64) -> Option<Vec<&'a str>> {
+    let max = usize::try_from(max).ok()?;
+    let mut out = Vec::new();
+    for piece in all {
+        if out.len() == max {
+            return None;
+        }
+        out.push(piece);
+    }
+    Some(out)
+}
+
+pub fn len<T>(all: &[T]) -> i64 {
+    all.len() as i64
+}
+
+/// 取第 `i` 个成员。几丁核对过不会越界；万一核对错了，也只是没有结果，不会崩。
+pub fn at<T: Clone>(all: &[T], i: i64) -> Result<T, Refused> {
+    usize::try_from(i).ok().and_then(|i| all.get(i)).cloned().ok_or(Refused::Broken)
 }
 
 pub fn neg(a: i64) -> Result<i64, Refused> {

@@ -1,0 +1,44 @@
+// 旧格式做不了：一行切成七段，要同时看其中的三段。
+// 检查 /etc/passwd：系统账号（UID 小于 1000，root 除外）不该带着能登录的 shell。
+// 一行是 名字:密码:UID:GID:说明:主目录:shell。
+//
+// 切出来的一串值只能从头走；要按位置取，先收成数组：`collect(max: 7)`。
+// 这一行不止七段的时候它给出 None——不会悄悄只收前七段。
+// 按下标取之前，检查器要看得出下标不会越界：下面先判断了 `parts.len() < 7` 就离开，
+// 所以后面的 `parts[2]`、`parts[6]` 是通的；去掉那个判断，这个程序过不了检查。
+// 数组占的内存算在 `bytes` 里：每个成员 16 字节（文字的内容还在读进来的那一块里，不另占）。
+check system_account_shell() -> Finding
+    reads  "/etc/passwd"
+    budget steps 8_000_000, bytes 65K
+    total
+{
+    let Ok(text) = fs::read("/etc/passwd", max: 64K) else {
+        return Finding::skipped("读不到 /etc/passwd");
+    };
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Some(parts) = line.split(":").collect(max: 7) else {
+            return Finding::hit("/etc/passwd 里有一行不止七段");
+        };
+        if parts.len() < 7 {
+            return Finding::hit("/etc/passwd 里有一行不到七段");
+        }
+        let Some(uid) = parts[2].trim().parse_int() else {
+            return Finding::hit("/etc/passwd 里有一行的 UID 不是数字");
+        };
+        if uid == 0 || uid >= 1000 {
+            continue;
+        }
+        let shell = parts[6].trim();
+        if shell.is_empty() || shell.ends_with("/nologin") || shell.ends_with("/false") {
+            continue;
+        }
+        if shell.ends_with("/sync") || shell.ends_with("/shutdown") || shell.ends_with("/halt") {
+            continue;
+        }
+        return Finding::hit("有系统账号带着能登录的 shell");
+    }
+    Finding::pass()
+}

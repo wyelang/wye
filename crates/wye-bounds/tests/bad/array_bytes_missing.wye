@@ -1,0 +1,13 @@
+// 期望 2:7 契约里没有写内存预算
+check t() -> Finding
+    budget steps 100
+    total
+{
+    let ports = [22, 2222];
+    for p in ports {
+        if p > 1024 {
+            return Finding::hit("有");
+        }
+    }
+    Finding::pass()
+}

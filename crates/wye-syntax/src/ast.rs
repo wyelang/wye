@@ -140,6 +140,8 @@ pub enum TypeKind {
     /// `Finding`、`Option<Str>`、`Result<Text, FsError>`
     Named { name: Ident, args: Vec<Type> },
     Tuple(Vec<Type>),
+    /// `[Str; max 8]`：数组，最多这么多个成员。
+    Array { item: Box<Type>, max: Max },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -203,6 +205,10 @@ pub enum ExprKind {
     /// `listener.port`
     Field { recv: Box<Expr>, name: Ident },
     Tuple(Vec<Expr>),
+    /// `[a, b, c]`
+    Array(Vec<Expr>),
+    /// `parts[2]`
+    Index { recv: Box<Expr>, index: Box<Expr> },
     Block(Block),
     If { cond: Box<Expr>, then: Block, else_: Option<Box<Expr>> },
     Match { scrutinee: Box<Expr>, arms: Vec<Arm> },

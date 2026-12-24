@@ -81,7 +81,7 @@ It sits between the return type and `{`, in any order. These words are keywords 
 | `reads "path", "path"` | May read the contents of these files |
 | `stats "path", "path"` | May only see whether these files exist and what their mode bits are; cannot read contents |
 | `sees ports` / `sees procs` | May look at the listener table / process table the node collects each round. The check itself never touches the network or scans `/proc` |
-| `budget steps N, bytes N` | At most this many steps and this many bytes of file content read in. `steps` is mandatory; a check that reads files must also write `bytes` (4.4) |
+| `budget steps N, bytes N` | At most this many steps and this many bytes of memory (file content read in, plus arrays). `steps` is mandatory; a check that reads files or uses arrays must also write `bytes` (4.4) |
 | `total` | Does not crash, always terminates. Mandatory (4.3) |
 
 `budget` and `total` may each appear once. The same path twice in `reads` (or `stats`), or the same item twice in `sees`, is rejected. `writes`, `net`, `exec` and the like are rejected with a message saying checks are read-only. `requires` and `ensures` are the contract of a function (4.1) and are rejected on a `check`: a `check` has no parameters and hands back no data.
@@ -98,7 +98,7 @@ How a path must be written, and how exactly the contract and the program must ma
 - `return value`, `return`, `break`, `continue`.
 - There are three kinds of call: the standard library's `name::name(args)` and `value.method(args)`, and `name(args)` for a function defined in the file or brought in from a module. Standard-library arguments may be named (`max: 256K`); arguments to your own functions and to imported ones are positional and unnamed. No closures, no function values; functions and variables have separate names that do not interfere.
 - Tuples `(a, b)`, `()`. Members are taken out by pattern only (`let (a, b) = …;`); there is no `.0`.
-- **No indexing.** `x[0]` can go out of range; use a method that returns `Option` (`.nth(n)`) and take it apart.
+- Arrays: `[a, b, c]` written out, or collected from a sequence (`.collect(max: N)`); `xs[i]` takes the `i`-th member, counting from 0, and `xs` can only be a variable. Whether an index can go out of range is checked by the checker (4.3), and a program for which it cannot tell does not pass. An array never changes once made: there is no `xs[i] = …`.
 
 Operator precedence, lowest first, same as Rust:
 
@@ -155,7 +155,8 @@ clause  = ( "reads" | "stats" ) string { "," string }
 limit   = ( "steps" | "bytes" ) int ;
 
 type    = Name [ "<" type { "," type } ">" ]
-        | "(" [ type { "," type } ] ")" ;
+        | "(" [ type { "," type } ] ")"
+        | "[" type ";" "max" int "]" ;
 
 block   = "{" { stmt } [ expr ] "}" ;
 stmt    = "let" [ "mut" ] pattern [ ":" type ] "=" expr [ "else" block ] ";"
@@ -174,10 +175,11 @@ bitand  = sum    { "&" sum } ;
 sum     = term   { ( "+" | "-" ) term } ;
 term    = unary  { ( "*" | "/" | "%" ) unary } ;
 unary   = ( "!" | "-" ) unary | postfix ;
-postfix = primary { "." name [ "(" args ")" ] } ;
+postfix = primary { "." name [ "(" args ")" ] | "[" expr "]" } ;
 primary = int | string | "true" | "false"
         | path [ "(" args ")" ]
         | "(" [ expr { "," expr } ] ")"
+        | "[" expr { "," expr } "]"
         | block | if | match
         | "return" [ expr ] | "break" | "continue" ;
 args    = [ arg { "," arg } ] ;
@@ -194,7 +196,7 @@ pat     = "_" | name | [ "-" ] int | string | "true" | "false"
         | "(" [ pattern { "," pattern } ] ")" ;
 ```
 
-`name` starts with a lowercase letter or underscore; `Name` / `Path` start with a capital. A trailing comma is allowed wherever items are comma-separated, with one exception: a single item in parentheses. `(x)` is just `x`, and `(x,)` is rejected (there are no one-element tuples). The comma after the last arm of a `match` may be omitted. An arm that starts with `if`, `match` or `{` ends at its own `}`; its comma may be omitted too, and no operator may follow it (the same rule as for statements, and the same as Rust). `probe` and `max` are not reserved; they mean something special only in the positions above. Neither is `result`, which means "the value handed back" only after `ensures`. What follows `requires` or `ensures` is, as far as the grammar goes, an expression; what it may look like is for the type layer to say (4.1). `file` is a program and `module` is a module; which one a file is depends on whether it has a `check` (or a `probe`). A module name in a `use` cannot contain capital letters (some file systems do not tell upper case from lower), and the names brought in start with a lowercase letter.
+`name` starts with a lowercase letter or underscore; `Name` / `Path` start with a capital. A trailing comma is allowed wherever items are comma-separated, with one exception: a single item in parentheses. `(x)` is just `x`, and `(x,)` is rejected (there are no one-element tuples). The comma after the last arm of a `match` may be omitted. An arm that starts with `if`, `match` or `{` ends at its own `}`; its comma may be omitted too, and no operator may follow it (the same rule as for statements, and the same as Rust). As far as the grammar goes an index can follow any expression; what it may follow is for the type layer to say (only a variable, 4.1). `probe` and `max` are not reserved; they mean something special only in the positions above. Neither is `result`, which means "the value handed back" only after `ensures`. What follows `requires` or `ensures` is, as far as the grammar goes, an expression; what it may look like is for the type layer to say (4.1). `file` is a program and `module` is a module; which one a file is depends on whether it has a `check` (or a `probe`). A module name in a `use` cannot contain capital letters (some file systems do not tell upper case from lower), and the names brought in start with a lowercase letter.
 
 ### 3.8 Diagnostics
 
@@ -202,7 +204,7 @@ The reader of a diagnostic is usually a model: the forge hands it back verbatim 
 
 - Every diagnostic has a line and column (columns count characters; a CJK character is one column) and an explanation, with a fix when one can be given. They are written in Chinese.
 - **Only the first error is reported.** One accurate error is worth more than a cascade.
-- Common slips have their own messages: full-width punctuation, single-quoted strings, `0644`, `256k`, `=` in a condition, `while`, indexing, array literals, a variant written in lowercase.
+- Common slips have their own messages: full-width punctuation, single-quoted strings, `0644`, `256k`, `=` in a condition, `while`, an empty array, assigning to a member of an array, a variant written in lowercase.
 
 ```
 错误：阶段一没有 `while` 循环
@@ -228,7 +230,8 @@ The rules in 4.1–4.4 are checked once by the front end (`wye-types`, `wye-perm
 | `Int` | The only integer type: 64-bit signed. A literal out of range is rejected |
 | `Bool`, `Str` | No character type. `Str` cannot be concatenated |
 | `Option<T>`, `Result<T, E>` | Variants `Some` `None` `Ok` `Err` |
-| `Seq<T>` | A sequence of values. It can only be walked with `for` or indexed with `.nth(n)`. A program cannot build a new `Seq` |
+| `Seq<T>` | A sequence of values. It can only be walked with `for`, indexed with `.nth(n)`, or collected into an array with `.collect(max: N)`. A program cannot build a new `Seq` |
+| `[T; max N]` | An array: at most N values of type `T`, N from 1 to 256. See "Arrays" below |
 | `(A, B, …)` | Tuple of 2 to 8 members. `(T)` is `T`; `()` is "no value" |
 | `Finding` | The conclusion of a check. Produced only by `Finding::pass()` / `hit("…")` / `skipped("…")` |
 | `FsError` | `NotFound` `Denied` `TooBig` `NotFile` `Other` |
@@ -338,6 +341,28 @@ fn has_option(options: Str, name: Str) -> Bool { … }    check tmp_mount_option
 - A diagnostic points at the line of the file where things go wrong. When the fault is inside an imported function and was found while computing one particular call, it also says which call in the program that was (in `--json`, a fault inside a module carries an extra `file` entry).
 - `wye check` on a module checks syntax, types and permissions. For a function without a contract that is all: how many steps it costs depends on what its caller hands it (4.4). A function with a contract is checked there and then, and the steps one call costs at most are printed, computed for the worst case its `max` and `requires` allow. A module itself has no budget.
 
+**An array** is a group of values with a bounded count that can be taken by position. A sequence of cut pieces (`Seq`) can only be walked from the start; to look at the third piece and the seventh together, collect it into an array first.
+
+```rust
+let Some(parts) = line.split(":").collect(max: 7) else {
+    return Finding::hit("a line has more than seven fields");
+};
+if parts.len() < 7 {
+    return Finding::hit("a line has fewer than seven fields");
+}
+let shell = parts[6];          // here parts has exactly 7 members, so index 6 is inside
+```
+
+- **Two origins.** Written out: `[22, 80, 443]`, 1 to 256 members, all of one type; its type is `[Int; max 3]`, the `max` being the number written. Collected from a sequence: `seq.collect(max: N)` with N a literal number (1 to 256) gives `Option<[T; max N]>`. **A sequence with more than N items gives `None`, never a part of it**: if only the first N were kept silently, "no problem found" could be false.
+- **`max` is part of the type.** `[Str; max 4]` and `[Str; max 8]` are two types, and the two branches of an `if` giving one each do not match.
+- **Members can only be data**: `Int`, `Bool`, `Str`, and `Option`, `Result` and tuples built from them. No arrays inside arrays; rows of the listener and process tables and `Finding` cannot go in (to look at ports by position, walk the table with `for`).
+- **Three things can be done with one**: `xs.len()` is the number of members, `xs[i]` takes the `i`-th (`i` an `Int`, counting from 0), and `for x in xs { … }` walks them. Only a variable can stand before an index: `"a:b".split(":")[0]` and `f()[0]` are rejected; put the array in a `let` first.
+- **Whether an index is in range is checked, not discovered at run time.** If it cannot be shown that `i` is at least 0 and less than `xs.len()`, the program is rejected (4.3). So `xs[i]` hands back the member itself, not an `Option`, and there is no "out of range" branch to write.
+- **An array never changes once made.** No `xs[i] = …`, no appending. A variable holding an array cannot be `let mut`, and neither can one holding an array inside a tuple or an `Option`.
+- **Arrays do not go into functions.** Neither the parameters nor the result of a function, nor the result of a probe, can be an array or contain one: a function's contract cannot yet say how long an array is. Pass the members one by one.
+- Two arrays cannot be compared with `==`, and there is no pattern that takes an array apart.
+- The memory an array takes counts toward `budget bytes` (4.4).
+
 **Stage one has no linear types.** The original design said "types are linear by default". What came out of building it:
 
 - In stage one every value is read-only data: numbers, text, file contents, a row of the listener table. There are no handles, no credentials, nothing that is "gone once used". Requiring such values to be used exactly once would only reject normal programs such as `let line = line.trim(); if line.starts_with(…) && line.ends_with(…)` and buy no guarantee.
@@ -346,7 +371,7 @@ fn has_option(options: Str, name: Str) -> Bool { … }    check tmp_mount_option
 
 **Memory is one region.** A check is one region: what is read in and the lines cut out of it live until the check ends and are freed together. `Str` and `Seq` are read-only views into that memory. There are no references in the language and no borrowing, so no borrow checker is needed. How much is read in is governed by `budget bytes` (4.4).
 
-**The core representation** (`wye-core`; version 0 for a program without functions, version 1 for one with, version 2 when a function has a contract, version 3 when it carries reasons or a contract states a relation) is what type checking produces and what Chitin and the interpreter consume:
+**The core representation** (`wye-core`; version 0 for a program without functions, version 1 for one with, version 2 when a function has a contract, version 3 when it carries reasons or a contract states a relation, version 4 when it uses arrays) is what type checking produces and what Chitin and the interpreter consume:
 
 - variables are numbers, not names (`$0`, `$1`), each with its type and mutability;
 - every call points at one entry of the standard-library table (methods too: the receiver is the first argument), with named arguments put in declaration order;
@@ -354,6 +379,7 @@ fn has_option(options: Str, name: Str) -> Bool { … }    check tmp_mount_option
 - functions defined in the file and functions brought along from modules sit in one table, laid out callees first (one that came from a module has the module name in front of its name: `text::field`; names are for people only and are not in the package), a call is written `(invoke #index args…)`, and it **can only point at a function placed before it**. So "no recursion" is something Chitin checks by comparing two indices. Each function's variables occupy one contiguous range of the variable table, parameters first, and no other function or the main body can reach them;
 - a function's contract sits with the function in the function table, already reduced to numbers: one requirement per parameter (anything, within a range, text of at most so many bytes) and, if there is one, the promise about the result, also a range. Relations between parameters, and between the result and the parameters, are one table each; every entry says "some parameters each times a coefficient, the result times a coefficient, plus a constant, together at most 0". The conditions as written are not carried;
 - the contract is carried as written, and each item remembers its position in the source (diagnostics point there). Permissions are not written separately: they are the contract plus the literal arguments of each call, and the check in 4.2 reads exactly those two things. Bounds and step counts are not written in either: the checks in 4.3 and 4.4 recompute them from the structure of the program (why, see 4.4);
+- arrays: the type is written `(Array member-type max)`, an array written out is `(array members…)`, and an index is `(index $number index)`. What stands before the index can only be the number of a variable, so "how long is this array" can always be looked up while checking;
 - last comes a table of reasons (4.3): for the places where ranges alone do not suffice, which relations show the bound. It is found and added by the budget layer; as type checking hands the program over, it is empty.
 
 `wye check --core file` prints it. For the program in section 2:
@@ -390,7 +416,7 @@ This is the notation for people. What is sent to nodes is the package (4.6).
 
 `wye-perms`: core representation in, card out. **It looks only at the core representation, never at the source.** Chitin repeats the same check on the node, so every rule here is something that can be read directly off the core representation, with no inference.
 
-**What needs permission.** Of the 22 functions in the standard library only 6 touch the system; the other 16 only compute.
+**What needs permission.** Of the 24 functions in the standard library only 6 touch the system; the other 18 only compute.
 
 | Function | The contract must have |
 |---|---|
@@ -495,9 +521,11 @@ This is the card from the permission layer alone, and its last section says "not
 | `text.lines()`, `text.split(sep)` | The number of bytes in `text`, plus one |
 | `host::listeners()` | 1,024 (if the node's table is longer, the check ends as "cannot check") |
 | `host::procs()` | 4,096 |
+| An array | The most members it can have: the `max` of its type, or less where its length has been pinned with an `if` |
 
-**Not crashing**: there is no indexing and no `unwrap`. This layer checks two more things:
+**Not crashing**: there is no `unwrap`. This layer checks three more things:
 
+- **An index must be inside the array**: in `xs[i]`, `i` is at least 0 and less than the length of `xs`. How that is computed is under "Indexing" below.
 - **A divisor cannot be 0**: the possible range of the right side of `/` and `%` must not contain 0.
 - **Arithmetic cannot overflow**: the result of `+` `-` `*` and negation must fit in a 64-bit integer (the most negative number divided by -1 counts as well). Bit operators cannot overflow.
 
@@ -511,6 +539,8 @@ This is the card from the permission layer alone, and its last section says "not
 | `Proc.pid` | 0 to 2,147,483,647 |
 | `i` in `for i in a..b` | Smallest `a` to largest `b` minus one |
 | `text.parse_int()` | **Anything**: the program has no say over what number a file contains |
+| `xs.len()` | The length currently known for that array: the number of members for one written out; 0 to N for one that was collected |
+| A member of an array (`xs[i]`, the `x` of `for x in xs`) | The union of the ranges of the members |
 | Computed | From the ranges of both sides; when the two branches of an `if` / `match` each give a number, their union |
 | An `Int` parameter of a function with a contract | The range written in `requires`; anything if it is not mentioned |
 | The number a call to a function with a contract hands back | The range computed when that function was checked (4.4) |
@@ -528,19 +558,21 @@ for i in 0..n { … }        // here n is between 0 and 100: at most 100 rounds
 
 - In the branch where the condition holds (likewise in a `match` arm with a guard) the narrowed range is used; in the `else` branch, the range given that the condition does not hold;
 - code after `if cond { return … }` (or `continue`, `break`) is computed with the condition not holding;
-- when an "or" holds there is no telling which side held, so nothing is narrowed; and once control leaves that `if` without having left the enclosing code, the restriction no longer applies.
+- when an "or" holds there is no telling which side held, so nothing is narrowed; and once control leaves that `if` without having left the enclosing code, the restriction no longer applies;
+- **while `b` in `a && b` is computed, `a` holds; while `b` in `a || b` is computed, `a` does not hold.** The right side is only ever computed in that case. So `if n > 0 && 100 / n > 3` and `if parts.len() > 2 && parts[2] == "x"` pass. (This was added together with arrays. Before, the left side was not known while the right side was computed, and both lines had to be split into two `if`s.)
+- **the length of an array is pinned the same way**: `xs.len()` compared with a written number. After `if parts.len() < 7 { return … }`, `parts` has at least 7 members; its type says `max 7`, so it has exactly 7.
 
 **Relations between variables.** A range speaks of one variable at a time: `lo` is between 0 and 1000. It cannot say "`hi` is not less than `lo` and at most 10 more". Looking at each range separately, `hi` can be any number, and `hi - lo` may overflow and has no known size. So while walking the program a second thing is kept, a pile of relations, each of the form "some linear expression is at most 0":
 
 | Where it comes from | What is recorded |
 |---|---|
-| The condition of an `if`, the guard of a `match` arm | The comparisons in it (`<` `<=` `>` `>=` `==`; when an `&&` holds both sides hold, when an `\|\|` does not hold neither side holds, `!` turns it around). Which branch and which stretch of code it applies to is the same as in "pinning a number with `if`" above |
+| The condition of an `if`, the guard of a `match` arm | The comparisons in it (`<` `<=` `>` `>=` `==`; when an `&&` holds both sides hold, when an `\|\|` does not hold neither side holds, `!` turns it around). Which branch and which stretch of code it applies to is the same as in "pinning a number with `if`" above, the right side of `&&` and `\|\|` included |
 | `let x = expression` (`x` immutable) | `x` equals that expression |
 | `for i in a..b` | Inside the body, `a <= i` and `i <= b - 1` |
 | `let x = f(…)` where the contract of `f` relates the result to the parameters (4.1) | That relation, with the parameters replaced by the arguments of this call and the result by `x` |
 | Inside a function with a contract | The relations written in its `requires` |
 
-The expressions have to be **linear**: numbers and immutable `Int` variables put together with `+`, `-`, negation and "times a number". `lo * lo`, `a / 2` and mutable variables do not qualify, and a comparison containing them is not recorded.
+The expressions have to be **linear**: numbers and immutable `Int` variables put together with `+`, `-`, negation and "times a number". `lo * lo`, `a / 2` and mutable variables do not qualify, and a comparison containing them is not recorded. **The length of an array, `xs.len()`, counts as a variable in such an expression** (an array does not change, so neither does its length): `i < xs.len()` and `let last = xs.len() - 1` are both recorded.
 
 ```rust
 if lo < 0 || lo > 1000 { return Finding::skipped("number too large"); }
@@ -548,14 +580,15 @@ if hi < lo || hi > lo + 10 { return Finding::skipped("too far apart"); }
 for i in lo..hi { … }       // hi itself was never pinned, but hi - lo is at most 10: at most 10 rounds
 ```
 
-Relations are used in four places, and only where ranges alone do not suffice:
+Relations are used in five places, and only where ranges alone do not suffice:
 
 - **the largest and smallest value of a computed number**, which is to say whether arithmetic can overflow and whether a divisor can be 0: `hi - lo`, `count + 1`, `100 / (hi - lo)`;
 - **the maximum rounds of `for a..b`**: the largest possible `b - a`. By the ranges of its two ends the loop above would be 1,010 rounds;
 - at a call to a function with a contract, **whether the arguments meet the relations it requires**;
-- inside a function with a contract, **whether the value handed back meets the relations it promises**.
+- inside a function with a contract, **whether the value handed back meets the relations it promises**;
+- **whether an index is less than the length of the array** (see "Indexing" below).
 
-**Reasons.** There is one way of using relations. To show that "expression E is at most some number", pick a few relations from the pile, multiply each by a positive integer and subtract them from E (E itself may first be multiplied by a positive integer μ). Every relation is at most 0, so what is left after subtracting is not less than μ × E. If the pick is right the variables cancel, or the ones that remain all have ranges; take the worse end of each, divide by μ rounding down, and that is the bound. "Which relations, and times how much" is called a reason (a certificate, in the usual term). **It travels with the program**: it sits at the end of the core representation and of the package, and says which expression it is about, what it shows (an upper bound, a lower bound, a number of rounds, the n-th required relation, the n-th promised relation), μ, and which relations are used with which multipliers. The program above carries three, all attached to the `hi` of the `for`: it is at most 1,010, it is at least 0 (the range of the loop variable rests on these two), and it differs from `lo` by at most 10.
+**Reasons.** There is one way of using relations. To show that "expression E is at most some number", pick a few relations from the pile, multiply each by a positive integer and subtract them from E (E itself may first be multiplied by a positive integer μ). Every relation is at most 0, so what is left after subtracting is not less than μ × E. If the pick is right the variables cancel, or the ones that remain all have ranges; take the worse end of each, divide by μ rounding down, and that is the bound. "Which relations, and times how much" is called a reason (a certificate, in the usual term). **It travels with the program**: it sits at the end of the core representation and of the package, and says which expression it is about, what it shows (an upper bound, a lower bound, a number of rounds, the n-th required relation, the n-th promised relation, an index), μ, and which relations are used with which multipliers. The program above carries three, all attached to the `hi` of the `for`: it is at most 1,010, it is at least 0 (the range of the loop variable rests on these two), and it differs from `lo` by at most 10.
 
 - **The front end finds reasons; Chitin only checks them** (section 5). Finding is a search: eliminate variables using the known relations one at a time, until something is found or everything has been tried. Checking is a few multiplications and additions and one division.
 - **A reason is not taken on trust.** The checking side keeps its own pile of relations from the program; a reason only tells it which ones to use and with what multipliers. With wrong multipliers the bound that comes out is looser, or there is none, and the program does not pass. A false bound cannot come out.
@@ -565,11 +598,26 @@ Relations are used in four places, and only where ranges alone do not suffice:
 
 What cannot be done, and what to write instead:
 
-- While `b` in `a || b` or `a && b` is computed, it is not yet known whether `a` holds. The subtraction in `if hi < lo || hi - lo > 10` does not pass: split it into two `if`s.
 - Nothing is recorded about a mutable variable: put the value in an immutable `let` first.
 - Expressions that are not linear (a product of two variables, division, remainder) are not recorded, and no reason is looked for on their behalf.
 - A number obtained from a call carries the relations of the contract only when it goes straight into a variable, as in `let x = f(…)`. In `f(f(n))` the inner result has no name, and the outer call still sees the widest range `f` can hand back.
 - A function without a contract is walked where it is called (4.4): the relations known at the call do not go in, and those known inside do not come out.
+
+**Indexing.** For `xs[i]` both ends have to be shown: `i` is at least 0, and `i` is less than the length of `xs`.
+
+- **Ranges first.** If the largest possible `i` is below the least number of members `xs` can have, it passes. An array written out has a fixed length: indices 0, 1 and 2 of `[22, 80, 443]` are fine. Of a collected array only "0 to N members" is known, and no members at all is possible, so the length has to be pinned first: `parts[6]` passes only after `if parts.len() < 7 { return … }`.
+- **Relations where ranges do not suffice.** Inside `for i in 0..xs.len()` it is recorded that `i <= xs.len() - 1`: `xs[i]` passes, `xs[i + 1]` does not. `for i in 1..xs.len() { … xs[i - 1] … xs[i] … }`, `let last = xs.len() - 1; if last < 0 { return … } xs[last]` and `if i >= 0 && i < xs.len() { xs[i] }` pass the same way, each carrying one reason (the thing it shows is called "an index").
+- If neither works the program is rejected, and the diagnostic says how much is known (translated: "the index may be beyond the length of array `parts`: it may have no members at all").
+- The interpreter still compares once more before taking a member (a second line of defence). If this layer were ever wrong, the outcome is "cannot check", not a read outside the array.
+
+```rust
+let Some(parts) = line.split(",").collect(max: 16) else { return Finding::skipped("too many pieces"); };
+for i in 1..parts.len() {
+    if parts[i - 1] == parts[i] {          // 1 <= i <= len - 1: both indices are inside
+        return Finding::hit("two pieces in a row are the same");
+    }
+}
+```
 
 **A mutable integer variable** has one range for the whole program, regardless of order: the union of the values assigned to it directly, plus the most that all `x += d` and `x -= d` (also written `x = x + d`, `x = d + x`) can accumulate, each computed as "the most times this statement can execute × the largest `d`".
 
@@ -586,6 +634,7 @@ What cannot be done, and what to write instead:
 |---|---|
 | Evaluating an expression node, executing a statement, one round of a loop, trying a pattern node | 1 step each (a block itself is free) |
 | Scanning text: `Str` methods (except `is_empty`), `==` `!=` on two texts, matching a value against a string pattern, `.nth()` on a sequence of cut pieces | Plus 1 step per 64 bytes, rounded up |
+| `.collect(max: N)` | Plus one scan of that text (as in the row above), and 1 step per member collected |
 | `fs::read` | Plus 1 step per 64 bytes read in |
 | `for` over a sequence of cut pieces stored in a variable (as opposed to writing `.lines()` / `.split()` directly) | Plus one more scan of that text, 1 step per 64 bytes |
 | The six functions that touch the system (`fs::read` `fs::read_dir` `fs::exists` `fs::mode` `host::listeners` `host::procs`) | Plus 64 steps per call |
@@ -620,6 +669,8 @@ For a function that is linear in its text (one scan, one cut), the number is the
 
 **Line-by-line processing is linear.** A 256K file has at most 256K plus one lines, and any one line may be 256K long, but all the lines together are only 256K. Computed as "number of lines × longest line", the program in section 2 would cost billions of steps and no budget could admit it. So the account keeps "the length of the text in this variable" symbolic and does not turn it into a number until after the loop: **the pieces the rounds receive add up to no more than the whole text.** Cutting each line again by spaces (a loop in a loop) is still linear. A genuinely quadratic program, one that cuts the whole file again from the start for every line, also comes out quadratic; it cannot be disguised.
 
+**Walking an array is not shared out.** An array remembers only how long its longest member can be, not what its members add up to: in `for part in parts { part.trim() }` every round is charged for the longest member, "count × longest". The count is at most 256, so the cost is bounded; but to go through pieces one by one, do not collect them, write `for part in line.split(…)`, which is linear. `xs.len()`, an index, and `for` over an array do not scan text themselves.
+
 The account for the program in section 2 (m is `max:`; 64 grains make a step):
 
 ```
@@ -635,9 +686,21 @@ At most m + 1 rounds, and the lines add up to at most m bytes:
 
 That number describes the worst file: 256K of newlines. A real `sshd_config` is a few thousand bytes and a hundred-odd lines and needs a few thousand steps. To lower the bound, lower `max:` (`max: 64K` gives 1.4 million steps).
 
-**Memory.** `budget bytes` governs file content read in: the `max:` of every `fs::read` and `fs::read_dir` added up, multiplied by the rounds when written inside a loop. The `max:` of `fs::read_dir` is the total for the whole directory, not per file; so walking a directory file by file and line by line is still linear. After `max:` there can only be a literal number greater than 0. The listener and process tables are collected by the node each round and are not charged to any one check; the interpreter's own fixed overhead is not counted either.
+**Memory.** `budget bytes` governs two things: file content read in, and arrays. File content is the `max:` of every `fs::read` and `fs::read_dir` added up, multiplied by the rounds when written inside a loop. The `max:` of `fs::read_dir` is the total for the whole directory, not per file; so walking a directory file by file and line by line is still linear. After `max:` there can only be a literal number greater than 0. The listener and process tables are collected by the node each round and are not charged to any one check; the interpreter's own fixed overhead is not counted either.
 
-**It must be written in the contract.** Every check writes `budget steps` and `total`; a check that reads files also writes `bytes`. A budget cannot be smaller than the computed worst case; it may be larger (how much larger is for policy to cap). When it is missing, the diagnostic gives the number to write:
+**The memory of arrays** is computed from types, not from how many members actually arrive: "the most members × the width of one member".
+
+| Member type | Width |
+|---|---|
+| `Str` | 16 bytes: it is a view into the content that was read in; the content itself has been counted already and is not counted again |
+| `Int`, `Bool`, `FsError` | 8 |
+| `Option<T>` | the width of `T` plus 8 |
+| `Result<T, E>` | the wider of the two plus 8 |
+| tuple | the sum of its members |
+
+The account errs on the high side: **every variable that holds an array counts once, and every expression that hands back an array (other than one that merely reads a variable) counts once more**. `let Some(parts) = line.split(":").collect(max: 7)` is two: the expression `collect(…)` is 7 × 16 = 112 bytes and the variable `parts` another 112, 224 in all. Inside a loop it is not multiplied by the rounds: when the next round gets a new array, nothing uses the previous one any more. This is a number for the account, not the bytes the interpreter really occupies (one of its values is larger than the width here by a fixed factor; see `TRUSTED_BASE.en.md`).
+
+**It must be written in the contract.** Every check writes `budget steps` and `total`; a check that reads files or uses arrays also writes `bytes` (the same for probes: one that uses arrays must write it, one that does not may not, 4.7). A budget cannot be smaller than the computed worst case; it may be larger (how much larger is for policy to cap). When it is missing, the diagnostic gives the number to write:
 
 ```
 错误：契约里没有写步数预算
@@ -657,11 +720,13 @@ Limits (verified: not exceeded even in the worst case)
   Always terminates: every loop is bounded; no division by zero, no arithmetic overflow
 ```
 
-**The core representation carries no bounds, only reasons.** The original idea was for the front end to write bounds and step counts into the core representation as conclusions for Chitin to verify. What we do instead: the bounds are computed in one pass over the program's structure, and Chitin recomputes them the same way. That is simpler than checking conclusions supplied by the front end. The `budget` in the contract is the conclusion. One thing cannot be recomputed: where a bound rests on relations between variables, "which relations, times how much" has to be found (4.3), finding is a search, and Chitin does not search. That one thing the front end finds and sends along. What is sent is still not a conclusion: the bound is computed by Chitin itself, and the reason only tells it where to look; given a wrong reason it fails to compute a bound, it does not compute a wrong one. (The core representation later gained versions 1, 2 and 3: the function table, contracts on functions, then reasons and relations in contracts. The same holds for those contracts: the package carries the contract, not "the account computed from the contract"; Chitin recomputes that account itself.)
+For a check that uses arrays the memory line gives the two parts separately ("reads in at most 64 KB of file content, arrays take at most 224 bytes, budget 65 KB"), and the last line also says "no index out of range".
+
+**The core representation carries no bounds, only reasons.** The original idea was for the front end to write bounds and step counts into the core representation as conclusions for Chitin to verify. What we do instead: the bounds are computed in one pass over the program's structure, and Chitin recomputes them the same way. That is simpler than checking conclusions supplied by the front end. The `budget` in the contract is the conclusion. One thing cannot be recomputed: where a bound rests on relations between variables, "which relations, times how much" has to be found (4.3), finding is a search, and Chitin does not search. That one thing the front end finds and sends along. What is sent is still not a conclusion: the bound is computed by Chitin itself, and the reason only tells it where to look; given a wrong reason it fails to compute a bound, it does not compute a wrong one. (The core representation later gained versions 1, 2, 3 and 4: the function table, contracts on functions, then reasons and relations in contracts, then arrays. The same holds for those contracts: the package carries the contract, not "the account computed from the contract"; Chitin recomputes that account itself.)
 
 **Stopped again at run time.** The interpreter counts with the same price table while executing and stops when the budget is reached, reporting "cannot check". So even if this layer is wrong (a bound that is too low), the consequence is a check being cut off on a node, not a runaway.
 
-**Compared against real execution.** Two million random programs, each with three sets of deliberately nasty files (all newlines, all separators, not UTF-8, exactly at `max:`), 5.4 million real executions in total: none used more steps or read more bytes than the computed bound, and 120 thousand used exactly the bound. So the bound is not only correct; on those programs it is tight. The program in section 2, fed the nastiest file, needs 3,153,994 steps, 56% of the bound. In these tests the budget is set exactly to the bound, so an interpreter that spent one step too many would stop and be noticed. After directory listing was added the run was repeated: two million programs, 4.8 million executions, same result. After functions were added it was repeated again: two million programs, 930 thousand of them with functions, 4.69 million executions, same result. And once more after contracts on functions: two million programs, 360 thousand of the 1.8 million admitted ones having a function with a contract, 4.45 million executions, same result. And again after relations between variables: two million programs, 540 thousand of the 1.52 million admitted ones carrying reasons, 3.85 million executions, same result.
+**Compared against real execution.** Two million random programs, each with three sets of deliberately nasty files (all newlines, all separators, not UTF-8, exactly at `max:`), 5.4 million real executions in total: none used more steps or read more bytes than the computed bound, and 120 thousand used exactly the bound. So the bound is not only correct; on those programs it is tight. The program in section 2, fed the nastiest file, needs 3,153,994 steps, 56% of the bound. In these tests the budget is set exactly to the bound, so an interpreter that spent one step too many would stop and be noticed. After directory listing was added the run was repeated: two million programs, 4.8 million executions, same result. After functions were added it was repeated again: two million programs, 930 thousand of them with functions, 4.69 million executions, same result. And once more after contracts on functions: two million programs, 360 thousand of the 1.8 million admitted ones having a function with a contract, 4.45 million executions, same result. And again after relations between variables: two million programs, 540 thousand of the 1.52 million admitted ones carrying reasons, 3.85 million executions, same result. And once more after arrays: two million programs, 990 thousand of the 1.44 million admitted ones using arrays, 3.75 million executions, same result.
 
 **What the interpreter does accordingly** (continuing the list at the end of 4.2):
 
@@ -669,7 +734,8 @@ Limits (verified: not exceeded even in the worst case)
 - all text scans are linear; cut lines and pieces are read-only views of the original and are not copied;
 - when the listener table has more than 1,024 entries (not counting honeypot ports) or the process table more than 4,096, a check that uses it ends as "cannot check". It is **never silently truncated** (after truncation, "no problem found" could be false). A table is fetched once per check, so the check sees the same one throughout;
 - names in the listener and process tables are cut to 64 bytes on a character boundary; `fs::mode` gives only the low 12 bits;
-- arithmetic still uses checked operations: if this layer is ever wrong, the outcome is "cannot check", not a number that silently wrapped around.
+- arithmetic still uses checked operations: if this layer is ever wrong, the outcome is "cannot check", not a number that silently wrapped around;
+- the same for an index: it is compared before a member is taken, and out of range is "cannot check". The memory of arrays is entered in the account in one sum before execution starts, and execution does not start if the budget does not cover it.
 
 ### 4.5 Standard library
 
@@ -685,7 +751,8 @@ This is all of it. `stdlib.rs` in `wye-core` is the only table: type checking, C
 | `host::procs()` | `Seq<Proc>`; each has fields `.name: Str`, `.pid: Int` |
 | `Finding::pass()` / `hit("…")` / `skipped("…")` | `Finding`: nothing found / hit / cannot check. The message must be a string literal (4.2) |
 | `Str` methods | `lines() -> Seq<Str>`, `split(sep) -> Seq<Str>`, `trim() -> Str`, `starts_with` / `ends_with` / `contains` / `eq_ignore_case` / `is_empty` `-> Bool`, `split_once(sep) -> Option<(Str, Str)>`, `strip_prefix(p) -> Option<Str>`, `parse_int() -> Option<Int>` |
-| `Seq<T>` methods | `nth(n) -> Option<T>` |
+| `Seq<T>` methods | `nth(n) -> Option<T>`, `collect(max: N) -> Option<[T; max N]>` |
+| Array `[T; max N]` methods | `len() -> Int` |
 
 Details (all tested in `crates/chitin-run/tests/run.rs`):
 
@@ -693,6 +760,7 @@ Details (all tested in `crates/chitin-run/tests/run.rs`):
 - `split(sep)`: empty text gives one empty piece; `split("")` does not cut and gives the whole text as one item.
 - `trim()` removes all Unicode white space at both ends (including the full-width space); `eq_ignore_case` ignores case for ASCII letters only.
 - `parse_int()`: one optional sign; a space, an underscore, `0x`, or a value that does not fit gives `None`. `.nth()` with a negative argument gives `None`.
+- `collect(max: N)`: exactly N items give `Some`, N + 1 give `None` (counting stops at item N + 1 and the rest is not looked at); no items at all give an array with no members. Members have to be data, so the listener and process tables cannot be collected; `max` must be written with its name, as a literal number from 1 to 256.
 - `/` rounds toward zero; the sign of `%` follows the dividend.
 - Bytes in a file that are not UTF-8 are each replaced by one `?`: the length is unchanged and the text around them can still be searched.
 - `fs::read`: a file longer than `max:` is `TooBig`; never a partial read. The size the file reports is not consulted; one extra byte is actually read to decide.
@@ -700,7 +768,7 @@ Details (all tested in `crates/chitin-run/tests/run.rs`):
 
 ### 4.6 The package (implemented)
 
-`wye build program.wye -o package` encodes the core representation into bytes (`wye-core/src/pack.rs`); that is what a node receives. The packages of the 16 examples are between 161 and 1,643 bytes.
+`wye build program.wye -o package` encodes the core representation into bytes (`wye-core/src/pack.rs`); that is what a node receives. The packages of the 17 examples are between 161 and 1,643 bytes.
 
 - It starts with `WYE` and a version number. Numbers are variable-length; functions, variants, fields and operators are stored by name (adding an entry to the table cannot make an old package read wrongly); every expression carries its type.
 - **No source positions and no variable names**: Chitin and the interpreter do not need them.
@@ -708,6 +776,7 @@ Details (all tested in `crates/chitin-run/tests/run.rs`):
 - **There are two versions.** A program without functions is version 0, byte for byte what it was before functions existed. A program with functions is version 1, with a function table after the variable table. The function table of a version 1 package cannot be empty, and a version 0 package cannot contain a call to a function, so there is still one encoding per program. An older checker that knows only version 0 rejects a version 1 package outright, so a system that uses Wye must upgrade all its nodes before sending programs with functions.
 - **A program with a contract on a function is version 2**: each function in the function table gains a contract section (a single 0 when it has none). A version 2 package must have at least one function that really has a contract; if none does, it has to be written as version 1, so there is still one encoding per program. A program without contracts on functions packs to exactly the bytes it did before; a checker that does not know version 2 rejects the package outright, and the order of upgrading is as above.
 - **A program that carries reasons is version 3**: every contract in the function table is followed by two tables of relations, and the package ends with a table of reasons, in ascending order of "which expression, what it shows", with no duplicates. A version 3 package must have at least one reason, or one contract that states a relation; with neither it has to be written as whichever of versions 0, 1 and 2 it should be, so there is still one encoding per program. A program without functions can be version 3. A program that needs no relations packs to exactly the bytes it did before; a checker that does not know version 3 rejects the package outright, and the order of upgrading is as above.
+- **A program that uses arrays is version 4**: the format is that of version 3 with one more type (the array), two more expressions (an array written out, an index) and one more kind of reason (an index). A version 4 package must contain at least one array type; without one it has to be written as whichever earlier version it should be. Its table of reasons may be empty. `collect` and `len` can only appear in version 4. A program without arrays packs to exactly the bytes it did before; a checker that does not know version 4 rejects the package outright, and the order of upgrading is as above.
 - **There are no modules in a package**, and no function names. Imported functions are linked into the program before it is packed; what the package holds is a function table (version 1, or version 2 or 3 with contracts), the same as when the functions are written in the program's file. Modules changed nothing in the format and added no version.
 - At most 1 MB and at most 256 levels of nesting. The reader checks limits before allocating; any byte string fed to it is either read or reported as an error.
 - Before writing the file, `wye build` has Chitin check the package it just made, and does not write it if Chitin's numbers differ from the front end's.
@@ -724,10 +793,10 @@ probe auth_line(line: Str max 4K) -> Option<Result<(Str, Str, Str), Str>>
 { … }
 ```
 
-- **Text in, data out, and it touches nothing else.** Parameters can only be `Str`, at most 8. The result can only be `Int`, `Bool`, `Str` and `Option`, `Result` and tuples built from them. It cannot read files, see ports or processes, or produce a `Finding`, and its contract may not contain `reads`, `stats`, `sees` or `bytes`.
+- **Text in, data out, and it touches nothing else.** Parameters can only be `Str`, at most 8. The result can only be `Int`, `Bool`, `Str` and `Option`, `Result` and tuples built from them. It cannot read files, see ports or processes, or produce a `Finding`, and its contract may not contain `reads`, `stats` or `sees`. `bytes` is written only by a probe that uses arrays, and then it is mandatory (4.4); a probe without arrays may not write it.
 - **The maximum input length is part of the contract.** `max` is mandatory, from 1 byte to 1M. The worst-case step count is computed from it; longer input is not handed to the probe at all and is answered with "too long".
 - **Parameters must be used too**, and cannot be modified. All other rules are exactly those for checks: the same four layers, and Chitin checks everything again from scratch.
-- **Probes can use functions too**, bring them in from modules, give them contracts, and rely on relations between variables, under the same rules as checks. Contracts do not show up in the generated Rust: they are for checking.
+- **Probes can use functions too**, bring them in from modules, give them contracts, rely on relations between variables, and use arrays, under the same rules as checks; only, an array cannot be handed back, so what a probe returns to its caller is still the same few kinds of data. Contracts do not show up in the generated Rust: they are for checking.
 - **Probes are not sent to nodes.** The package format has nowhere to put parameters or a return type, `wye build` refuses a probe, and what a node reads out of a package can only be a check. So probes add nothing to what a node has to trust.
 
 **`wye rust probe.wye -o probe.rs` writes it as Rust** (`crates/wye-rust`), to be compiled into the program that uses it. It accepts only programs Chitin has admitted. The output is a single file that compiles on its own, with no dependencies and no `unsafe`. The translation is statement by statement with no optimisation, and is readable. Each probe is one function:
@@ -738,9 +807,9 @@ pub fn auth_line<'a>(line_0: &'a str) -> Result<Option<Result<(&'a str, &'a str,
 
 Each function a probe defines becomes one private Rust function named "probe__function" (`fstab_line__field`), in the same file as the probe; one brought in from a module is named "probe__module__function". When several probes go into one file and two such names collide, nothing is written and the diagnostic asks for a rename.
 
-`Refused` has two cases: `TooLong` (input over `max`) and `Broken` (arithmetic went out of range; Chitin has checked that this cannot happen, and if that check were ever wrong the outcome is no result, not a crash). The generated code does not count steps: its loops are finite by construction and the worst case has already been computed.
+`Refused` has two cases: `TooLong` (input over `max`) and `Broken` (arithmetic went out of range, or an index did; Chitin has checked that this cannot happen, and if that check were ever wrong the outcome is no result, not a crash). An array becomes a `Vec`, and a member is taken not with Rust's indexing but with a small compare-then-take helper. The generated code does not count steps: its loops are finite by construction and the worst case has already been computed.
 
-**Agreement is established by comparing with the interpreter**: for the same probe and the same text, the generated Rust is really compiled and run, the interpreter is run, and the results must be identical. Across 1,163 random and hand-written probes and 51,200 calls there was not one difference; four deliberate mutations of the generator were all caught. Repeated after functions were added (half of the random probes have functions): 1,113 probes, 49,560 calls, again no difference; two deliberate mutations of the line that emits a function call were both caught. Repeated once more after relations between variables: 911 probes, 41,480 calls, still no difference.
+**Agreement is established by comparing with the interpreter**: for the same probe and the same text, the generated Rust is really compiled and run, the interpreter is run, and the results must be identical. Across 1,163 random and hand-written probes and 51,200 calls there was not one difference; four deliberate mutations of the generator were all caught. Repeated after functions were added (half of the random probes have functions): 1,113 probes, 49,560 calls, again no difference; two deliberate mutations of the line that emits a function call were both caught. Repeated once more after relations between variables: 911 probes, 41,480 calls, still no difference. And again after arrays (the random probes use arrays and indexing too): 875 probes, 40,040 calls, still none.
 
 What a probe does not guarantee is the same as for a check: **it does not guarantee that it reads the text correctly.** It guarantees that whatever text is fed in, it will not crash, its steps are bounded, and it cannot reach anything else.
 
@@ -819,9 +888,9 @@ The repository is <https://github.com/wyelang/wye>. It does not include the comm
 
 ## Current state
 
-As of 2026-12-24, stage one is done: the four layers of checking (syntax, types, permissions, budget), the package, Chitin, the interpreter. Stage two has begun: probes, and the back end that writes them as Rust; the first probe (reading one line of an sshd log) is compiled into a program in real use. After that, programs can define their own functions; then came modules (one file using functions from another) contracts on functions (a function with a contract is checked once by itself, and its callers look only at the contract), and relations between variables (where the separate ranges of the numbers are not enough, the front end finds a reason and attaches it to the program, and Chitin checks it; a function's contract can also relate its parameters to each other and its result to its parameters). **Programs run**: write a `.wye`, `wye build` makes a package, and `chitin run` on a node checks again from the bytes and executes only what it admits.
+As of 2026-12-24, stage one is done: the four layers of checking (syntax, types, permissions, budget), the package, Chitin, the interpreter. Stage two has begun: probes, and the back end that writes them as Rust; the first probe (reading one line of an sshd log) is compiled into a program in real use. After that, programs can define their own functions; then came modules (one file using functions from another) contracts on functions (a function with a contract is checked once by itself, and its callers look only at the contract), and relations between variables (where the separate ranges of the numbers are not enough, the front end finds a reason and attaches it to the program, and Chitin checks it; a function's contract can also relate its parameters to each other and its result to its parameters), and arrays with indexing (a group of values with a bounded count; whether an index can go out of range is settled by checking). **Programs run**: write a `.wye`, `wye build` makes a package, and `chitin run` on a node checks again from the bytes and executes only what it admits.
 
-**It is connected to its first real system** (section 7); the integration code is not in this repository. This is a first version: tested, and not audited by anyone outside the project. Programs with functions have been sent to nodes too: the nodes of that system were first all upgraded to understand version 1 packages (4.6), and only then was the model that writes the programs told that functions exist. Modules are a matter for the side where programs are written, and nothing changed on the nodes; that system now has exactly one module available, a small library of functions that have been read and tested (section 7); any other module name is rejected. Programs whose functions carry contracts have been sent to nodes as well: nodes have to understand version 2 packages, and the order was the same as when functions were added: every node was upgraded first, and only then were contracts allowed. The model that writes the programs has not been taught contracts: what it writes are small functions used once or twice in one check, where the computed bound is the same number with or without a contract; when the request spells a contract out, it can write one. Programs that carry reasons have been sent to nodes as well: nodes have to understand version 3 packages, and the order was the same again. The model that writes the programs has not been taught relations either; when a request spelled out the one comparison, the checker found the reason for the program it wrote without being told.
+**It is connected to its first real system** (section 7); the integration code is not in this repository. This is a first version: tested, and not audited by anyone outside the project. Programs with functions have been sent to nodes too: the nodes of that system were first all upgraded to understand version 1 packages (4.6), and only then was the model that writes the programs told that functions exist. Modules are a matter for the side where programs are written, and nothing changed on the nodes; that system now has exactly one module available, a small library of functions that have been read and tested (section 7); any other module name is rejected. Programs whose functions carry contracts have been sent to nodes as well: nodes have to understand version 2 packages, and the order was the same as when functions were added: every node was upgraded first, and only then were contracts allowed. The model that writes the programs has not been taught contracts: what it writes are small functions used once or twice in one check, where the computed bound is the same number with or without a contract; when the request spells a contract out, it can write one. Programs that carry reasons have been sent to nodes as well: nodes have to understand version 3 packages, and the order was the same again. The model that writes the programs has not been taught relations either; when a request spelled out the one comparison, the checker found the reason for the program it wrote without being told. Programs that use arrays have been sent to nodes as well: nodes have to understand version 4 packages, and the order was the same once more. The model has not been taught arrays either, and the lines in its prompt saying there are no arrays and no indexing were left alone, since for the model that is still the safe way to write; when a request spelled the syntax out, it wrote a program with arrays, including the length test an index needs in front of it.
 
 ```
 wye/
@@ -844,18 +913,18 @@ wye/
   crates/chitin-run/         the interpreter, and the node command line chitin
     src/eval.rs (does what the program says and keeps the account)  value.rs  system.rs (the six things that touch the system)  linux.rs (the real system)
     tests/random.rs          differential test on random programs: front end, Chitin and real execution reconcile
-    tests/run.rs             standard-library details, the interpreter's obligations, the 16 examples in various environments
+    tests/run.rs             standard-library details, the interpreter's obligations, the 17 examples in various environments
     tests/stack.rs           the deepest programs checked and executed on a quarter-size stack
     tests/speed.rs           how long a step is (not run by default)
-  examples/*.wye             16 examples
-  examples/probes/*.wye      sample probes: making sense of one line of an sshd log, and of one line of fstab (with a function)
+  examples/*.wye             17 examples
+  examples/probes/*.wye      sample probes: making sense of one line of an sshd log, of one line of fstab (with a function), and of one line of passwd (with an array)
   examples/modules/*.wye     module examples: three modules, and three checks that use them
   examples/sample.policy     a sample policy
 ```
 
 **None of the nine crates has a third-party dependency.**
 
-- **16 examples** pass all four layers, are admitted by Chitin, and reach the expected finding in environments with and without the problem. `01`–`06` are the six kinds of check from the old format; `07`–`16` are things the old format could not do (ignoring commented lines, counting accounts with UID 0, accounts with empty passwords, a set of database ports, comparing a number taken from a configuration file, deciding from two files together, deciding from a main file and the directory it includes, taking the n-th white-space-separated field of a line and looking at mount options, taking two numbers and comparing their difference, subtracting two numbers of which only the order is known). `14` uses three functions of its own; the two functions of `15` have contracts; `16` has a subtraction that can only be shown not to overflow from the relation between its two numbers, and carries one reason. Every function of the standard library is used by at least one example.
+- **17 examples** pass all four layers, are admitted by Chitin, and reach the expected finding in environments with and without the problem. `01`–`06` are the six kinds of check from the old format; `07`–`17` are things the old format could not do (ignoring commented lines, counting accounts with UID 0, accounts with empty passwords, a set of database ports, comparing a number taken from a configuration file, deciding from two files together, deciding from a main file and the directory it includes, taking the n-th white-space-separated field of a line and looking at mount options, taking two numbers and comparing their difference, subtracting two numbers of which only the order is known, cutting a line into seven fields and looking at three of them together). `14` uses three functions of its own; the two functions of `15` have contracts; `16` has a subtraction that can only be shown not to overflow from the relation between its two numbers, and carries one reason; `17` collects a line into an array and takes members by index. Every function of the standard library is used by at least one example.
 - **The budget of every example is written from the computed worst case:**
 
 | Example | Worst-case steps | Budget | Reads in |
@@ -875,15 +944,16 @@ wye/
 | `14` mount options of /tmp (with functions) | 6,690,890 | 7,000,000 | 16 KB |
 | `15` warning before password expiry (functions with contracts) | 8,274,707 | 9,000,000 | 32 KB |
 | `16` local port range (with a reason) | 2,792,670 | 3,000,000 | 64 KB |
+| `17` login shells of system accounts (with an array) | 7,180,478 | 8,000,000 | 64 KB, arrays 224 bytes |
 
-  The ones that process a file line by line are in the millions because the worst file is 256K of newlines. On a real server `07` took 1,951 steps and 0.15 ms; `13` took around 5,000 steps and about half a millisecond on each of several servers. `14` needs over six million steps for only 16K: every line is cut by spaces and then by tabs, twice, to find two fields, which comes to about four hundred steps per byte. It has not been run on a real server yet. `15` also cuts every line twice, and 32K comes to over eight million steps. `16` cuts every line only once, and 64K comes to 2.8 million steps.
+  The ones that process a file line by line are in the millions because the worst file is 256K of newlines. On a real server `07` took 1,951 steps and 0.15 ms; `13` took around 5,000 steps and about half a millisecond on each of several servers. `14` needs over six million steps for only 16K: every line is cut by spaces and then by tabs, twice, to find two fields, which comes to about four hundred steps per byte. It has not been run on a real server yet. `15` also cuts every line twice, and 32K comes to over eight million steps. `16` cuts every line only once, and 64K comes to 2.8 million steps. `17` cuts every line once, collects it once and scans two of its fields a few times each, and 64K comes to over seven million steps.
 - **6 module examples** (`examples/modules/`): the module `text` (three functions that cut text) and the module `mount`, which uses it; the check `tmp_mount_options` imports both, is the same check as `14`, and produces a package identical to it byte for byte; the check `weak_password_hash` (does `/etc/login.defs` still have new passwords stored with MD5 or DES) uses another function of `text`: worst case 7,747,291 steps, budget 8,000,000, reads 32 KB, and it reaches the expected finding in 6 staged environments. The two functions of the module `login_defs` have contracts: `wye check` on the module alone prints how many steps one call of each costs at most (1,606,693 and 1,607,243); the check `password_warn_age` imports it, is the same check as `15`, and its package is identical byte for byte as well.
-- **345 negative cases** (syntax 77, types 138, permissions 59, budget 62, policy 9), each specifying the token the diagnostic must point at and what it must say. 21 of the 138 type cases are about modules; where the fault is inside an imported module, the case also specifies which file the diagnostic must point at. The 121 permission and budget cases are also handed directly to Chitin, bypassing the front end, and are rejected at the same layer.
-- **Change any one thing and Chitin rejects it**: replacing the type of every expression in the 16 examples with another, removing or widening each permission or changing its path, lowering the step and byte budgets by one, removing `total`, raising the `max:` of a read. All rejected. Structural tampering (a call with one argument fewer, a `match` with one arm fewer, a changed variable number, `return` replaced by `break`), any single bit flipped in a package and truncation at any position can only lead to admitting a program that keeps the rules or to rejection, never to a crash. The same goes for functions: pointing a call at another function, swapping two functions, changing the number of variables or parameters by one, removing or adding an entry of the function table, putting a system call or a finding inside a function. All rejected. And for contracts on functions: a malformed one (requirements not matching the parameters in number, a text parameter with no maximum length, a range that is empty or limits nothing) is rejected; one that does not hold (`ensures` narrower than what is computed, `requires` narrower than what a call gives, `max` shorter than the text given) is rejected; one that was widened and still holds, or removing the contracts altogether, gives a different program that keeps the rules, and it is admitted with the bound unchanged to the step. And for reasons: remove one, move it to another expression or make it show something else, and the program can no longer be computed and is rejected; a malformed one (a multiplier of 0, pointing at a relation not yet known, out of order, one more than is needed) is rejected; one with a larger multiplier that still shows the bound, or a whole reason doubled, is another correct reason, and the program is admitted with the bound unchanged to the step. A malformed relation in a contract, and one that does not hold at a call or inside the function, are rejected as well.
-- **Random differential testing** (rerun after relations between variables): of two million random programs, for the 1.52 million the front end admits (630 thousand with functions, 260 thousand having a function with a contract, 540 thousand carrying reasons), Chitin independently computes exactly the same steps and bytes and rejects a budget that is one step short; the 470 thousand the front end rejects (290 thousand having a function with a contract, 160 thousand with a relation in a contract; a contract written at random mostly does not hold), Chitin rejects too. 3.85 million real executions: none over the bound, none reaching a "should not happen" case, 43 thousand spending exactly the bound. Each admitted program that carries reasons then has its reasons damaged at random a few times (one removed, one moved to another expression, a multiplier changed, one made to show something else, and so on) and is handed to both sides: of 2.03 million such attempts, both sides rejected 1.6 million; both still admitted 430 thousand, where the damaged reason happened to be another correct one, with the same computed bound and real execution within it; and in no attempt did one side admit while the other rejected. A second test is for modules: among the same two million, 740 thousand have their functions spread at random over one to three modules and are compared with the copy that keeps every function in the program's file. Admitted or rejected, the layer that rejects, and the computed bounds are the same; the 450 thousand admitted both ways were executed 760 thousand times each way, with the same findings and the same step counts. The everyday test run uses three thousand programs.
+- **401 negative cases** (syntax 84, types 172, permissions 59, budget 77, policy 9), each specifying the token the diagnostic must point at and what it must say. 21 of the 172 type cases are about modules; where the fault is inside an imported module, the case also specifies which file the diagnostic must point at. The 136 permission and budget cases are also handed directly to Chitin, bypassing the front end, and are rejected at the same layer.
+- **Change any one thing and Chitin rejects it**: replacing the type of every expression in the 16 examples with another, removing or widening each permission or changing its path, lowering the step and byte budgets by one, removing `total`, raising the `max:` of a read. All rejected. Structural tampering (a call with one argument fewer, a `match` with one arm fewer, a changed variable number, `return` replaced by `break`), any single bit flipped in a package and truncation at any position can only lead to admitting a program that keeps the rules or to rejection, never to a crash. The same goes for functions: pointing a call at another function, swapping two functions, changing the number of variables or parameters by one, removing or adding an entry of the function table, putting a system call or a finding inside a function. All rejected. And for contracts on functions: a malformed one (requirements not matching the parameters in number, a text parameter with no maximum length, a range that is empty or limits nothing) is rejected; one that does not hold (`ensures` narrower than what is computed, `requires` narrower than what a call gives, `max` shorter than the text given) is rejected; one that was widened and still holds, or removing the contracts altogether, gives a different program that keeps the rules, and it is admitted with the bound unchanged to the step. And for reasons: remove one, move it to another expression or make it show something else, and the program can no longer be computed and is rejected; a malformed one (a multiplier of 0, pointing at a relation not yet known, out of order, one more than is needed) is rejected; one with a larger multiplier that still shows the bound, or a whole reason doubled, is another correct reason, and the program is admitted with the bound unchanged to the step. A malformed relation in a contract, and one that does not hold at a call or inside the function, are rejected as well. And for arrays: an index raised by one or made negative; the reason that shows an index removed, moved, or made to show something else; the memory budget of the arrays lowered by one byte; the variable holding an array made mutable; one more member put into an array, or a member of another type; an array inside an array; an array passed to a function as an argument; an index put on a variable that is not an array. All rejected.
+- **Random differential testing** (rerun after arrays): of two million random programs, for the 1.44 million the front end admits (580 thousand with functions, 240 thousand having a function with a contract, 520 thousand carrying reasons, 990 thousand using arrays, 180 thousand of those with an index that only a reason gets through), Chitin independently computes exactly the same steps and bytes and rejects a budget that is one step short; the 550 thousand the front end rejects (310 thousand having a function with a contract, 170 thousand with a relation in a contract, since a contract written at random mostly does not hold; 460 thousand using arrays), Chitin rejects too. 3.75 million real executions: none over the bound, none reaching a "should not happen" case (an index out of range counts as one, and there was not a single one), 35 thousand spending exactly the bound. Each admitted program that carries reasons then has its reasons damaged at random a few times (one removed, one moved to another expression, a multiplier changed, one made to show something else, and so on) and is handed to both sides: of 1.94 million such attempts, both sides rejected 1.61 million; both still admitted 330 thousand, where the damaged reason happened to be another correct one, with the same computed bound and real execution within it; and in no attempt did one side admit while the other rejected. A second test is for modules: among the same two million, 740 thousand have their functions spread at random over one to three modules and are compared with the copy that keeps every function in the program's file. Admitted or rejected, the layer that rejects, and the computed bounds are the same; the 420 thousand admitted both ways were executed 730 thousand times each way, with the same findings and the same step counts. The everyday test run uses three thousand programs.
 - **Checks made when connecting the forge**: the six old-format checks and their Wye versions agree in 219 staged environments (the only intended differences are symbolic links and directories, where Wye says "cannot check"). A 32-question evaluation (26 that should be written, 20 of which the old format cannot express; 6 that should be declined) was given to a real model; after the prompt was finalised it was run three times, 96 of 96 correct, 1.07 attempts on average. After the model was taught functions the set grew to 34 questions (28 that should be written, 22 of which the old format cannot express) and the prompt changed in two places; finalised again, it was run five times: 169 of 170 correct, 1.2 attempts on average, and about ten of the 28 tools in each run used functions. The one miss was a function the model got wrong: it passed all four layers and gave the wrong finding. Later the model was given a library of functions that had been read (section 7); on the same 34 questions, finalised again and run five times: 168 of 170 correct, 1.1 attempts on average, and about ten of the 28 tools in each run used the library. Of the two misses, one was again a function of the model's own that cut a line in the wrong place, and one reported "cannot check" where a directory simply did not exist. We wrote the questions and tuned the prompt against them, so this is not an outside result. On our own servers, the findings of 5 tools agree item by item with what ordinary commands show; later, for one tool with a function, the findings on each server agree as well; and later still, the same for one tool that uses a library function.
-- **No crashes**: 23 shapes nested to the limit (two of them are functions calling one another in a chain, one with contracts and one without; one needs relations between variables, so the front end has to find reasons) complete all four layers, packaging, Chitin and execution on a quarter-size stack; a hand-assembled package nested a hundred thousand levels deep is rejected cleanly. Sixteen modules with five hundred and eleven functions in a single chain (the longest that can be read in) are put in order on a quarter-size stack as well.
-- About 21,700 lines of Rust (including comments and blank lines), 208 tests.
+- **No crashes**: 25 shapes nested to the limit (two of them are functions calling one another in a chain, one with contracts and one without; one needs relations between variables, so the front end has to find reasons; two are arrays: an index inside an index, and a block inside a member of an array) complete all four layers, packaging, Chitin and execution on a quarter-size stack; a hand-assembled package nested a hundred thousand levels deep is rejected cleanly. Sixteen modules with five hundred and eleven functions in a single chain (the longest that can be read in) are put in order on a quarter-size stack as well.
+- About 23,200 lines of Rust (including comments and blank lines), 222 tests.
 
 ```bash
 cargo test                                         # all tests
@@ -918,9 +988,10 @@ Known loose ends:
 - **Directory listing is one level only**: no subdirectories, at most 256 names per call. "Is there a file of some kind anywhere under /var/www" still cannot be checked.
 - **Chitin is not formally verified.** It relies on being small, on two independent implementations agreeing, and on tests. It has not been audited by anyone outside the project.
 - **The range analysis is conservative**, and rejects some programs that cannot go wrong: a mutable variable has one range regardless of order (`let mut x = 1; x *= 2;` does not pass), counters feeding counters go three deep at most, and the branch where an "or" holds is not narrowed. The diagnostics give a way to rewrite.
-- **The search for reasons is plain** (4.3). Only linear expressions, only immutable variables; while `b` in `a || b` or `a && b` is computed, `a` is not known; division, remainder and products of two variables are not recorded; and there are no relations between quantities that change from round to round of a loop (loop invariants). Not finding a reason does not mean the program is wrong: the diagnostic is the same sentence as with ranges alone, and so is the way to rewrite: pin the number first, or split the condition.
+- **The search for reasons is plain** (4.3). Only linear expressions, only immutable variables; division, remainder and products of two variables are not recorded; and there are no relations between quantities that change from round to round of a loop (loop invariants). Not finding a reason does not mean the program is wrong: the diagnostic is the same sentence as with ranges alone, and so is the way to rewrite: pin the number first, or split the condition.
 - **A function's contract can only speak of ranges, lengths and linear relations.** What a returned text looks like cannot be written; neither can a relation that is not linear (`result == a * b`), or an "or". The range of the number handed back is fixed once from the contract and not narrowed by the arguments of a call: in `twice(twice(n))` the inner call receives 0 to 50, yet the outer one still sees the widest thing `twice` can hand back, 0 to 200, which fails its own `requires n <= 100`. With `ensures result == n + n` and the inner result put in a `let` (`let a = twice(n); twice(a)`) it passes; written without the name it still does not: a number without a name has nowhere to hang a relation. A text parameter is charged by the length actually given only when it is a plain `Str`; text passed inside an `Option` or a tuple is charged at the full `max`. A function without a contract is still recomputed at every call, and one called very often or nested very deep runs into "too large when expanded": give it a contract.
+- **Arrays are small and rigid.** At most 256 members, unchanging once made, not nested, not passed to functions (a contract cannot say how long an array is), not held in mutable variables. Walking an array is not shared out in the account: every round is charged for the longest member. Memory is computed on the high side from the `max` of the type, once for every place that mentions an array. A relation such as "these two arrays are equally long" has nowhere to be written.
 - **Modules only put functions in another file.** There is no visibility (every function of a module can be imported), no versions and no package management; the command line looks for modules in the same directory only. When a module changes, the programs that use it change with it, and a module file has no fingerprint of its own: what counts is the package that comes out and the card printed from it, not the source files.
 - The items listed in `TRUSTED_BASE.en.md`.
 
-Next: the rest of stage two: arrays and indexing, then resource types and actions that change the system.
+Next: the rest of stage two: resource types and actions that change the system, then generics and recording outside code as axioms.

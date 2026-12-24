@@ -1,0 +1,6 @@
+// 期望 4:15 取成员用下标
+check t() -> Finding total {
+    let a = [1, 2];
+    let n = a.nth(0);
+    Finding::pass()
+}

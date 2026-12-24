@@ -1,0 +1,5 @@
+// 期望 3:14 数组里放不了 Seq<Str>
+check t() -> Finding total {
+    let a = ["a".lines()];
+    Finding::pass()
+}

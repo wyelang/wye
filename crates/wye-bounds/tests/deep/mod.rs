@@ -1,4 +1,4 @@
-//! 嵌套到上限的程序，23 种写法。前端和几丁、解释器的栈测试共用。
+//! 嵌套到上限的程序，25 种写法。前端和几丁、解释器的栈测试共用。
 
 const PASS: &str = "Finding::pass()";
 
@@ -52,13 +52,19 @@ pub fn shape(name: &str, n: usize) -> String {
             "let Some(a) = \"7\".parse_int() else {{ return {PASS}; }}; let Some(b) = \"9\".parse_int() else {{ return {PASS}; }}; if a < 0 || a > 9 {{ return {PASS}; }} if {}(b < a || b > a + 9) {{ return {PASS}; }} for _ in a..b {{ }} {PASS}",
             "!".repeat(n - n % 2)
         ),
+        // 下标里套下标：数组里只有一个 0，取出来的还是 0，可以接着当下标。预算那一层每一层都要核对不越界。
+        "index" => format!("let a = [0]; let b = {}0{}; if b > 0 {{ }} {PASS}", "a[".repeat(n), "]".repeat(n)),
+        // 数组的成员是一个块，块里又造一个数组：每一层一个数组、一个变量。
+        "array" => format!("let a = {}[1]{}; if a[0] > 0 {{ }} {PASS}", "[{ let a = ".repeat(n), "; a[0] }]".repeat(n)),
         other => panic!("{other}"),
     };
     let grants = if name == "call" { "stats \"/etc/shadow\" " } else { "" };
-    format!("check t() -> Finding {grants}budget steps 100_000 total {{ {body} }}")
+    // 用了数组的要写内存预算。
+    let bytes = if matches!(name, "index" | "array") { ", bytes 2K" } else { "" };
+    format!("check t() -> Finding {grants}budget steps 100_000{bytes} total {{ {body} }}")
 }
 
-pub const SHAPES: [&str; 23] = ["rel", "fn", "contract", "lets", "paren", "block", "not", "chain", "sum", "type", "some", "gap", "tuple", "if", "ifelse", "match", "for", "letelse", "mixed", "call", "lines", "cond", "narrow"];
+pub const SHAPES: [&str; 25] = ["index", "array", "rel", "fn", "contract", "lets", "paren", "block", "not", "chain", "sum", "type", "some", "gap", "tuple", "if", "ifelse", "match", "for", "letelse", "mixed", "call", "lines", "cond", "narrow"];
 
 /// 这种形状最深能写到几层（再深就被“太深了”拒掉）。
 pub fn deepest(name: &str) -> usize {

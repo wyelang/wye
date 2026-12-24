@@ -13,11 +13,12 @@ use crate::stdlib::{Field, Func, Variant};
 use crate::ty::Ty;
 
 /// 核心表示的版本。0 是没有自己定义函数的程序，1 是有的，2 是有函数带着契约的，
-/// 3 是带着理由的（[`Program::proofs`]），或者函数的契约里写了关系的；都还在变，不保证兼容。
+/// 3 是带着理由的（[`Program::proofs`]），或者函数的契约里写了关系的；4 是用了数组的；都还在变，不保证兼容。
 pub const VERSION: u32 = 0;
 pub const VERSION_WITH_FUNCS: u32 = 1;
 pub const VERSION_WITH_CONTRACTS: u32 = 2;
 pub const VERSION_WITH_PROOFS: u32 = 3;
+pub const VERSION_WITH_ARRAYS: u32 = 4;
 
 pub type LocalId = u32;
 
@@ -130,6 +131,8 @@ pub enum What {
     Requires(u32),
     /// 这个表达式是带契约的函数交出来的值：它满足 `ensures` 里的第几条关系。
     Ensures(u32),
+    /// 这个表达式是下标：它比那个数组的长度小（`下标 - 长度 + 1 ≤ 0`）。
+    Index,
 }
 
 /// 对一个参数的要求。
@@ -159,8 +162,19 @@ impl Program {
         Some(self.funcs.iter().map(|f| (next, next += f.locals).0).collect())
     }
 
+    /// 程序里有没有数组：哪个变量、哪个表达式、哪个块的类型里有数组就算。用了的程序是版本 4。
+    pub fn uses_arrays(&self) -> bool {
+        let mut found = self.locals.iter().any(|l| l.ty.has_array()) || self.funcs.iter().any(|f| f.ret.has_array());
+        if !found {
+            crate::walk::types(self, &mut |ty| found |= ty.has_array());
+        }
+        found
+    }
+
     pub fn version(&self) -> u32 {
-        if !self.proofs.is_empty() || self.funcs.iter().any(|f| f.contract.as_ref().is_some_and(FnContract::relational)) {
+        if self.uses_arrays() {
+            VERSION_WITH_ARRAYS
+        } else if !self.proofs.is_empty() || self.funcs.iter().any(|f| f.contract.as_ref().is_some_and(FnContract::relational)) {
             VERSION_WITH_PROOFS
         } else if self.funcs.iter().any(|f| f.contract.is_some()) {
             VERSION_WITH_CONTRACTS
@@ -260,6 +274,11 @@ pub enum ExprKind {
     /// 造一个变体的值：`Some(x)`、`None`、`FsError::NotFound`。
     Make(Variant, Vec<Expr>),
     Field(Box<Expr>, Field),
+    /// 数组：`[a, b, c]`。至少一个成员，成员是同一种数据。
+    Array(Vec<Expr>),
+    /// 按下标取数组里的一个：`parts[i]`。数组只能是一个变量（放数组的变量都不可变）。
+    /// 下标在不在范围里不是运行时碰运气：预算那一层核对 `0 ≤ 下标 < 长度`。
+    Index(LocalId, Box<Expr>),
     Unary(UnOp, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
     /// 空的是 `()`。

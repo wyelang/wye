@@ -1,0 +1,5 @@
+// 期望 3:13 数组不能放进可变的变量
+check t() -> Finding total {
+    let mut pair = ([1, 2], 3);
+    Finding::pass()
+}

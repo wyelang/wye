@@ -1,0 +1,6 @@
+// 期望 4:49 `max:` 后面只能直接写一个数字
+check t() -> Finding total {
+    let n = 8;
+    let Some(p) = "a,b".split(",").collect(max: n) else { return Finding::pass(); };
+    Finding::pass()
+}

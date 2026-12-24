@@ -7,6 +7,7 @@
 //!
 //! 这里只有签名；实现在解释器里（`chitin-run` 的 `eval.rs` 和 `system.rs`）。
 
+use crate::rules::MAX_ARRAY;
 use crate::ty::Ty;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +34,8 @@ pub enum Func {
     StrEqIgnoreCase,
     SeqNth,
     ListenerLoopback,
+    SeqCollect,
+    ArrayLen,
 }
 
 pub struct Param {
@@ -61,7 +64,7 @@ pub enum Need {
 }
 
 impl Func {
-    pub const ALL: [Func; 22] = [
+    pub const ALL: [Func; 24] = [
         Func::FsRead,
         Func::FsReadDir,
         Func::FsExists,
@@ -84,6 +87,8 @@ impl Func {
         Func::StrEqIgnoreCase,
         Func::SeqNth,
         Func::ListenerLoopback,
+        Func::SeqCollect,
+        Func::ArrayLen,
     ];
 
     /// 核心表示里的名字。函数是 `fs::read`；方法是 `类型.方法`，比如 `Str.trim`。
@@ -111,6 +116,8 @@ impl Func {
             Func::StrEqIgnoreCase => "Str.eq_ignore_case",
             Func::SeqNth => "Seq.nth",
             Func::ListenerLoopback => "Listener.loopback",
+            Func::SeqCollect => "Seq.collect",
+            Func::ArrayLen => "Array.len",
         }
     }
 
@@ -152,6 +159,8 @@ impl Func {
             Func::StrEqIgnoreCase => "text.eq_ignore_case(\"…\")",
             Func::SeqNth => "text.split(\":\").nth(2)",
             Func::ListenerLoopback => "listener.loopback()",
+            Func::SeqCollect => "text.split(\":\").collect(max: 8)",
+            Func::ArrayLen => "parts.len()",
         }
     }
 
@@ -173,16 +182,16 @@ impl Func {
     }
 
     /// 它扫不扫文字。扫的话，每次调用除了本身的一步，还要按扫过的字节数另外收费（见 [`crate::cost`]）：
-    /// `Str` 的方法按接收者和参数里各段文字的长度加起来算；`Seq.nth` 按这串值背后那段文字的长度算
-    /// （一串值是边走边切出来的，取第 n 个要从头切起；端口表、进程表不是切出来的，不收）。
+    /// `Str` 的方法按接收者和参数里各段文字的长度加起来算；`Seq.nth`、`Seq.collect` 按这串值背后那段文字的长度算
+    /// （一串值是边走边切出来的，取第 n 个、把它收成数组都要从头切起；端口表、进程表不是切出来的，不收）。
     ///
     /// 给解释器的约定：这些函数的实现必须是线性的；`split("")` 不切，整段文字当一项；
     /// 所以一段 n 字节的文字切出来最多 n + 1 项，各项的长度加起来不超过 n。
     pub fn scans(self) -> bool {
         match self {
-            Func::StrLines | Func::StrTrim | Func::StrStartsWith | Func::StrEndsWith | Func::StrContains | Func::StrSplit | Func::StrSplitOnce | Func::StrStripPrefix | Func::StrParseInt | Func::StrEqIgnoreCase | Func::SeqNth => true,
-            // `is_empty` 只看长度，不扫。
-            Func::StrIsEmpty | Func::ListenerLoopback => false,
+            Func::StrLines | Func::StrTrim | Func::StrStartsWith | Func::StrEndsWith | Func::StrContains | Func::StrSplit | Func::StrSplitOnce | Func::StrStripPrefix | Func::StrParseInt | Func::StrEqIgnoreCase | Func::SeqNth | Func::SeqCollect => true,
+            // `is_empty`、数组的 `len` 只看长度，不扫。
+            Func::StrIsEmpty | Func::ListenerLoopback | Func::ArrayLen => false,
             Func::FsRead | Func::FsReadDir | Func::FsExists | Func::FsMode | Func::HostListeners | Func::HostProcs => false,
             Func::FindingPass | Func::FindingHit | Func::FindingSkipped => false,
         }
@@ -201,11 +210,13 @@ impl Func {
             Func::StrContains | Func::StrEqIgnoreCase => vec![p("text", Ty::Str)],
             Func::StrSplit | Func::StrSplitOnce => vec![p("sep", Ty::Str)],
             Func::SeqNth => vec![p("index", Ty::Int)],
-            Func::HostListeners | Func::HostProcs | Func::FindingPass | Func::StrLines | Func::StrTrim | Func::StrParseInt | Func::StrIsEmpty | Func::ListenerLoopback => Vec::new(),
+            Func::SeqCollect => vec![Param { name: "max", ty: Ty::Int, named: true, literal: false }],
+            Func::HostListeners | Func::HostProcs | Func::FindingPass | Func::StrLines | Func::StrTrim | Func::StrParseInt | Func::StrIsEmpty | Func::ListenerLoopback | Func::ArrayLen => Vec::new(),
         }
     }
 
     /// 返回类型。`Seq<T>.nth` 的返回类型跟着接收者走，所以要把接收者的类型给进来。
+    /// `Seq<T>.collect` 的还要看 `max:` 写的是多少，这里给不出来（给的是 `Never`），用 [`collected`]。
     pub fn ret(self, recv: Option<&Ty>) -> Ty {
         match self {
             Func::FsRead => Ty::result(Ty::Str, Ty::FsError),
@@ -225,7 +236,18 @@ impl Func {
                 Some(Ty::Seq(item)) => Ty::option((**item).clone()),
                 _ => Ty::Never,
             },
+            Func::SeqCollect => Ty::Never,
+            Func::ArrayLen => Ty::Int,
         }
+    }
+}
+
+/// `一串值.collect(max: N)` 交出来的类型：`Option<[T; max N]>`——这串值不止 N 个就是 `None`，不会悄悄只收前 N 个。
+/// 成员要是数据（[`Ty::is_data`]），N 在 1 到 [`MAX_ARRAY`] 之间；不是的话给不出类型。
+pub fn collected(recv: &Ty, max: i64) -> Option<Ty> {
+    match recv {
+        Ty::Seq(item) if item.is_data() && (1..=i64::from(MAX_ARRAY)).contains(&max) => Some(Ty::option(Ty::array((**item).clone(), max as u32))),
+        _ => None,
     }
 }
 
@@ -427,7 +449,7 @@ mod tests {
         let free: Vec<_> = Func::ALL.into_iter().filter(|f| f.name().starts_with("Str.") && !f.scans()).map(Func::name).collect();
         assert_eq!(free, ["Str.is_empty"]);
         let others: Vec<_> = Func::ALL.into_iter().filter(|f| !f.name().starts_with("Str.") && f.scans()).map(Func::name).collect();
-        assert_eq!(others, ["Seq.nth"]);
+        assert_eq!(others, ["Seq.nth", "Seq.collect"]);
         assert!(Func::ALL.into_iter().all(|f| !(f.scans() && f.needs().is_some())));
     }
 }

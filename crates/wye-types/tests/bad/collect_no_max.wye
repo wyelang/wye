@@ -1,0 +1,5 @@
+// 期望 3:36 `.collect()` 少了参数 `max`
+check t() -> Finding total {
+    let Some(p) = "a,b".split(",").collect() else { return Finding::pass(); };
+    Finding::pass()
+}
