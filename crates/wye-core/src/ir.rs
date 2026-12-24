@@ -12,10 +12,12 @@
 use crate::stdlib::{Field, Func, Variant};
 use crate::ty::Ty;
 
-/// 核心表示的版本。0 是没有自己定义函数的程序，1 是有的，2 是有函数带着契约的；都还在变，不保证兼容。
+/// 核心表示的版本。0 是没有自己定义函数的程序，1 是有的，2 是有函数带着契约的，
+/// 3 是带着理由的（[`Program::proofs`]），或者函数的契约里写了关系的；都还在变，不保证兼容。
 pub const VERSION: u32 = 0;
 pub const VERSION_WITH_FUNCS: u32 = 1;
 pub const VERSION_WITH_CONTRACTS: u32 = 2;
+pub const VERSION_WITH_PROOFS: u32 = 3;
 
 pub type LocalId = u32;
 
@@ -42,6 +44,10 @@ pub struct Program {
     /// 程序自己定义的函数。一个函数只能调用排在它前面的，所以不会有递归。
     pub funcs: Vec<Function>,
     pub body: Block,
+    /// 理由：某个地方的算术为什么不会出错，写成“把前面哪几条已知的关系各乘上多少、加起来”。
+    /// 是前端找出来的，不可信：核对的一方照着把系数代进去算一遍，算不出要的结论就拒。
+    /// 按（表达式的编号，说的是什么）从小到大排，不重复。大多数程序一条也没有。
+    pub proofs: Vec<Proof>,
 }
 
 /// 程序自己定义的函数：给它数据，还你数据，别的什么都不碰。
@@ -69,6 +75,61 @@ pub struct FnContract {
     pub needs: Vec<Need>,
     /// 交出来的数在这个范围里。只有交出 `Int` 的函数能写。
     pub ensures: Option<Promise>,
+    /// `requires` 里说参数之间关系的那几条（一个参数和一个数字比大小的不在这里，在 `needs` 里）。
+    pub relations: Vec<Rel>,
+    /// `ensures` 里说结果和参数之间关系的那几条（结果和一个数字比大小的不在这里，在 `ensures` 里）。
+    pub promises: Vec<Rel>,
+}
+
+/// 一条关系：`Σ 系数 × 参数 + result × 结果 + constant ≤ 0`。
+///
+/// `a <= b` 是 `a - b <= 0`；`a < b` 是 `a - b + 1 <= 0`（都是整数）；`a == b` 拆成两条。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rel {
+    /// （第几个参数，系数）。按参数的先后排，一个参数只出现一次，系数不是 0。提到的参数都是 `Int`。
+    pub terms: Vec<(u32, i64)>,
+    /// 结果的系数。`requires` 里是 0；`ensures` 里不是 0。
+    pub result: i64,
+    pub constant: i64,
+    pub at: At,
+}
+
+impl FnContract {
+    /// 契约里有没有写关系。写了的程序是版本 3。
+    pub fn relational(&self) -> bool {
+        !self.relations.is_empty() || !self.promises.is_empty()
+    }
+}
+
+/// 一条理由：为什么某个式子不会超过某个数。
+///
+/// 已知的关系都是 `L ≤ 0` 的样子（L 是几个不可变的 `Int` 变量乘上系数、加上常数）。理由给出 `mu` 和几个乘数 `λ`：
+/// `mu × 式子 − Σ λ × L` 里剩下的变量各取自己范围里最不利的那一头，得到的数除以 `mu`（往下取整），
+/// 就是这个式子的上界——因为每个 `L ≤ 0`、每个 `λ > 0`。核对只要做乘法和加法，不用搜索。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proof {
+    /// 说的是哪个表达式：它在 [`crate::walk::exprs`] 里排第几个。
+    pub node: u32,
+    pub what: What,
+    /// 至少是 1。
+    pub mu: u64,
+    /// （第几条已知的关系，乘数）。关系从现在这一段代码（函数体或者程序体）开头数起；按编号从小到大排，乘数不是 0。
+    pub terms: Vec<(u32, u64)>,
+}
+
+/// 一条理由说的是什么。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum What {
+    /// 这个表达式的值不超过多少。
+    Upper,
+    /// 这个表达式的值不小于多少（也就是它的相反数不超过多少）。
+    Lower,
+    /// 这个表达式是 `for i in lo..hi` 的 `hi`：`hi - lo` 不超过多少，也就是最多转几圈。
+    Span,
+    /// 这个表达式是对带契约的函数的调用：这一次给的参数满足它 `requires` 里的第几条关系。
+    Requires(u32),
+    /// 这个表达式是带契约的函数交出来的值：它满足 `ensures` 里的第几条关系。
+    Ensures(u32),
 }
 
 /// 对一个参数的要求。
@@ -99,7 +160,9 @@ impl Program {
     }
 
     pub fn version(&self) -> u32 {
-        if self.funcs.iter().any(|f| f.contract.is_some()) {
+        if !self.proofs.is_empty() || self.funcs.iter().any(|f| f.contract.as_ref().is_some_and(FnContract::relational)) {
+            VERSION_WITH_PROOFS
+        } else if self.funcs.iter().any(|f| f.contract.is_some()) {
             VERSION_WITH_CONTRACTS
         } else if self.funcs.is_empty() {
             VERSION

@@ -15,12 +15,23 @@ fn program(contract: &str, body: &str) -> String {
     format!("check t() -> Finding {contract} {{ {body} }}")
 }
 
+/// 同上；给里面有个变量也叫 `program` 的测试用。
+fn program_text(contract: &str, body: &str) -> String {
+    program(contract, body)
+}
+
 /// 只算最坏情况，不和预算比。
 fn worst(contract: &str, body: &str) -> Result<Measured, Diag> {
-    let text = program(contract, body);
-    let core = wye_types::check_source(&text).unwrap_or_else(|d| panic!("{text}\n前两层就没过：{}", d.msg));
+    proved("", contract, body).map(|(measured, _)| measured)
+}
+
+/// 走到预算这一层，和 `check_source` 一样先找一遍理由。给出最坏情况，和带着理由的程序。
+fn proved(fns: &str, contract: &str, body: &str) -> Result<(Measured, wye_core::ir::Program), Diag> {
+    let text = format!("{fns} {}", program(contract, body));
+    let mut core = wye_types::check_source(&text).unwrap_or_else(|d| panic!("{text}\n前两层就没过：{}", d.msg));
     wye_perms::check(&core).unwrap_or_else(|d| panic!("{text}\n权限没过：{}", d.msg));
-    measure(&core)
+    wye_bounds::prove(&mut core)?;
+    Ok((measure(&core)?, core))
 }
 
 fn steps(contract: &str, body: &str) -> u64 {
@@ -41,10 +52,7 @@ fn from_grains(grains: u64) -> u64 {
 
 /// 前面带着几个函数。
 fn with_fns(fns: &str, contract: &str, body: &str) -> Result<Measured, Diag> {
-    let text = format!("{fns} {}", program(contract, body));
-    let core = wye_types::check_source(&text).unwrap_or_else(|d| panic!("{text}\n前两层就没过：{}", d.msg));
-    wye_perms::check(&core).unwrap_or_else(|d| panic!("{text}\n权限没过：{}", d.msg));
-    measure(&core)
+    proved(fns, contract, body).map(|(measured, _)| measured)
 }
 
 /// 调用一次函数：调用本身 1 步，各个参数照算，再加上函数体这一次的账。
@@ -620,4 +628,170 @@ fn mutable_text_is_as_long_as_anything_in_the_program() {
     // 没有读文件时，最长的就是进程名的上限 64 字节：63 + 64 + 1 粒，正好 2 步。
     // let 3；if：语句 1 + if 1 + 调用 1 + 变量 1 + 文字 1 + 扫 2 + 分支 4；最后 1。
     assert_eq!(steps("", &format!("let mut s = \"ab\"; if s.starts_with(\"x\") {{ {HIT} }} {PASS}")), 3 + 11 + 1);
+}
+
+/// 两个从文件里来的数，各自什么都可能。
+const TWO: &str = "let Some((a, b)) = text.split_once(\" \") else { return Finding::skipped(\"格式不对\"); }; let Some(lo) = a.trim().parse_int() else { return Finding::skipped(\"不是数字\"); }; let Some(hi) = b.trim().parse_int() else { return Finding::skipped(\"不是数字\"); };";
+const LEAVE: &str = "return Finding::skipped(\"不合适\");";
+/// `lo` 限在 0 到 1000 之间（为的是后面 `lo + 10` 不溢出）：语句 1 + if 1 + || 1 + 两个比较 6 + 分支 4 = 13 步。
+const LOW: &str = "if lo < 0 || lo > 1000 { return Finding::skipped(\"不合适\"); }";
+
+/// 范围一次只说一个变量。两个数各自多大不知道、只知道相差多少的时候，靠的是它们之间的关系：
+/// 条件里的比较、`let x = 式子` 都记下来，算不出来的地方从里面找理由。理由挂在程序上，核对的时候照着它算。
+#[test]
+fn a_difference_between_two_numbers_can_bound_a_loop() {
+    use wye_core::ir::What;
+    let with = |rest: &str| steps(READS, &format!("{READ} {TWO} {rest} {PASS}"));
+    let proofs = |rest: &str| proved("", READS, &format!("{READ} {TWO} {rest} {PASS}")).unwrap_or_else(|d| panic!("{rest}\n{}", d.msg)).1.proofs;
+    let round = |n: u64| n * 10;
+    // 垫底的程序里两个数也得用一下：语句 1 + if 1 + 比较 3。
+    let plain = with("if lo == hi { }") - 5;
+    let looped = format!("for i in lo..hi {{ if i > 5 {{ {HIT} }} }}");
+
+    // hi 不比 lo 小、不比 lo + 10 大：右边那个比较多出一个加法，是 5 个节点，整个 if 15 步。hi 自己的范围还是什么都可能。
+    // for 的头 3 步；圈数是 hi - lo，不超过 10。
+    let near = format!("{LOW} if hi < lo || hi > lo + 10 {{ {LEAVE} }}");
+    assert_eq!(with(&format!("{near} {looped}")) - plain, 13 + 15 + 3 + round(10));
+    // 到这里记下的关系依次是 lo >= 0、lo <= 1000、hi >= lo、hi <= lo + 10。理由有三条，都挂在 `hi` 上：
+    // 它不超过 1010（用最后那一条：hi <= lo + 10，lo 最大 1000）、不小于 0（用 hi >= lo）——循环变量的范围靠这两条；
+    // 两头相差不超过 10（还是最后那一条）——圈数靠这一条，光看两头的范围是 1010 圈。
+    let found = proofs(&format!("{near} {looped}"));
+    assert_eq!(found.iter().map(|p| (p.what, p.mu, p.terms.clone())).collect::<Vec<_>>(), [(What::Upper, 1, vec![(3, 1)]), (What::Lower, 1, vec![(2, 1)]), (What::Span, 1, vec![(3, 1)])]);
+    assert!(found.iter().all(|p| p.node == found[0].node));
+    // 只看范围就算得出来的程序，一条理由都不带。
+    assert!(proofs(&format!("{LOW} for i in 0..lo {{ if i > 5 {{ {HIT} }} }} if hi == 0 {{ }}")).is_empty());
+
+    // 两个数相等：一圈都不转。lo 不用限——没有拿它去算。if：语句 1 + if 1 + 比较 3 + 分支 4。
+    assert_eq!(with(&format!("if hi != lo {{ {LEAVE} }} {looped}")) - plain, 9 + 3);
+    // 在条件成立的那一支里。外面的 if：语句 1 + if 1 + && 1 + 两个比较 6；里面的是那个块交出来的值：if 1 + && 1 + 比较 3 + 5。
+    assert_eq!(with(&format!("if lo >= 0 && lo <= 1000 {{ if hi >= lo && hi <= lo + 20 {{ {looped} }} }}")) - plain, 9 + 10 + 3 + round(20));
+    // 先把差算出来放进变量。let：语句 1 + 模式 1 + 减法 3。减法不会溢出、差在 0 到 10 之间，也是靠关系说明的：上下各一条理由。
+    let width = format!("{near} let width = hi - lo; for i in 0..width {{ if i > 5 {{ {HIT} }} }}");
+    assert_eq!(with(&width) - plain, 13 + 15 + 5 + 3 + round(10));
+    assert_eq!(proofs(&width).iter().map(|p| p.what).collect::<Vec<_>>(), [What::Upper, What::Lower]);
+    // 乘了数字的也行。两个比较是 5 和 7 个节点：语句 1 + if 1 + || 1 + 12 + 分支 4 = 19；for 的头：语句 1 + 乘法 3 + hi 1。
+    assert_eq!(with(&format!("{LOW} if hi < lo * 2 || hi > lo * 2 + 10 {{ {LEAVE} }} for i in lo * 2..hi {{ if i > 5 {{ {HIT} }} }}")) - plain, 13 + 19 + 5 + round(10));
+    // 隔着一个变量：mid 是 lo + 3，hi 不超过 mid + 4，合起来 hi - lo 不超过 7。let 5 步，if 15 步。
+    assert_eq!(with(&format!("{LOW} let mid = lo + 3; if hi < mid || hi > mid + 4 {{ {LEAVE} }} {looped}")) - plain, 13 + 5 + 15 + 3 + round(7));
+
+    // 只说了 hi 不比 lo 小：差多少还是不知道。
+    assert!(refused(READS, &format!("{READ} {TWO} {LOW} if hi < lo {{ {LEAVE} }} {looped} {PASS}")).contains("算不出来"));
+    // 关系出了那个 if 就不算数了（没有离开的话）。
+    assert!(refused(READS, &format!("{READ} {TWO} {LOW} if hi >= lo && hi <= lo + 10 {{ }} {looped} {PASS}")).contains("算不出来"));
+    // 关系只用来说明“算不出来的地方其实没事”，不替别的检查开脱：lo 没限住，lo + 10 照样可能溢出。
+    assert!(refused(READS, &format!("{READ} {TWO} if hi < lo || hi > lo + 10 {{ {LEAVE} }} {looped} {PASS}")).contains("超出 Int 范围"));
+    // `a || b` 里算 b 的时候，还不知道 a 不成立：hi - lo 写在同一个条件里是算不了的，要拆成两个 if。
+    assert!(refused(READS, &format!("{READ} {TWO} {LOW} if hi < lo || hi - lo > 10 {{ {LEAVE} }} {looped} {PASS}")).contains("超出 Int 范围"));
+    assert!(worst(READS, &format!("{READ} {TWO} {LOW} if hi < lo {{ {LEAVE} }} if hi > lo + 10 {{ {LEAVE} }} if hi - lo > 5 {{ {HIT} }} {PASS}")).is_ok());
+}
+
+/// 契约里可以写参数之间的关系、结果和参数之间的关系。调用的地方要看得出这一次给的参数满足要求；
+/// 函数里每个交出值的地方要看得出满足保证。看不出来就拒，错报在看不出来的那个地方。
+#[test]
+fn a_contract_can_relate_its_parameters_and_its_result() {
+    use wye_core::ir::What;
+    let between = "fn between(n: Int, lo: Int, hi: Int) -> Int requires lo <= hi ensures result >= lo && result <= hi { if n < lo { return lo; } if n > hi { return hi; } n }";
+    // 函数体 17 步：两个 if 各 8（语句 1、if 1、比较 3、离开的那一支 3），最后的 n 1。
+    // 语句 1 + if 1 + 比较 1 + 调用 1 + 三个参数 3 + 函数体 17 + 数字 1；结论 1。
+    let (measured, program) = proved(between, "", &format!("if between(7, 1, 9) == 7 {{ }} {PASS}")).unwrap_or_else(|d| panic!("{}", d.msg));
+    assert_eq!(measured.steps, 25 + 1);
+    // 函数里三处交出值，每处两条保证：六条理由。调用的地方 1 <= 9 光看数字就成立，不用理由。
+    assert_eq!(program.proofs.iter().map(|p| p.what).collect::<Vec<_>>(), [What::Ensures(0), What::Ensures(1), What::Ensures(0), What::Ensures(1), What::Ensures(0), What::Ensures(1)]);
+
+    // 给的是两个只知道关系的数：调用的地方多一条理由（lo <= lo + 10），交回来的数和 lo 相差不超过 10，又是一条。
+    // 比垫底的程序多：LOW 13 + let（语句 1、模式 1、调用 1、参数 1 + 1 + 3、函数体 17）25 + for 的头 3 + 十圈。
+    let with = |fns: &str, rest: &str| proved(fns, READS, &format!("{READ} {TWO} {rest} {PASS}"));
+    let plain = with("", "if lo == hi { }").unwrap().0.steps - 5;
+    let (measured, program) = with(between, &format!("{LOW} let c = between(hi, lo, lo + 10); for i in lo..c {{ if i > 5 {{ {HIT} }} }}")).unwrap_or_else(|d| panic!("{}", d.msg));
+    assert_eq!(measured.steps - plain, 13 + 25 + 3 + 10 * 10);
+    // 调用的地方一条；`c` 上三条（不超过 1010、不小于 0、和 lo 相差不超过 10），和上一条测试里的 `hi` 一样。
+    assert_eq!(program.proofs.len(), 6 + 1 + 3);
+    assert_eq!(program.proofs.iter().filter(|p| !matches!(p.what, What::Ensures(_))).map(|p| p.what).collect::<Vec<_>>(), [What::Requires(0), What::Upper, What::Lower, What::Span]);
+
+    // 两个不知道谁大谁小的数：错报在这一次调用上，改法里是该先判断的那句话。
+    let body = format!("{READ} {TWO} if between(7, lo, hi) == 7 {{ }} {PASS}");
+    let d = with_fns(between, READS, &body).unwrap_err();
+    assert_eq!(d.msg, "函数 `between` 要求 lo <= hi，这里给的参数看不出满足这一条");
+    assert!(d.hint.as_deref().unwrap().contains("if lo <= hi {"), "{:?}", d.hint);
+    let text = format!("{between} {}", program_text(READS, &body));
+    assert_eq!((d.span.start as usize, d.via), (text.find("between(7, lo, hi)").unwrap(), None));
+    assert!(with_fns(between, READS, &format!("{READ} {TWO} if lo > hi {{ {LEAVE} }} if between(7, lo, hi) == 7 {{ }} {PASS}")).is_ok());
+    // 数字就不满足的，也是这句话。
+    assert_eq!(with_fns(between, "", &format!("if between(7, 9, 1) == 7 {{ }} {PASS}")).unwrap_err().msg, "函数 `between` 要求 lo <= hi，这里给的参数看不出满足这一条");
+
+    // 保证守不住：错报在交出值的那个地方。
+    let above = "fn above(n: Int) -> Int requires n >= 0 && n <= 100 ensures result > n { n }";
+    let d = with_fns(above, "", &format!("if above(3) == 4 {{ }} {PASS}")).unwrap_err();
+    assert_eq!(d.msg, "函数 `above` 保证 n + 1 <= result，这里交出来的值看不出满足这一条");
+    assert_eq!((d.span.start as usize, d.via), (above.find("{ n }").unwrap() + 2, None));
+    assert!(with_fns(&above.replace("{ n }", "{ n + 1 }"), "", &format!("if above(3) == 4 {{ }} {PASS}")).is_ok());
+    // 提前离开的那一处也要守。
+    let d = with_fns(&between.replace("return lo;", "return n;"), "", &format!("if between(7, 1, 9) == 7 {{ }} {PASS}")).unwrap_err();
+    assert_eq!(d.msg, "函数 `between` 保证 lo <= result，这里交出来的值看不出满足这一条");
+
+    // 保证里写了结果和参数的关系，调用的地方就能接着用：twice 交出来的正好是 n + n，
+    // 所以给它不超过 50 的数、把结果放进变量，再交给它一次是可以的。不写这条保证的话，只知道它交出 0 到 200。
+    let twice = "fn twice(n: Int) -> Int requires n >= 0 && n <= 100 ensures result == n + n { n + n }";
+    let four = "fn four(n: Int) -> Int requires n >= 0 && n <= 50 { let a = twice(n); twice(a) }";
+    assert!(with_fns(&format!("{twice} {four}"), "", &format!("if four(1) > 0 {{ }} {PASS}")).is_ok());
+    let d = with_fns(&format!("{} {four}", twice.replace(" ensures result == n + n", "")), "", &format!("if four(1) > 0 {{ }} {PASS}")).unwrap_err();
+    assert_eq!(d.msg, "函数 `twice` 要求参数 `n` 是 0 到 100 之间的数，这里给的可能是 0 到 200 之间的数");
+}
+
+/// 理由是找出来的，不是可信的：核对的时候照着它做一遍乘法和加法，对不上就不算数。
+/// 带着理由的程序是另一个程序——理由改了、多了、挂错了地方，都要看得出来。
+#[test]
+fn a_proof_is_checked_not_trusted() {
+    use wye_core::ir::{Proof, What};
+    let body = format!("{READ} {TWO} {LOW} if hi < lo || hi > lo + 10 {{ {LEAVE} }} for i in lo..hi {{ if i > 5 {{ {HIT} }} }} {PASS}");
+    let (measured, program) = proved("", READS, &body).unwrap();
+    // 见 `a_difference_between_two_numbers_can_bound_a_loop`：hi 不超过 1010、不小于 0、和 lo 相差不超过 10。
+    assert_eq!(program.proofs.iter().map(|p| p.what).collect::<Vec<_>>(), [What::Upper, What::Lower, What::Span]);
+    let with = |edit: &dyn Fn(&mut Vec<Proof>)| {
+        let mut changed = program.clone();
+        edit(&mut changed.proofs);
+        measure(&changed).map(|m| m.steps).map_err(|d| d.msg)
+    };
+    assert_eq!(with(&|_| {}), Ok(measured.steps));
+    // 两边同乘 2，说的是同一回事。
+    assert_eq!(with(&|p| (p[2].mu, p[2].terms[0].1) = (2, 2)), Ok(measured.steps));
+    // 说圈数的那一条拿掉、不用任何关系、换一条关系（hi >= lo）、乘数不对：减完以后还剩着没有范围的变量，估不出数来。
+    // 圈数就只能照两头的范围算：0 到 1010，多出一千圈，每圈 10 步。
+    for (what, edit) in [
+        ("拿掉", (&|p: &mut Vec<Proof>| _ = p.pop()) as &dyn Fn(&mut Vec<Proof>)),
+        ("不用任何关系", &|p| p[2].terms.clear()),
+        ("换一条关系", &|p| p[2].terms[0].0 = 2),
+        ("乘数大了", &|p| p[2].terms[0].1 = 2),
+        ("式子乘了 3", &|p| p[2].mu = 3),
+    ] {
+        assert_eq!(with(edit), Ok(measured.steps + 1000 * 10), "{what}");
+    }
+    // 反过来，说 hi 不超过 1010 的那一条没有了：圈数还有“相差不超过 10”管着，步数不变。
+    assert_eq!(with(&|p| _ = p.remove(0)), Ok(measured.steps));
+    // 两条都没有，圈数就算不出来了。
+    assert!(with(&|p| p.retain(|q| q.what == What::Lower)).unwrap_err().contains("算不出来"));
+    assert!(with(&|p| p.clear()).unwrap_err().contains("算不出来"));
+    // 写得不成样子的：乘数是 0，用到一条还没有的关系。
+    assert!(with(&|p| p[2].mu = 0).unwrap_err().contains("理由用不上"));
+    assert!(with(&|p| p[0].terms[0].1 = 0).unwrap_err().contains("理由用不上"));
+    assert!(with(&|p| p[1].terms[0].0 = 4).unwrap_err().contains("理由用不上"));
+    // 多出来的：没有哪里会去查它。重复的、指到程序外面的：整张表不成样子。
+    assert_eq!(with(&|p| p.push(Proof { what: What::Requires(0), ..p[2].clone() })).unwrap_err(), "程序带着一条用不上的理由");
+    assert!(with(&|p| p.push(p[2].clone())).unwrap_err().contains("理由不成样子"));
+    assert!(with(&|p| p.swap(0, 1)).unwrap_err().contains("理由不成样子"));
+    assert!(with(&|p| p.push(Proof { node: u32::MAX, ..p[2].clone() })).unwrap_err().contains("理由不成样子"));
+}
+
+/// 除数是不是 0 也一样：范围里有 0、关系说明得了它不是 0 的，过。
+#[test]
+fn a_relation_can_show_a_divisor_is_not_zero() {
+    let small = "if lo < 0 || lo > 10 || hi < 0 || hi > 10 { return Finding::skipped(\"不合适\"); }";
+    let divide = format!("if 100 / (hi - lo) > 50 {{ {HIT} }}");
+    // 光看范围，hi - lo 在 -10 到 10 之间，里面有 0。
+    assert!(refused(READS, &format!("{READ} {TWO} {small} {divide} {PASS}")).contains("除数可能是 0"));
+    // hi 比 lo 大：差至少是 1。理由一条，说的是那个减法的下界。
+    let (_, program) = proved("", READS, &format!("{READ} {TWO} {small} if hi <= lo {{ {LEAVE} }} {divide} {PASS}")).unwrap_or_else(|d| panic!("{}", d.msg));
+    assert_eq!(program.proofs.iter().map(|p| p.what).collect::<Vec<_>>(), [wye_core::ir::What::Lower]);
+    // 只知道不比 lo 小：差可能是 0。
+    assert!(refused(READS, &format!("{READ} {TWO} {small} if hi < lo {{ {LEAVE} }} {divide} {PASS}")).contains("除数可能是 0"));
 }

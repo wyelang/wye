@@ -22,6 +22,13 @@ pub const MAX_NAME: usize = 64;
 /// 一个程序最多自己定义这么多个函数。
 pub const MAX_FUNCS: usize = 32;
 
+/// 一条关系、一条理由里最多这么多项。
+pub const MAX_TERMS: usize = 16;
+/// 函数的 `requires`、`ensures` 里各最多这么多条关系。
+pub const MAX_RELS: usize = 16;
+/// 一个程序最多带这么多条理由。
+pub const MAX_PROOFS: usize = 4096;
+
 /// 哪里不合规矩，怎么改。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Problem {

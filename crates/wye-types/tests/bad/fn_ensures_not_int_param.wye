@@ -1,0 +1,3 @@
+// 期望 2:58 ensures 里只能拿 Int 参数和结果比，`s` 是 Str
+fn f(s: Str max 4K, n: Int) -> Int ensures result <= n + s { n }
+check t() -> Finding total { if f("a", 2) == 1 { } Finding::pass() }

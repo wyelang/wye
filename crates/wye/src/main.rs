@@ -81,6 +81,8 @@ struct Passed {
     card: Option<String>,
     /// 算出来的最坏情况：多少步、读进多少字节（只有 `wye check`）。
     worst: Option<(u64, u64)>,
+    /// 程序带着几条理由：有的地方是靠变量之间的关系才算得出来的。
+    proofs: usize,
     /// 语法树或核心表示。
     tree: Option<String>,
 }
@@ -127,12 +129,13 @@ fn inspect(mode: Mode, sources: &mut Sources, options: &Options) -> Outcome {
                 let names: Vec<&str> = module.funcs.iter().map(|f| f.name.name.as_str()).collect();
                 let listed = format!("{} 个函数：{}", names.len(), names.join("、"));
                 if mode == Mode::Parse {
-                    return Ok(Passed { kind: "module", check: name, line: listed, card: None, worst: None, tree: options.tree.then(|| dump::module(&module).pretty(100)) });
+                    return Ok(Passed { kind: "module", check: name, line: listed, card: None, worst: None, proofs: 0, tree: options.tree.then(|| dump::module(&module).pretty(100)) });
                 }
                 let others = modules::load(&module.uses, sources, &find).map_err(|d| ("syntax", d))?;
                 // 模块没有自己的核心表示：它的函数是接进用到它的程序里的。这里的是一个没有程序体的空壳。
-                let shell = wye_types::module_program(&module, &others).map_err(|d| ("types", d))?;
+                let mut shell = wye_types::module_program(&module, &others).map_err(|d| ("types", d))?;
                 wye_perms::functions(&shell.funcs).map_err(|d| ("perms", d))?;
+                wye_bounds::prove(&mut shell).map_err(|d| ("env", d))?;
                 // 带契约的函数不用等到有人调用：参数最多是什么样写在契约里，现在就能核对。
                 let own = format!("{name}::");
                 let alone: Vec<String> = (wye_bounds::functions(&shell).map_err(|d| ("bounds", d))?.iter())
@@ -143,24 +146,26 @@ fn inspect(mode: Mode, sources: &mut Sources, options: &Options) -> Outcome {
                     n if n == names.len() => format!("{listed}（都带契约，已单独核对：{}）", alone.join("，")),
                     _ => format!("{listed}（带契约的已单独核对：{}；其余的花多少步，在用到它们的程序里算）", alone.join("，")),
                 };
-                return Ok(Passed { kind: "module", check: name, line, card: None, worst: None, tree: None });
+                return Ok(Passed { kind: "module", check: name, line, card: None, worst: None, proofs: shell.proofs.len(), tree: None });
             }
         };
         let check = file.check.name.name.clone();
         let kind = if file.check.probe { "probe" } else { "check" };
         if mode == Mode::Parse {
-            return Ok(Passed { kind, check, line: summary(&file), card: None, worst: None, tree: options.tree.then(|| dump::file(&file).pretty(100)) });
+            return Ok(Passed { kind, check, line: summary(&file), card: None, worst: None, proofs: 0, tree: options.tree.then(|| dump::file(&file).pretty(100)) });
         }
         // 模块里的语法错也算语法这一层。
         let loaded = modules::load(&file.uses, sources, &find).map_err(|d| ("syntax", d))?;
-        let core = wye_types::check_with(&file, &loaded).map_err(|d| ("types", d))?;
+        let mut core = wye_types::check_with(&file, &loaded).map_err(|d| ("types", d))?;
         let card = wye_perms::check(&core).map_err(|d| ("perms", d))?;
+        // 范围说不清、变量之间的关系说得清的地方，先把理由找出来；过不过，照着理由核对了才算。
+        wye_bounds::prove(&mut core).map_err(|d| ("env", d))?;
         let bounds = wye_bounds::check(&core).map_err(|d| ("bounds", d))?;
         if let Some(policy) = &options.policy {
             policy.check(&core.contract).map_err(|d| ("policy", d))?;
         }
         let worst = Some((bounds.steps(), bounds.bytes()));
-        Ok(Passed { kind, check, line: wye_bounds::line(&card, &bounds), card: Some(wye_bounds::card(&card, &bounds)), worst, tree: options.tree.then(|| wye_core::print::program(&core).pretty(100)) })
+        Ok(Passed { kind, check, line: wye_bounds::line(&card, &bounds), card: Some(wye_bounds::card(&card, &bounds)), worst, proofs: core.proofs.len(), tree: options.tree.then(|| wye_core::print::program(&core).pretty(100)) })
     };
     wye_syntax::stack::on_own_stack(|| Ok(work())).unwrap_or_else(|d| Err(("env", d)))
 }
@@ -339,10 +344,15 @@ fn run(mode: Mode, args: &[String]) -> ExitCode {
             Ok(p) if options.json => {
                 let card = p.card.as_deref().map_or(String::new(), |c| format!(",\"card\":{}", quote(c)));
                 let worst = p.worst.map_or(String::new(), |(steps, bytes)| format!(",\"worst\":{{\"steps\":{steps},\"bytes\":{bytes}}}"));
-                println!("{{\"file\":{},\"ok\":true,\"{}\":{},\"passed\":{layers}{worst}{card}}}", quote(name), p.kind, quote(&p.check));
+                // 带着理由的才有这一项。
+                let proofs = if p.proofs > 0 { format!(",\"proofs\":{}", p.proofs) } else { String::new() };
+                println!("{{\"file\":{},\"ok\":true,\"{}\":{},\"passed\":{layers}{worst}{proofs}{card}}}", quote(name), p.kind, quote(&p.check));
             }
             Ok(p) => {
                 println!("{passed}  {name}\n  {} {}　{}", p.kind, p.check, p.line);
+                if p.proofs > 0 {
+                    println!("  带着 {} 条理由：有的地方是靠变量之间的关系算出来的，节点上的几丁会照着理由再核对一遍", p.proofs);
+                }
                 if let (true, Some(card)) = (options.card, &p.card) {
                     println!("\n{}", indent(card));
                 }

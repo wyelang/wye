@@ -14,6 +14,7 @@ fn compile(contract: &str, body: &str) -> Admitted {
     let text = format!("check t() -> Finding {contract} budget steps 1 total {{ {body} }}");
     let mut program = wye_types::check_source(&text).unwrap_or_else(|d| panic!("{}：{text}", d.msg));
     wye_perms::check(&program).unwrap_or_else(|d| panic!("{}：{text}", d.msg));
+    wye_bounds::prove(&mut program).unwrap();
     let worst = wye_bounds::measure_on_this_stack(&program).unwrap_or_else(|d| panic!("{}：{text}", d.msg));
     program.contract.steps = Some(Limit { value: worst.steps, at: Default::default() });
     program.contract.bytes = Some(Limit { value: worst.bytes, at: Default::default() });
@@ -25,6 +26,7 @@ fn compile_with(fns: &str, body: &str) -> Admitted {
     let text = format!("{fns} check t() -> Finding budget steps 1 total {{ {body} }}");
     let mut program = wye_types::check_source(&text).unwrap_or_else(|d| panic!("{}：{text}", d.msg));
     wye_perms::check(&program).unwrap_or_else(|d| panic!("{}：{text}", d.msg));
+    wye_bounds::prove(&mut program).unwrap();
     let worst = wye_bounds::measure_on_this_stack(&program).unwrap_or_else(|d| panic!("{}：{text}", d.msg));
     program.contract.steps = Some(Limit { value: worst.steps, at: Default::default() });
     chitin::admit(&pack::encode(&program).unwrap()).unwrap()
@@ -376,11 +378,12 @@ fn how_often_the_system_is_asked() {
 
 fn example(name: &str) -> Admitted {
     let text = std::fs::read_to_string(format!("{}/../../examples/{name}.wye", env!("CARGO_MANIFEST_DIR"))).unwrap();
-    let program = wye_bounds::check_source(&text, None).map_err(|e| format!("{e:?}")).unwrap();
-    chitin::check(wye_types::check_source(&text).unwrap()).unwrap_or_else(|e| panic!("{e} {:?}", program.0.name))
+    // 前端找到的理由跟着程序走（第 16 个样例有一条）：几丁拿到的是带着理由的那一个。
+    let (program, ..) = wye_bounds::check_source(&text, None).map_err(|e| format!("{e:?}")).unwrap();
+    chitin::check(program).unwrap_or_else(|e| panic!("{e} {name}"))
 }
 
-/// 十五个样例，各在有问题和没问题的环境里跑一遍；要读文件的，再试一次读不到。
+/// 十六个样例，各在有问题和没问题的环境里跑一遍；要读文件的，再试一次读不到。
 #[test]
 fn the_examples_say_what_they_should() {
     let hit = |m| Ok(Finding::Hit(m));
@@ -392,6 +395,8 @@ fn the_examples_say_what_they_should() {
     let included = format!("{sshd} {inc}\\nPermitRootLogin yes\\n");
     let fstab = "file /etc/fstab";
     let defs = "file /etc/login.defs";
+    let ports = "file /etc/sysctl.conf net.ipv4.ip_local_port_range";
+    let (two, odd) = ("本机端口范围写得不对：要两个数字", "本机端口范围写得不对：上限比下限小，或者超出了 1 到 65535");
     let cases: Vec<(&str, String, Result<Finding, Stop>)> = vec![
         ("01_file_exists", "file /etc/ld.so.preload x".into(), hit("存在 /etc/ld.so.preload")),
         ("01_file_exists", "".into(), pass.clone()),
@@ -462,6 +467,26 @@ fn the_examples_say_what_they_should() {
         ("15_password_warn_age", format!("{defs} PASS_MAX_DAYS -1\\n"), skipped("密码没有设置有效期，提醒的天数无从比起")),
         ("15_password_warn_age", format!("{defs} UMASK 022\\n"), skipped("密码没有设置有效期，提醒的天数无从比起")),
         ("15_password_warn_age", "".into(), skipped("读不到 /etc/login.defs")),
+        ("16_local_port_range", format!("{ports} = 32768 60999\\n"), pass.clone()),
+        // 两个数字之间是 Tab、是几个空格都行；正好 4096 个端口是够的，少一个不够。
+        ("16_local_port_range", format!("{ports}=1024\\t65535\\n"), pass.clone()),
+        ("16_local_port_range", format!("{ports} = 40000   44095\\n"), pass.clone()),
+        ("16_local_port_range", format!("{ports} = 40000 44094\\n"), hit("本机端口范围里不到 4096 个端口")),
+        ("16_local_port_range", format!("{ports} = 50000 50000\\n"), hit("本机端口范围里不到 4096 个端口")),
+        ("16_local_port_range", format!("{ports} = 500 60999\\n"), hit("本机端口范围的下限低于 1024，会和服务端口撞上")),
+        ("16_local_port_range", format!("{ports} = 60999 32768\\n"), hit(odd)),
+        ("16_local_port_range", format!("{ports} = 0 65535\\n"), hit(odd)),
+        ("16_local_port_range", format!("{ports} = 1024 65536\\n"), hit(odd)),
+        // 写得多大多小都不怕：相减之前已经说好了谁大谁小、各自到哪里为止。
+        ("16_local_port_range", format!("{ports} = -9223372036854775808 9223372036854775807\\n"), hit(odd)),
+        ("16_local_port_range", format!("{ports} = 9223372036854775807 -9223372036854775808\\n"), hit(odd)),
+        ("16_local_port_range", format!("{ports} = 1024 99999999999999999999\\n"), hit(two)),
+        ("16_local_port_range", format!("{ports} = 32768\\n"), hit(two)),
+        ("16_local_port_range", format!("{ports} = low 60999\\n"), hit(two)),
+        // 写了几遍的算最后一遍；注释掉的不算。
+        ("16_local_port_range", format!("{ports} = 500 600\\n#net.ipv4.ip_local_port_range = 1 2\\n net.ipv4.ip_local_port_range = 20000 60000\\n"), pass.clone()),
+        ("16_local_port_range", "file /etc/sysctl.conf ;net.ipv4.ip_local_port_range = 1 2\\nvm.swappiness = 1\\n".into(), skipped("没有设置本机端口范围，用的是系统默认的")),
+        ("16_local_port_range", "".into(), skipped("读不到 /etc/sysctl.conf")),
     ];
     for (name, facts, want) in &cases {
         let admitted = example(name);
@@ -471,7 +496,7 @@ fn the_examples_say_what_they_should() {
     }
     let mut covered: Vec<_> = cases.iter().map(|c| c.0).collect();
     covered.dedup();
-    assert_eq!(covered.len(), 15);
+    assert_eq!(covered.len(), 16);
 }
 
 /// `examples/modules/` 里的程序：函数是从同一个目录下的模块引入的。走的是完整的一条路，打成包、过几丁、再执行。

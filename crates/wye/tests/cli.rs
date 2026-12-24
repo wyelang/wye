@@ -25,12 +25,15 @@ fn scratch(name: &str, text: &[u8]) -> String {
 fn the_examples_pass_all_four_layers() {
     let (code, out, err) = wye(&["check", "examples"]);
     assert_eq!((code, err.as_str()), (0, ""), "{out}");
-    assert_eq!(out.matches("通过（语法、类型、权限、预算）").count(), 15, "{out}");
+    assert_eq!(out.matches("通过（语法、类型、权限、预算）").count(), 16, "{out}");
+    // 靠变量之间的关系算出来的地方，说一声；别的样例没有这句话。
+    assert_eq!(out.matches("带着 1 条理由：有的地方是靠变量之间的关系算出来的，节点上的几丁会照着理由再核对一遍").count(), 1, "{out}");
+    assert_eq!(out.matches("靠变量之间的关系").count(), 1, "{out}");
     assert!(out.contains("check ssh_password_login　读 /etc/ssh/sshd_config；3 种结论；最坏 5,615,718 步（预算 6,000,000）；读进 256 KB（预算 256 KB）；一定终止"), "{out}");
 
     let (code, out, _) = wye(&["check", "--policy", "examples/sample.policy", "examples"]);
     assert_eq!(code, 0);
-    assert_eq!(out.matches("通过（语法、类型、权限、预算、示例的政策）").count(), 15, "{out}");
+    assert_eq!(out.matches("通过（语法、类型、权限、预算、示例的政策）").count(), 16, "{out}");
 
     let (code, out, _) = wye(&["check", "--card", "examples/07_ssh_password_login.wye"]);
     assert_eq!(code, 0);
@@ -39,7 +42,7 @@ fn the_examples_pass_all_four_layers() {
     }
 
     let (code, out, _) = wye(&["parse", "examples"]);
-    assert_eq!((code, out.matches("语法通过").count()), (0, 15));
+    assert_eq!((code, out.matches("语法通过").count()), (0, 16));
     assert!(out.contains("只看了语法，没有核对"));
 }
 
@@ -167,6 +170,17 @@ fn build_writes_a_package_only_when_everything_passes() {
     assert_eq!(package[..5], *b"WYE\0\x01");
     let admitted = chitin::admit(&package).unwrap();
     assert_eq!((admitted.steps(), admitted.program().funcs.len()), (6_690_890, 3));
+    // 带着理由的程序打出来是版本 3 的包；理由在包里，几丁照着它核对，算出来的是同一个数。
+    let (code, out, err) = wye(&["build", "examples/16_local_port_range.wye", "--policy", "examples/sample.policy", "-o", &out_file]);
+    assert_eq!(code, 0, "{out}{err}");
+    let package = std::fs::read(&out_file).unwrap();
+    assert_eq!(package[..5], *b"WYE\0\x03");
+    let admitted = chitin::admit(&package).unwrap();
+    assert_eq!((admitted.steps(), admitted.program().proofs.len()), (2_792_670, 1));
+    let (code, out, _) = wye(&["check", "--json", "examples/16_local_port_range.wye"]);
+    assert!(code == 0 && out.contains("\"worst\":{\"steps\":2792670,\"bytes\":65536},\"proofs\":1,"), "{out}");
+    let (_, out, _) = wye(&["check", "--json", "examples/15_password_warn_age.wye"]);
+    assert!(!out.contains("proofs"), "{out}");
     for args in [&["build"][..], &["build", "examples/07_ssh_password_login.wye"], &["build", "-o", &out_file]] {
         assert_eq!(wye(args).0, 2, "{args:?}");
     }

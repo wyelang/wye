@@ -4,12 +4,12 @@
 //!
 //! 程序自己定义的函数也在这里核对：它只收数据、只交数据；只能调用排在它前面的函数（所以没有递归）；
 //! 每个函数的变量在表里占连着的一段，别的函数和程序体碰不到；把调用都展开以后，程序不会太大、套得不会太深。
-//! 函数带着契约的话，契约要写得成样子：要求和参数一样多、对得上参数的类型；守不守得住是第三层的事。
+//! 函数带着契约的话，契约要写得成样子：要求和参数一样多、对得上参数的类型，写的关系只提 `Int` 参数；守不守得住是第三层的事。
 
 use wye_core::cost::{MAX_INPUT, MAX_PARAMS};
 use wye_core::expand;
-use wye_core::ir::{BinOp, Block, Expr, ExprKind, FnContract, Iter, LocalId, Need, Pat, Program, Stmt, UnOp};
-use wye_core::rules::MAX_FUNCS;
+use wye_core::ir::{BinOp, Block, Expr, ExprKind, FnContract, Iter, LocalId, Need, Pat, Program, Rel, Stmt, UnOp};
+use wye_core::rules::{MAX_FUNCS, MAX_RELS};
 use wye_core::stdlib;
 use wye_core::ty::{Ty, MAX_TUPLE};
 
@@ -170,7 +170,23 @@ impl Cx<'_> {
             return Err(format!("第 {k} 个函数的契约里，对参数的要求和参数不一样多"));
         }
         let whole = |lo: i64, hi: i64| lo == i64::MIN && hi == i64::MAX;
-        let mut said = c.ensures.is_some();
+        let mut said = c.ensures.is_some() || c.relational();
+        if c.relations.len() > MAX_RELS || c.promises.len() > MAX_RELS {
+            return Err(format!("第 {k} 个函数的契约里写的关系太多"));
+        }
+        if !c.promises.is_empty() && f.ret != Ty::Int {
+            return Err(format!("第 {k} 个函数的契约里，对结果的保证不成样子"));
+        }
+        // 关系只有一种写法：参数按先后排、一个只出现一次、系数不是 0。只提到一个数的不算关系——那是范围，写在别处。
+        let relation = |rel: &Rel, on_result: bool| {
+            let in_order = rel.terms.windows(2).all(|pair| pair[0].0 < pair[1].0);
+            let on_ints = rel.terms.iter().all(|(i, coef)| *coef != 0 && *i < f.params && self.program.locals.get((start + *i) as usize).is_some_and(|l| l.ty == Ty::Int));
+            let enough = if on_result { rel.result != 0 && !rel.terms.is_empty() } else { rel.result == 0 && rel.terms.len() >= 2 };
+            in_order && on_ints && enough
+        };
+        if !c.relations.iter().all(|rel| relation(rel, false)) || !c.promises.iter().all(|rel| relation(rel, true)) {
+            return Err(format!("第 {k} 个函数的契约里，有一条关系不成样子"));
+        }
         for (id, need) in (start..).zip(&c.needs) {
             let ty = &self.program.locals[id as usize].ty;
             match need {

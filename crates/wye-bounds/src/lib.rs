@@ -28,9 +28,10 @@
 
 mod bounds;
 mod form;
+mod linear;
 mod value;
 
-pub use bounds::{functions, functions_on_this_stack, measure, measure_on_this_stack, Measured};
+pub use bounds::{functions, functions_on_this_stack, measure, measure_on_this_stack, prove, prove_on_this_stack, Measured};
 
 use wye_core::ir::{At, Program};
 use wye_perms::card::{size, thousands};
@@ -122,8 +123,9 @@ pub fn check_on_this_stack(program: &Program) -> Result<Bounds, Diag> {
 /// 解析、类型检查、权限检查、预算检查；给了政策的话再对一遍政策。都在同一条自己开的线程上做完。
 pub fn check_source(text: &str, policy: Option<&Policy>) -> Result<(Program, Card, Bounds), Diag> {
     wye_syntax::stack::on_own_stack(|| {
-        let program = wye_types::check_source(text)?;
+        let mut program = wye_types::check_source(text)?;
         let card = wye_perms::check_on_this_stack(&program)?;
+        prove_on_this_stack(&mut program);
         let bounds = check_on_this_stack(&program)?;
         if let Some(policy) = policy {
             policy.check(&program.contract)?;
@@ -154,8 +156,9 @@ pub fn check_source(text: &str, policy: Option<&Policy>) -> Result<(Program, Car
 /// ```
 pub fn check_sources(sources: &mut Sources, find: Find, policy: Option<&Policy>) -> Result<(Program, Card, Bounds), Diag> {
     wye_syntax::stack::on_own_stack(|| {
-        let program = wye_types::check_sources(sources, find)?;
+        let mut program = wye_types::check_sources(sources, find)?;
         let card = wye_perms::check_on_this_stack(&program)?;
+        prove_on_this_stack(&mut program);
         let bounds = check_on_this_stack(&program)?;
         if let Some(policy) = policy {
             policy.check(&program.contract)?;

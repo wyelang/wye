@@ -289,3 +289,41 @@ fn the_parser_and_checker_survive_hostile_shapes() {
 fn the_input_limit_is_the_same_in_both_places() {
     assert_eq!(wye_syntax::parser::MAX_INPUT, wye_core::cost::MAX_INPUT);
 }
+
+/// 契约里提到两个名字的那些条，写成“系数 × 参数 + … + 常数 ≤ 0”；只提到一个名字的还是范围。
+#[test]
+fn a_contract_becomes_ranges_and_relations() {
+    use wye_core::ir::{Need, Rel};
+    let contract = |head: &str, body: &str| {
+        let text = with(&format!("fn f{head} {{ {body} }}"), &format!("if f(1, 2) == 0 {{ }} {PASS}"));
+        check_source(&text).unwrap_or_else(|d| panic!("{head}: {} / {:?}", d.msg, d.hint)).funcs[0].contract.clone().unwrap()
+    };
+    // 一条关系：各个参数的系数（按参数的先后），结果的系数，常数。
+    let shape = |rels: &[Rel]| rels.iter().map(|r| (r.terms.clone(), r.result, r.constant)).collect::<Vec<_>>();
+    let requires = |cond: &str| shape(&contract(&format!("(a: Int, b: Int) -> Int requires {cond}"), "a + b - a - b").relations);
+    // a <= b 是 a - b <= 0；a < b 是 a - b + 1 <= 0（都是整数）；反过来写是同一条。
+    assert_eq!(requires("a <= b"), [(vec![(0, 1), (1, -1)], 0, 0)]);
+    assert_eq!(requires("b >= a"), [(vec![(0, 1), (1, -1)], 0, 0)]);
+    assert_eq!(requires("a < b"), [(vec![(0, 1), (1, -1)], 0, 1)]);
+    assert_eq!(requires("b > a"), [(vec![(0, 1), (1, -1)], 0, 1)]);
+    // 两边的数字、同一个名字都归到一起。
+    assert_eq!(requires("a + 3 <= b"), [(vec![(0, 1), (1, -1)], 0, 3)]);
+    assert_eq!(requires("a - b < 1"), [(vec![(0, 1), (1, -1)], 0, 0)]);
+    assert_eq!(requires("a + a <= 3 * b - 5"), [(vec![(0, 2), (1, -3)], 0, 5)]);
+    // 相等拆成两条。
+    assert_eq!(requires("a == b"), [(vec![(0, 1), (1, -1)], 0, 0), (vec![(0, -1), (1, 1)], 0, 0)]);
+    // 几条用 && 连着：照写的先后。
+    assert_eq!(requires("a <= b && b <= a + 50"), [(vec![(0, 1), (1, -1)], 0, 0), (vec![(0, -1), (1, 1)], 0, -50)]);
+
+    // 只提到一个名字的是范围，和以前一样；两样可以混着写。
+    let c = contract("(a: Int, b: Int) -> Int requires a >= 0 && a <= b && b < 100 ensures result >= a && result <= 1000", "if a < b { b } else { a }");
+    assert_eq!(c.needs, [Need::Within(0, i64::MAX), Need::Within(i64::MIN, 99)]);
+    assert_eq!(shape(&c.relations), [(vec![(0, 1), (1, -1)], 0, 0)]);
+    // 结果和参数的关系：result 的系数单独记。result >= a 是 a - result <= 0。
+    assert_eq!(shape(&c.promises), [(vec![(0, 1)], -1, 0)]);
+    assert_eq!(c.ensures.map(|p| (p.lo, p.hi)), Some((i64::MIN, 1000)));
+    // 只写了关系的，没有范围那一项。
+    let c = contract("(a: Int, b: Int) -> Int ensures result == a + b", "a + b");
+    assert_eq!((c.needs.clone(), c.ensures, c.relations.len()), (vec![Need::Any, Need::Any], None, 0));
+    assert_eq!(shape(&c.promises), [(vec![(0, -1), (1, -1)], 1, 0), (vec![(0, 1), (1, 1)], -1, 0)]);
+}

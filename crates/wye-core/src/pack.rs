@@ -10,16 +10,18 @@
 //! - **函数、变体、字段写名字，不写编号**。标准库以后增减、调换顺序，旧包里的意思不会悄悄变成另一个函数；不认识的名字直接拒。
 //! - **不带源文件里的位置，也不带变量的名字**。它们不影响程序做什么，几丁也不看；包里只有会被核对的东西。
 //!
-//! 版本有三个：没有自己定义函数的程序是版本 0，和加函数之前一个字节都不差，所以旧节点照样认；
+//! 版本有四个：没有自己定义函数的程序是版本 0，和加函数之前一个字节都不差，所以旧节点照样认；
 //! 有函数的是版本 1，变量表后面多一张函数表（不能是空的——空的就该写成版本 0）；
-//! 有函数带着契约的是版本 2，函数表里每个函数多一段契约（至少有一个函数真的带着——都不带就该写成版本 1）。
+//! 有函数带着契约的是版本 2，函数表里每个函数多一段契约（至少有一个函数真的带着——都不带就该写成版本 1）；
+//! 带着理由的、或者函数的契约里写了关系的是版本 3：函数表一定写（可以是空的），每个契约后面多两串关系，
+//! 程序体后面多一张理由表（理由和关系至少要有一样——都没有就该写成前面三个版本里的一个）。
 //! 不认识某个版本的旧节点把整包拒掉。
 //!
 //! 包可能是故意构造的：长度、套的层数都有上限，读到一半没了、多出来、不认识，一律是报错，不会崩。
 
 use std::fmt;
 
-use crate::ir::{Arm, At, BinOp, Block, Contract, Expr, ExprKind, FnContract, Function, Grant, Iter, Limit, Local, Need, Pat, Program, Promise, Stmt, UnOp, VERSION, VERSION_WITH_CONTRACTS, VERSION_WITH_FUNCS};
+use crate::ir::{Arm, At, BinOp, Block, Contract, Expr, ExprKind, FnContract, Function, Grant, Iter, Limit, Local, Need, Pat, Program, Promise, Proof, Rel, Stmt, UnOp, What, VERSION, VERSION_WITH_CONTRACTS, VERSION_WITH_FUNCS, VERSION_WITH_PROOFS};
 use crate::stdlib::{Field, Func, Variant};
 use crate::ty::{Ty, MAX_TY_DEPTH};
 
@@ -63,7 +65,8 @@ pub fn encode(p: &Program) -> Option<Vec<u8>> {
     if p.funcs.iter().any(|f| f.contract.as_ref().is_some_and(|c| c.needs.len() as u64 != u64::from(f.params))) {
         return None;
     }
-    let contracts = p.version() == VERSION_WITH_CONTRACTS;
+    let proofs = p.version() == VERSION_WITH_PROOFS;
+    let contracts = proofs || p.version() == VERSION_WITH_CONTRACTS;
     let mut w = Writer(MAGIC.to_vec());
     w.num(u64::from(p.version()));
     w.text(&p.name);
@@ -72,18 +75,21 @@ pub fn encode(p: &Program) -> Option<Vec<u8>> {
         w.ty(&l.ty);
         w.flag(l.mutable);
     });
-    if !p.funcs.is_empty() {
+    if !p.funcs.is_empty() || proofs {
         w.list(&p.funcs, |w, f| {
             w.num(u64::from(f.locals));
             w.num(u64::from(f.params));
             w.ty(&f.ret);
             if contracts {
-                w.fn_contract(f.contract.as_ref());
+                w.fn_contract(f.contract.as_ref(), proofs);
             }
             w.block(&f.body);
         });
     }
     w.block(&p.body);
+    if proofs {
+        w.list(&p.proofs, Writer::proof);
+    }
     (w.0.len() <= MAX_PACK).then_some(w.0)
 }
 
@@ -168,7 +174,8 @@ impl Writer {
     }
 
     /// 函数的契约：有没有；每个参数的要求（和参数一样多，不另写个数）；有没有对结果的保证。
-    fn fn_contract(&mut self, c: Option<&FnContract>) {
+    /// 版本 3 里后面再跟两串关系：参数之间的，结果和参数之间的。
+    fn fn_contract(&mut self, c: Option<&FnContract>, relations: bool) {
         self.flag(c.is_some());
         let Some(c) = c else { return };
         for need in &c.needs {
@@ -190,6 +197,45 @@ impl Writer {
             self.int(p.lo);
             self.int(p.hi);
         }
+        if relations {
+            self.list(&c.relations, |w, r| w.rel(r, false));
+            self.list(&c.promises, |w, r| w.rel(r, true));
+        }
+    }
+
+    /// 一条关系：各项（第几个参数，系数）；结果的系数（只有 `ensures` 里的写）；常数。
+    fn rel(&mut self, r: &Rel, result: bool) {
+        self.list(&r.terms, |w, (param, coef)| {
+            w.num(u64::from(*param));
+            w.int(*coef);
+        });
+        if result {
+            self.int(r.result);
+        }
+        self.int(r.constant);
+    }
+
+    /// 一条理由：说的是哪个表达式、是什么；`mu`；各项（第几条已知的关系，乘数）。
+    fn proof(&mut self, p: &Proof) {
+        self.num(u64::from(p.node));
+        match p.what {
+            What::Upper => self.byte(0),
+            What::Lower => self.byte(1),
+            What::Span => self.byte(2),
+            What::Requires(k) => {
+                self.byte(3);
+                self.num(u64::from(k));
+            }
+            What::Ensures(k) => {
+                self.byte(4);
+                self.num(u64::from(k));
+            }
+        }
+        self.num(p.mu);
+        self.list(&p.terms, |w, (fact, by)| {
+            w.num(u64::from(*fact));
+            w.num(*by);
+        });
     }
 
     fn block(&mut self, b: &Block) {
@@ -365,7 +411,7 @@ impl Writer {
 
 /// 把一个包读成程序。读得出来只说明格式对，不说明程序守规矩——那是几丁的事。
 pub fn decode(bytes: &[u8]) -> R<Program> {
-    let mut r = Reader { bytes, at: 0, depth: 0, funcs: false, contracts: false };
+    let mut r = Reader { bytes, at: 0, depth: 0, funcs: false, contracts: false, relations: false };
     if bytes.len() > MAX_PACK {
         return r.bad(format!("程序包有 {} 字节，最多 {MAX_PACK}", bytes.len()));
     }
@@ -374,26 +420,31 @@ pub fn decode(bytes: &[u8]) -> R<Program> {
     }
     r.at = MAGIC.len();
     let version = r.num()?;
-    if version > u64::from(VERSION_WITH_CONTRACTS) {
-        return r.bad(format!("程序包是版本 {version} 的，这里只认版本 {VERSION}、{VERSION_WITH_FUNCS} 和 {VERSION_WITH_CONTRACTS}"));
+    if version > u64::from(VERSION_WITH_PROOFS) {
+        return r.bad(format!("程序包是版本 {version} 的，这里只认版本 {VERSION}、{VERSION_WITH_FUNCS}、{VERSION_WITH_CONTRACTS} 和 {VERSION_WITH_PROOFS}"));
     }
     r.funcs = version >= u64::from(VERSION_WITH_FUNCS);
-    r.contracts = version == u64::from(VERSION_WITH_CONTRACTS);
+    r.contracts = version >= u64::from(VERSION_WITH_CONTRACTS);
+    r.relations = version == u64::from(VERSION_WITH_PROOFS);
     let name = r.text()?.to_string();
     let contract = r.contract()?;
     let locals = r.list(|r| Ok(Local { name: String::new(), ty: r.ty(1)?, mutable: r.flag()? }))?;
     let funcs = if r.funcs { r.list(Reader::function)? } else { Vec::new() };
-    if r.funcs && funcs.is_empty() {
+    if r.funcs && !r.relations && funcs.is_empty() {
         return r.bad(format!("版本 {version} 的程序包里至少要有一个函数：没有函数的程序要写成版本 {VERSION}"));
     }
-    if r.contracts && funcs.iter().all(|f| f.contract.is_none()) {
+    if r.contracts && !r.relations && funcs.iter().all(|f| f.contract.is_none()) {
         return r.bad(format!("版本 {VERSION_WITH_CONTRACTS} 的程序包里至少要有一个带契约的函数：都不带的要写成版本 {VERSION_WITH_FUNCS}"));
     }
     let body = r.block()?;
+    let proofs = if r.relations { r.list(Reader::proof)? } else { Vec::new() };
+    if r.relations && proofs.is_empty() && !funcs.iter().any(|f| f.contract.as_ref().is_some_and(FnContract::relational)) {
+        return r.bad(format!("版本 {VERSION_WITH_PROOFS} 的程序包里至少要有一条理由，或者有函数的契约里写了关系：都没有的要写成前面的版本"));
+    }
     if r.at != bytes.len() {
         return r.bad("程序已经结束，后面还有多余的字节");
     }
-    Ok(Program { name, at: At::default(), params: Vec::new(), ret: Ty::Finding, contract, locals, funcs, body })
+    Ok(Program { name, at: At::default(), params: Vec::new(), ret: Ty::Finding, contract, locals, funcs, body, proofs })
 }
 
 struct Reader<'a> {
@@ -402,8 +453,10 @@ struct Reader<'a> {
     depth: u32,
     /// 这个包是带函数的版本：只有它里面可以有对函数的调用。
     funcs: bool,
-    /// 这个包是函数带契约的那个版本：每个函数多一段契约。
+    /// 这个包是函数带契约的版本：每个函数多一段契约。
     contracts: bool,
+    /// 这个包是带理由的那个版本：契约后面多两串关系，程序体后面多一张理由表。
+    relations: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -543,7 +596,27 @@ impl<'a> Reader<'a> {
             });
         }
         let ensures = if self.flag()? { Some(Promise { lo: self.int()?, hi: self.int()?, at: At::default() }) } else { None };
-        Ok(Some(FnContract { needs, ensures }))
+        let (relations, promises) = if self.relations { (self.list(|r| r.rel(false))?, self.list(|r| r.rel(true))?) } else { (Vec::new(), Vec::new()) };
+        Ok(Some(FnContract { needs, ensures, relations, promises }))
+    }
+
+    fn rel(&mut self, result: bool) -> R<Rel> {
+        let terms = self.list(|r| Ok((r.id()?, r.int()?)))?;
+        let result = if result { self.int()? } else { 0 };
+        Ok(Rel { terms, result, constant: self.int()?, at: At::default() })
+    }
+
+    fn proof(&mut self) -> R<Proof> {
+        let node = self.id()?;
+        let what = match self.byte()? {
+            0 => What::Upper,
+            1 => What::Lower,
+            2 => What::Span,
+            3 => What::Requires(self.id()?),
+            4 => What::Ensures(self.id()?),
+            _ => return self.bad("不认识的理由"),
+        };
+        Ok(Proof { node, what, mu: self.num()?, terms: self.list(|r| Ok((r.id()?, r.num()?)))? })
     }
 
     fn block(&mut self) -> R<Block> {
@@ -664,7 +737,7 @@ mod tests {
     }
 
     fn reader(bytes: &[u8]) -> Reader<'_> {
-        Reader { bytes, at: 0, depth: 0, funcs: false, contracts: false }
+        Reader { bytes, at: 0, depth: 0, funcs: false, contracts: false, relations: false }
     }
 
     #[test]
@@ -687,7 +760,7 @@ mod tests {
 
     fn tiny() -> Program {
         let pass = Expr { ty: Ty::Finding, kind: ExprKind::Call(Func::FindingPass, Vec::new()), at: At::default() };
-        Program { name: "t".into(), at: At::default(), params: Vec::new(), ret: Ty::Finding, contract: Contract { steps: Some(Limit { value: 1, at: At::default() }), total: true, ..Contract::default() }, locals: Vec::new(), funcs: Vec::new(), body: Block { stmts: Vec::new(), tail: Some(Box::new(pass)), ty: Ty::Finding } }
+        Program { name: "t".into(), at: At::default(), params: Vec::new(), ret: Ty::Finding, contract: Contract { steps: Some(Limit { value: 1, at: At::default() }), total: true, ..Contract::default() }, locals: Vec::new(), funcs: Vec::new(), body: Block { stmts: Vec::new(), tail: Some(Box::new(pass)), ty: Ty::Finding }, proofs: Vec::new() }
     }
 
     /// 最小的一个包，逐个字节写出来：格式变了，这里会先知道。
@@ -775,7 +848,7 @@ mod tests {
         p.locals.push(Local { name: String::new(), ty: Ty::Int, mutable: false });
         let f = &mut p.funcs[0];
         (f.locals, f.params) = (1, 1);
-        f.contract = Some(FnContract { needs: vec![Need::Within(0, 9)], ensures: Some(Promise { lo: i64::MIN, hi: 9, at }) });
+        f.contract = Some(FnContract { needs: vec![Need::Within(0, 9)], ensures: Some(Promise { lo: i64::MIN, hi: 9, at }), relations: Vec::new(), promises: Vec::new() });
         f.body.tail = Some(Box::new(int(ExprKind::Local(0))));
         let Stmt::Expr(Expr { kind: ExprKind::If(cond, ..), .. }) = &mut p.body.stmts[0] else { unreachable!() };
         let ExprKind::Binary(_, call, _) = &mut cond.kind else { unreachable!() };
@@ -834,6 +907,68 @@ mod tests {
         assert_eq!(encode(&p), None);
         // 不带契约的程序，版本没有变。
         assert_eq!((tiny().version(), with_func().version(), with_contract().version()), (0, 1, 2));
+    }
+
+    /// 带理由的最小的包：没有函数，程序体的那个表达式上挂一条空的理由。
+    #[test]
+    fn proofs_make_it_version_three() {
+        let mut p = tiny();
+        p.proofs.push(Proof { node: 0, what: What::Upper, mu: 1, terms: Vec::new() });
+        let bytes = encode(&p).unwrap();
+        let mut want = b"WYE\0".to_vec();
+        want.push(3); // 版本
+        want.extend([1, b't', 0, 0, 0, 0, 1, 1, 0, 1]); // 名字和契约，同上
+        want.push(0); // 没有变量
+        want.push(0); // 函数表：空的也要写
+        want.extend([5, 0, 1, 5, 4, 13]);
+        want.extend(b"Finding::pass");
+        want.push(0);
+        want.push(1); // 一条理由
+        want.extend([0, 0, 1, 0]); // 第 0 个表达式，上界，mu 是 1，没有用到哪条关系
+        assert_eq!(bytes, want);
+        assert_eq!(decode(&bytes), Ok(p));
+        for cut in 0..bytes.len() {
+            assert!(decode(&bytes[..cut]).is_err(), "{cut}");
+        }
+        // 理由表是空的、契约里也没有关系：同一个程序的另一种写法，不收。
+        let mut none = bytes[..bytes.len() - 4].to_vec();
+        *none.last_mut().unwrap() = 0;
+        assert!(decode(&none).unwrap_err().msg.contains("至少要有一条理由"), "{:?}", decode(&none));
+        // 标成版本 0：多出来的读不通。
+        let mut old = bytes.clone();
+        old[4] = 0;
+        assert!(decode(&old).is_err());
+        // 不认识的理由。
+        let mut odd = bytes.clone();
+        let at = odd.len() - 3;
+        odd[at] = 5;
+        assert!(decode(&odd).unwrap_err().msg.contains("不认识的理由"));
+
+        // 每一种理由、带乘数的、契约里写了关系的：写出去读回来是同一个程序。
+        let mut p = with_contract();
+        p.locals.push(Local { name: String::new(), ty: Ty::Int, mutable: false });
+        let f = &mut p.funcs[0];
+        (f.locals, f.params) = (2, 2);
+        let c = f.contract.as_mut().unwrap();
+        c.needs.push(Need::Any);
+        c.relations.push(Rel { terms: vec![(0, 1), (1, -1)], result: 0, constant: 1, at: At::default() });
+        c.promises.push(Rel { terms: vec![(1, -2)], result: 1, constant: i64::MIN, at: At::default() });
+        assert_eq!(p.version(), 3);
+        assert_eq!(decode(&encode(&p).unwrap()), Ok(p.clone()));
+        for (k, what) in [What::Upper, What::Lower, What::Span, What::Requires(0), What::Ensures(300)].into_iter().enumerate() {
+            p.proofs.push(Proof { node: k as u32, what, mu: 1 + k as u64, terms: vec![(0, 1), (7, u64::MAX)] });
+        }
+        let bytes = encode(&p).unwrap();
+        assert_eq!(decode(&bytes), Ok(p.clone()));
+        for cut in 0..bytes.len() {
+            assert!(decode(&bytes[..cut]).is_err(), "{cut}");
+        }
+        // 去掉关系和理由，还是原来的版本 2，一个字节不差。
+        let c = p.funcs[0].contract.as_mut().unwrap();
+        c.relations.clear();
+        c.promises.clear();
+        p.proofs.clear();
+        assert_eq!(p.version(), 2);
     }
 
     #[test]

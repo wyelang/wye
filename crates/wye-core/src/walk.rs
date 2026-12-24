@@ -3,12 +3,26 @@
 //! 顺序是“先里后外、先左后右”：一个调用的参数先于这个调用本身，前一句先于后一句——也就是程序执行时的先后。
 //! 后面几层“看一看程序里调用了什么”都用它，免得每一层自己写一遍递归、漏掉某个角落。
 
+use std::collections::HashMap;
+
 use crate::ir::{Block, Expr, ExprKind, Iter, Program, Stmt};
 
 /// 对程序里的每个表达式调用一次 `f`：先是各个函数里的，再是程序体里的。
 pub fn exprs<'a>(program: &'a Program, f: &mut dyn FnMut(&'a Expr)) {
     program.funcs.iter().for_each(|func| block(&func.body, f));
     block(&program.body, f);
+}
+
+/// 每个表达式在 [`exprs`] 里排第几个（从 0 数起）。理由（[`Program::proofs`]）就是按这个编号指到表达式上的。
+///
+/// 表达式是按它在内存里的位置认的：这张表只在 `program` 不动的时候有用。
+pub fn numbering(program: &Program) -> HashMap<*const Expr, u32> {
+    let mut out = HashMap::new();
+    exprs(program, &mut |e| {
+        let n = out.len() as u32;
+        out.insert(std::ptr::from_ref(e), n);
+    });
+    out
 }
 
 /// 只走这一段代码（调用到的函数不跟进去）。

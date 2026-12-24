@@ -1,0 +1,3 @@
+// 期望 2:38 这一条里没有提到任何名字
+fn f(a: Int, b: Int) -> Int requires a - a <= b - b { a + b }
+check t() -> Finding total { if f(1, 2) == 1 { } Finding::pass() }

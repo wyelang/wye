@@ -1,0 +1,60 @@
+// 旧格式做不了：要取出两个数字，算它们隔了多远。
+// 检查 /etc/sysctl.conf：本机往外连的时候随手取用的端口范围（net.ipv4.ip_local_port_range）。
+// 下限低于 1024，会和要特权才能监听的服务端口撞上；范围里不到 4096 个端口，连接一多就没有端口可用。
+// 同一项设置写了几遍的，算最后一遍；没写就是系统默认的，不查。
+//
+// 程序里对这两个数只说了三句话：下限不小于 1，上限不超过 65535，上限不比下限小。
+// 没有把它们各自限在两头之间——各看各的范围，下限可以大到任何数、上限可以小到任何数，
+// `hi - lo` 是算不出范围的。检查器自己从这三句话里找出理由：差不小于 0、不超过 65534。
+// 理由跟着程序包走，节点上的几丁照着再核对一遍；它不用相信检查器，也不用自己去找。
+check local_port_range() -> Finding
+    reads  "/etc/sysctl.conf"
+    budget steps 3_000_000, bytes 64K
+    total
+{
+    let Ok(text) = fs::read("/etc/sysctl.conf", max: 64K) else {
+        return Finding::skipped("读不到 /etc/sysctl.conf");
+    };
+    let mut value = "";
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with("#") || line.starts_with(";") {
+            continue;
+        }
+        let Some((name, rest)) = line.split_once("=") else {
+            continue;
+        };
+        if name.trim() == "net.ipv4.ip_local_port_range" {
+            value = rest.trim();
+        }
+    }
+    if value.is_empty() {
+        return Finding::skipped("没有设置本机端口范围，用的是系统默认的");
+    }
+    // 两个数字之间隔着空格或者 Tab。
+    let cut = if value.contains("\t") {
+        value.split_once("\t")
+    } else {
+        value.split_once(" ")
+    };
+    let Some((first, second)) = cut else {
+        return Finding::hit("本机端口范围写得不对：要两个数字");
+    };
+    let Some(lo) = first.trim().parse_int() else {
+        return Finding::hit("本机端口范围写得不对：要两个数字");
+    };
+    let Some(hi) = second.trim().parse_int() else {
+        return Finding::hit("本机端口范围写得不对：要两个数字");
+    };
+    if lo < 1 || hi > 65535 || hi < lo {
+        return Finding::hit("本机端口范围写得不对：上限比下限小，或者超出了 1 到 65535");
+    }
+    if lo < 1024 {
+        return Finding::hit("本机端口范围的下限低于 1024，会和服务端口撞上");
+    }
+    let count = hi - lo + 1;
+    if count < 4096 {
+        return Finding::hit("本机端口范围里不到 4096 个端口");
+    }
+    Finding::pass()
+}

@@ -52,6 +52,8 @@ struct Helper {
     params: Vec<T>,
     ret: T,
     called: bool,
+    /// 契约里写了两个参数之间的关系的话，是第几个和第几个：调用的时候多半照着给。
+    tied: Option<(usize, usize)>,
 }
 
 /// 能进出函数、能由探针交出来的类型，和它们的写法。
@@ -60,9 +62,11 @@ const DATA: [(T, &str); 7] = [(T::Int, "Int"), (T::Bool, "Bool"), (T::Str, "Str"
 pub const FILES: [&str; 3] = ["/etc/a", "/etc/b", "/etc/c"];
 pub const DIR: &str = "/etc/d/";
 
-/// 造一个程序。保证语法、类型、权限都对；预算那一层可能会拒（算术可能溢出、圈数没有上界）。
+/// 造一个程序。保证语法、类型、权限都对；预算那一层可能会拒（算术可能溢出、圈数没有上界、契约里的关系守不住）。
 pub struct Gen {
     rng: Rng,
+    /// 正在造的函数保证了结果和参数的关系的话，多半守得住的几种交法。
+    answers: Vec<String>,
     /// 造的是探针的话，它交出来的是什么。
     probe: Option<T>,
     /// 已经造好的函数：后面的代码可以调用它们。
@@ -102,6 +106,17 @@ impl Gen {
 
     fn has(&self, ty: T) -> bool {
         self.vars.iter().any(|v| v.ty == ty)
+    }
+
+    /// 一个不会变、范围也不离谱的整数变量：拿它能写出“这两个数差多少”。
+    fn steady(&mut self) -> Option<String> {
+        let found: Vec<usize> = (0..self.vars.len()).filter(|i| self.vars[*i].ty == T::Int && !self.vars[*i].mutable && !self.vars[*i].wild).collect();
+        if found.is_empty() {
+            return None;
+        }
+        let v = &mut self.vars[found[self.rng.below(found.len())]];
+        v.used = true;
+        Some(v.name.clone())
     }
 
     fn text(&mut self) -> String {
@@ -195,7 +210,28 @@ impl Gen {
     fn invoke(&mut self, k: usize, depth: u32) -> String {
         self.helpers[k].called = true;
         let (name, params) = (self.helpers[k].name.clone(), self.helpers[k].params.clone());
-        let args: Vec<String> = params.iter().map(|ty| self.expr(*ty, depth)).collect();
+        // 契约里写了两个参数的关系：多半给两个看得出关系的（同一个变量和它加上一点），少数随便给。
+        let mut tied: Vec<(usize, String)> = Vec::new();
+        if let Some((a, b)) = self.helpers[k].tied {
+            if self.rng.chance(75) {
+                let more = self.rng.pick(&["0", "1", "3", "5", "50"]);
+                let steady = if self.rng.chance(80) { self.steady() } else { None };
+                tied = match steady {
+                    Some(v) => vec![(b, format!("({v} + {more})")), (a, v)],
+                    None => {
+                        let (x, y) = [("1", "7"), ("0", "0"), ("2", "3"), ("7", "1")][self.rng.below(4)];
+                        vec![(a, x.into()), (b, y.into())]
+                    }
+                };
+            }
+        }
+        let mut args = Vec::new();
+        for (i, ty) in params.iter().enumerate() {
+            args.push(match tied.iter().find(|t| t.0 == i) {
+                Some((_, given)) => given.clone(),
+                None => self.expr(*ty, depth),
+            });
+        }
         format!("{name}({})", args.join(", "))
     }
 
@@ -213,8 +249,10 @@ impl Gen {
             // 每个参数：名字，类型，类型的写法（带着 max），是不是什么数都可能。
             let mut params: Vec<(String, T, String, bool)> = Vec::new();
             let mut requires: Vec<String> = Vec::new();
-            for _ in 0..self.rng.below(4) {
-                let (v, (ty, text)) = (self.fresh(), DATA[self.rng.below(DATA.len())]);
+            // 有的带契约的函数头两个参数一定是整数：它们之间才写得出关系。
+            let pair = contracted && self.rng.chance(40);
+            for i in 0..if pair { 2 + self.rng.below(2) } else { self.rng.below(4) } {
+                let (v, (ty, text)) = (self.fresh(), DATA[if pair && i < 2 { 0 } else { self.rng.below(DATA.len()) }]);
                 let (mut text, mut wild) = (text.to_string(), false);
                 if contracted && matches!(ty, T::Str | T::OptStr | T::OptPair | T::Pair) {
                     text = format!("{text} max {}", self.rng.pick(&["1M", "1M", "1M", "4K", "4K", "4K", "2000", "2000", "200", "65", "1"]));
@@ -230,12 +268,26 @@ impl Gen {
                 }
                 params.push((v, ty, text, wild));
             }
+            // 两个整数参数之间的关系，结果和参数之间的关系：只看各自的范围是核对不了的。
+            let ints: Vec<usize> = (0..params.len()).filter(|i| params[*i].1 == T::Int).collect();
+            let tied = (contracted && ints.len() >= 2 && self.rng.chance(60)).then(|| (ints[0], ints[1]));
+            if let Some((a, b)) = tied {
+                let form = self.rng.pick(&["A <= B", "A <= B", "A < B", "A + 3 <= B", "A <= B && B - A <= 50", "A == B", "2 * A <= B + B", "A - B < 1"]);
+                requires.push(form.replace('A', &params[a].0).replace('B', &params[b].0));
+            }
             let mut contract = if requires.is_empty() { String::new() } else { format!(" requires {}", requires.join(" && ")) };
-            if contracted && ret == T::Int && self.rng.chance(50) {
+            let mut answers = Vec::new();
+            if contracted && ret == T::Int && !ints.is_empty() && self.rng.chance(45) {
+                let (a, b) = (params[ints[0]].0.clone(), params[*ints.last().unwrap()].0.clone());
+                let form = self.rng.pick(&["result >= A", "result == A", "result >= A && result <= A + 10", "result - A <= 5 && A <= result", "result >= A && result <= B", "A <= result && result <= 1000000000000", "result <= B"]);
+                contract += &format!(" ensures {}", form.replace('A', &a).replace('B', &b));
+                answers = vec![a.clone(), a.clone(), b.clone(), format!("({a} + 1)"), format!("if {a} < {b} {{ {a} }} else {{ {b} }}"), format!("({a} + ({b} - {a}))")];
+            } else if contracted && ret == T::Int && self.rng.chance(50) {
                 contract += self.rng.pick(&[" ensures result >= -1000000000000 && result <= 1000000000000", " ensures result >= -1000000000000 && result <= 1000000000000", " ensures result >= -1000000000000 && result <= 1000000000000", " ensures -70000 < result && result < 70000", " ensures result >= 0 && result <= 100", " ensures result <= 5000"]);
             }
             // 函数体里只看得到参数；和探针一样，最后交出一个值，`return` 也交这种值。
             self.probe = Some(ret);
+            self.answers = answers;
             params.iter().for_each(|(v, ty, _, wild)| self.declare(v, *ty, false, *wild));
             let mut body = String::new();
             for _ in 0..self.rng.below(4) {
@@ -244,9 +296,10 @@ impl Gen {
             let last = self.finding();
             body += &self.close(0);
             self.probe = None;
+            self.answers.clear();
             let list: Vec<String> = params.iter().map(|(v, _, text, _)| format!("{v}: {text}")).collect();
             out.push(format!("fn f{k}({}) -> {ret_text}{contract} {{ {body}{last} }} ", list.join(", ")));
-            self.helpers.push(Helper { name: format!("f{k}"), params: params.iter().map(|p| p.1).collect(), ret, called: false });
+            self.helpers.push(Helper { name: format!("f{k}"), params: params.iter().map(|p| p.1).collect(), ret, called: false, tied });
         }
         out
     }
@@ -285,6 +338,9 @@ impl Gen {
 
     /// 最后要交出来的东西。
     fn finding(&mut self) -> String {
+        if !self.answers.is_empty() && self.rng.chance(85) {
+            return self.answers[self.rng.below(self.answers.len())].clone();
+        }
         if let Some(ty) = self.probe {
             return self.expr(ty, 2);
         }
@@ -328,7 +384,14 @@ impl Gen {
     fn stmt(&mut self, depth: u32) -> String {
         const TYPES: [T; 10] = [T::Int, T::Int, T::Bool, T::Str, T::Str, T::Lines, T::OptStr, T::Pair, T::OptPair, T::OptInt];
         let d = depth.saturating_sub(1);
-        match self.rng.below(if depth == 0 { 4 } else { 19 }) {
+        match self.rng.below(if depth == 0 { 4 } else { 21 }) {
+            19 => self.related(d),
+            20 => {
+                // 从一个数走到它加上一点：两头的范围可以很宽，圈数只有那一点。
+                let Some(lo) = self.steady() else { return String::new() };
+                let (v, more) = (self.fresh(), self.rng.pick(&["0", "1", "5", "33"]));
+                self.looped(&v, T::Int, &format!("{lo}..({lo} + {more})"), d)
+            }
             0 | 1 => {
                 let ty = TYPES[self.rng.below(TYPES.len())];
                 let (e, v) = (self.expr(ty, 3), self.fresh());
@@ -402,7 +465,7 @@ impl Gen {
                     }
                     _ => {
                         let c = self.fresh();
-                        self.looped_over(&[(&v, T::Str), (&c, T::Content)], &e, d)
+                        self.looped_over(&[(&v, T::Str), (&c, T::Content)], &e, d, false)
                     }
                 }
             }
@@ -430,13 +493,53 @@ impl Gen {
         }
     }
 
-    fn looped(&mut self, v: &str, item: T, over: &str, depth: u32) -> String {
-        self.looped_over(&[(v, item)], over, depth)
+    /// 两个从文字里来的数：各自的范围很宽（有时根本没有），彼此却差不了多少。
+    /// 后面拿它们走循环、算差：只看各自的范围算不出来，得靠“这个不比那个大多少”。
+    fn related(&mut self, depth: u32) -> String {
+        let (ea, eb) = (self.expr(T::OptInt, 2), self.expr(T::OptInt, 2));
+        let (a, b) = (self.fresh(), self.fresh());
+        let mut out = format!("let Some({a}) = {ea} else {{ {} }}; let Some({b}) = {eb} else {{ {} }}; ", self.leave(), self.leave());
+        // 多数限在十亿以内；有的宽到两个一减就可能溢出；少数不限。
+        let most = ["", "6000000000000000000", "6000000000000000000", "1000000000", "1000000000", "1000000000", "1000000000", "70000"][self.rng.below(8)];
+        let wild = most.is_empty() || most.starts_with('6');
+        if !most.is_empty() {
+            out += &format!("if {a} < -{most} || {a} > {most} {{ {} }} ", self.leave());
+        }
+        let k = self.rng.pick(&["0", "1", "20", "64", "1000"]);
+        out += &match self.rng.below(8) {
+            0..=2 => format!("if {b} < {a} || {b} > {a} + {k} {{ {} }} ", self.leave()),
+            3 => format!("if {a} > {b} {{ {} }} if {b} >= {a} + {k} + 1 {{ {} }} ", self.leave(), self.leave()),
+            4 => format!("if {b} < {a} {{ {} }} if {b} - {k} > {a} {{ {} }} ", self.leave(), self.leave()),
+            5 => format!("if !({a} <= {b} && {b} <= {k} + {a}) {{ {} }} ", self.leave()),
+            6 => format!("if {a} != {b} {{ {} }} ", self.leave()),
+            // 只说了一头：差多少是不知道的。
+            _ => format!("if {b} < {a} {{ {} }} ", self.leave()),
+        };
+        self.declare(&a, T::Int, false, wild);
+        self.declare(&b, T::Int, false, true);
+        let v = self.fresh();
+        out + &match self.rng.below(6) {
+            0 | 1 => self.looped_over(&[(&v, T::Int)], &format!("{a}..{b}"), depth, true),
+            2 => {
+                self.declare(&v, T::Int, false, false);
+                format!("let {v} = {b} - {a}; ")
+            }
+            3 => self.looped(&v, T::Int, &format!("0..({b} - {a})"), depth),
+            4 => {
+                self.declare(&v, T::Int, false, false);
+                format!("let {v} = {a} - {b} + 7; ")
+            }
+            _ => String::new(),
+        }
     }
 
-    fn looped_over(&mut self, vars: &[(&str, T)], over: &str, depth: u32) -> String {
+    fn looped(&mut self, v: &str, item: T, over: &str, depth: u32) -> String {
+        self.looped_over(&[(v, item)], over, depth, false)
+    }
+
+    fn looped_over(&mut self, vars: &[(&str, T)], over: &str, depth: u32, wild: bool) -> String {
         let mark = self.vars.len();
-        vars.iter().for_each(|(v, item)| self.declare(v, *item, false, false));
+        vars.iter().for_each(|(v, item)| self.declare(v, *item, false, wild));
         let names: Vec<&str> = vars.iter().map(|(v, _)| *v).collect();
         let v = if let [one] = names[..] { one.to_string() } else { format!("({})", names.join(", ")) };
         self.loops += 1;
@@ -448,7 +551,7 @@ impl Gen {
     }
 
     fn new(seed: u64) -> Gen {
-        let mut g = Gen { probe: None, helpers: Vec::new(), rng: Rng(seed | 1), vars: Vec::new(), count: 0, loops: 0, reads: [false; 3], stats: [false; 3], dir: false, ports: false, procs: false };
+        let mut g = Gen { probe: None, answers: Vec::new(), helpers: Vec::new(), rng: Rng(seed | 1), vars: Vec::new(), count: 0, loops: 0, reads: [false; 3], stats: [false; 3], dir: false, ports: false, procs: false };
         (0..20).for_each(|_| _ = g.rng.below(2));
         g
     }

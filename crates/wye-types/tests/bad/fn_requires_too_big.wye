@@ -1,0 +1,3 @@
+// 期望 2:38 这一条里的数太大了
+fn f(a: Int, b: Int) -> Int requires a * 9223372036854775807 * 4 <= b { a + b }
+check t() -> Finding total { if f(1, 2) == 1 { } Finding::pass() }

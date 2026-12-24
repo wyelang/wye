@@ -29,6 +29,7 @@
 //! ```
 
 mod bounds;
+mod proof;
 mod cover;
 mod perms;
 pub mod stack;

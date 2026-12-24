@@ -14,11 +14,14 @@ use deep::{deepest, shape, SHAPES};
 fn everything(text: &str) -> Result<usize, Diag> {
     let file = wye_syntax::parser::parse_on_this_stack(text)?;
     let mut printed = dump::file(&file).pretty(100).len();
-    let core = wye_types::check::check_on_this_stack(&file)?;
+    let mut core = wye_types::check::check_on_this_stack(&file)?;
     let tree = wye_core::print::program(&core);
     printed += tree.pretty(100).len() + tree.compact().len();
     let card = wye_perms::check_on_this_stack(&core)?;
     printed += card.text().len() + card.line().len();
+    // 找理由的那一遍也在这条栈上；找到的印出来。
+    wye_bounds::prove_on_this_stack(&mut core);
+    printed += wye_core::print::program(&core).compact().len();
     let bounds = wye_bounds::check_on_this_stack(&core)?;
     printed += wye_bounds::card(&card, &bounds).len() + wye_bounds::line(&card, &bounds).len() + bounds.steps() as usize;
     let copy = core.clone();
@@ -52,8 +55,8 @@ fn callers_with_a_small_stack_are_fine() {
         let mut passed = 0;
         for text in &texts {
             let file = wye_syntax::parse(text).expect("parse");
-            let Ok(core) = wye_types::check(&file) else { continue };
-            if wye_types::check_source(text).is_ok() && wye_perms::check(&core).is_ok() && wye_perms::check_source(text, None).is_ok() && wye_bounds::check(&core).is_ok() && wye_bounds::check_source(text, None).is_ok() {
+            let Ok(mut core) = wye_types::check(&file) else { continue };
+            if wye_types::check_source(text).is_ok() && wye_perms::check(&core).is_ok() && wye_perms::check_source(text, None).is_ok() && wye_bounds::prove(&mut core).is_ok() && wye_bounds::check(&core).is_ok() && wye_bounds::check_source(text, None).is_ok() {
                 passed += 1;
             }
         }

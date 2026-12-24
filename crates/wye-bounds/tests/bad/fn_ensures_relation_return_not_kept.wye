@@ -1,0 +1,16 @@
+// 期望 7:16 保证 lo <= result，这里交出来的值看不出满足这一条
+fn at_least(n: Int, lo: Int) -> Int
+    ensures result >= lo
+{
+    if n < lo {
+        // 写反了：该交出 lo。
+        return n;
+    }
+    n
+}
+check t() -> Finding budget steps 1_000 total {
+    if at_least(3, 5) == 5 {
+        return Finding::hit("有");
+    }
+    Finding::pass()
+}

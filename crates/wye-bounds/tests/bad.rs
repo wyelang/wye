@@ -26,7 +26,9 @@ fn every_bad_case_is_rejected_at_the_right_place() {
         let (want_pos, want_text) = (parts.next().unwrap(), parts.next().unwrap_or("").trim());
         // 这些用例考的是这一层：前三层必须是通的。
         let src = Source::new(text);
-        let (program, _) = wye_perms::check_source(text, None).unwrap_or_else(|d| panic!("{name} 应该通过语法、类型和权限检查：\n{}", d.render(&src, name)));
+        let (mut program, _) = wye_perms::check_source(text, None).unwrap_or_else(|d| panic!("{name} 应该通过语法、类型和权限检查：\n{}", d.render(&src, name)));
+        // 只看范围算不出来的地方，先找一遍别的理由（`check_source` 也是这么走的）：找了还是不行，才是这一层该拒的。
+        wye_bounds::prove(&mut program).unwrap();
         match wye_bounds::check(&program) {
             Ok(bounds) => wrong.push(format!("{name}: 应该被拒，却通过了（最坏 {} 步）", bounds.steps())),
             Err(diag) => {

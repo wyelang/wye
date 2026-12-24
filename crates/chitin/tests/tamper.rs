@@ -4,7 +4,7 @@ use std::path::Path;
 
 use chitin::{admit, check, Layer};
 use wye_core::cost::MAX_INPUT;
-use wye_core::ir::{Block, Expr, ExprKind, FnContract, Grant, Iter, Need, Pat, Program, Promise, Stmt};
+use wye_core::ir::{Block, Expr, ExprKind, FnContract, Grant, Iter, Need, Pat, Program, Promise, Proof, Rel, Stmt, What};
 use wye_core::pack;
 use wye_core::stdlib::Func;
 use wye_core::ty::Ty;
@@ -408,6 +408,128 @@ fn damaging_a_function_contract_is_refused() {
     assert!(pack::encode(&q).unwrap().starts_with(b"WYE\0\x01"));
     let bare = check(q).unwrap();
     assert_eq!((bare.steps(), bare.bytes()), (ok.steps(), ok.bytes()));
+}
+
+/// 程序带着的理由不是可信的：拿掉、改动、挪地方、多带一条，都拒。说的是同一回事的另一种写法照样放行。
+#[test]
+fn damaging_a_proof_is_refused() {
+    let (_, p) = examples().into_iter().find(|(name, _)| name.starts_with("16_")).unwrap();
+    // 只有一条：`hi - lo` 不小于 0。到那里记下的关系依次是 lo >= 1、hi <= 65535、hi >= lo、lo >= 1024，用的是第三条。
+    assert_eq!(p.proofs.iter().map(|q| (q.what, q.mu, q.terms.clone())).collect::<Vec<_>>(), [(What::Lower, 1, vec![(2, 1)])]);
+    let ok = check(p.clone()).unwrap();
+    // 带着理由的程序是版本 3 的包；理由在包里，读出来一条不差。
+    let package = pack::encode(&p).unwrap();
+    assert!(package.starts_with(b"WYE\0\x03"));
+    assert_eq!(pack::decode(&package).unwrap().proofs, p.proofs);
+
+    let with = |edit: &dyn Fn(&mut Vec<Proof>)| {
+        let mut q = p.clone();
+        edit(&mut q.proofs);
+        check(q)
+    };
+    let refused = |what: &str, edit: &dyn Fn(&mut Vec<Proof>), why: &str| {
+        let refusal = with(edit).expect_err(what);
+        assert!(refusal.layer == Layer::Bounds && refusal.msg.contains(why), "{what}: {refusal}");
+    };
+    // 没有理由，或者理由说明不了：那个减法可能溢出。
+    refused("拿掉", &|q| q.clear(), "");
+    refused("不用任何关系", &|q| q[0].terms.clear(), "");
+    refused("换一条关系", &|q| q[0].terms[0].0 = 0, "");
+    refused("说成是上界", &|q| q[0].what = What::Upper, "");
+    refused("说成是圈数", &|q| q[0].what = What::Span, "");
+    refused("挪到后一个表达式上", &|q| q[0].node += 1, "");
+    refused("挪到前一个表达式上", &|q| q[0].node -= 1, "");
+    // 写得不成样子。
+    refused("式子的乘数是 0", &|q| q[0].mu = 0, "乘数是 0");
+    refused("关系的乘数是 0", &|q| q[0].terms[0].1 = 0, "乘数是 0");
+    refused("用到还没有的关系", &|q| q[0].terms[0].0 = 4, "还不知道的关系");
+    refused("同一条关系用两回", &|q| q[0].terms.push((2, 1)), "没有按先后排");
+    refused("重复的", &|q| q.push(q[0].clone()), "没有按先后排，或者有重复的");
+    refused("指到程序外面", &|q| q.push(Proof { node: u32::MAX, ..q[0].clone() }), "不在程序里");
+    // 多带一条没有人查的。
+    refused("多带一条", &|q| q.push(Proof { what: What::Requires(0), ..q[0].clone() }), "没有用上");
+    refused("多带一条在别处", &|q| q.insert(0, Proof { node: 0, ..q[0].clone() }), "");
+    // 两边同乘一个数，说的是同一回事：放行，上界一步不差。
+    let doubled = with(&|q| (q[0].mu, q[0].terms[0].1) = (2, 2)).unwrap();
+    assert_eq!((doubled.steps(), doubled.bytes()), (ok.steps(), ok.bytes()));
+    // 乘数给大了，说明的是一个松一些的下界（不小于 -65534）：它是对的，也够用，所以同样放行。
+    let looser = with(&|q| q[0].terms[0].1 = 2).unwrap();
+    assert_eq!((looser.steps(), looser.bytes()), (ok.steps(), ok.bytes()));
+    // 改过的包也一样：理由表在包的最后，最后一个字节是那个乘数。改成 2 还是那条松一些的理由；改成 0 就不成样子了。
+    let mut damaged = package.clone();
+    *damaged.last_mut().unwrap() = 2;
+    assert_eq!(admit(&damaged).unwrap().steps(), ok.steps());
+    *damaged.last_mut().unwrap() = 0;
+    assert!(admit(&damaged).is_err());
+    // 把理由从包里整个去掉的办法是重新打一个不带理由的包：那是版本 0，几丁拒在那个减法上。
+    let mut bare = p.clone();
+    bare.proofs.clear();
+    let bare = pack::encode(&bare).unwrap();
+    assert!(bare.starts_with(b"WYE\0\0"));
+    assert_eq!(admit(&bare).unwrap_err().layer, Layer::Bounds);
+}
+
+/// 契约里写的关系也是程序的一部分：写得不成样子的在类型那一层拒，守不住的在预算那一层拒。
+#[test]
+fn damaging_a_relation_in_a_contract_is_refused() {
+    let text = "fn between(n: Int, lo: Int, hi: Int) -> Int requires lo <= hi ensures result >= lo && result <= hi { if n < lo { return lo; } if n > hi { return hi; } n }
+                check t() -> Finding budget steps 100 total { if between(7, 1, 9) == 7 { } Finding::pass() }";
+    let (p, _, _) = wye_bounds::check_source(text, None).unwrap();
+    let c = p.funcs[0].contract.clone().unwrap();
+    let shape = |rels: &[Rel]| rels.iter().map(|r| (r.terms.clone(), r.result, r.constant)).collect::<Vec<_>>();
+    assert_eq!((c.needs.clone(), c.ensures), (vec![Need::Any; 3], None));
+    assert_eq!(shape(&c.relations), [(vec![(1, 1), (2, -1)], 0, 0)]);
+    assert_eq!(shape(&c.promises), [(vec![(1, 1)], -1, 0), (vec![(2, -1)], 1, 0)]);
+    // 三处交出值，每处两条保证。
+    assert_eq!(p.proofs.len(), 6);
+    assert!(pack::encode(&p).unwrap().starts_with(b"WYE\0\x03"));
+    let ok = check(p.clone()).unwrap();
+
+    let with = |edit: &dyn Fn(&mut FnContract)| {
+        let mut q = p.clone();
+        edit(q.funcs[0].contract.as_mut().unwrap());
+        check(q)
+    };
+    let refused = |what: &str, edit: &dyn Fn(&mut FnContract), layer: Layer, why: &str| {
+        let refusal = with(edit).expect_err(what);
+        assert!(refusal.layer == layer && refusal.msg.contains(why), "{what}: {refusal}");
+    };
+    // 写得不成样子。
+    let odd = "有一条关系不成样子";
+    refused("参数没有按先后排", &|c| c.relations[0].terms.reverse(), Layer::Types, odd);
+    refused("同一个参数出现两次", &|c| c.relations[0].terms[0].0 = 2, Layer::Types, odd);
+    refused("系数是 0", &|c| c.relations[0].terms[1].1 = 0, Layer::Types, odd);
+    refused("没有这个参数", &|c| c.relations[0].terms[1].0 = 3, Layer::Types, odd);
+    refused("要求里提到结果", &|c| c.relations[0].result = 1, Layer::Types, odd);
+    refused("要求里只提一个参数", &|c| _ = c.relations[0].terms.pop(), Layer::Types, odd);
+    refused("保证里没提结果", &|c| c.promises[0].result = 0, Layer::Types, odd);
+    refused("保证里没提参数", &|c| c.promises[1].terms.clear(), Layer::Types, odd);
+    refused("关系太多", &|c| c.relations = vec![c.relations[0].clone(); 17], Layer::Types, "关系太多");
+    // 守不住的：要求比调用的地方给的严；保证比函数交出来的严；要求松了，函数里靠它说明的保证就说明不了了。
+    refused("要求严了：给的是 1 和 9", &|c| c.relations[0].constant = 9, Layer::Bounds, "不满足它要求的关系");
+    refused("保证严了", &|c| c.promises[0].constant = 1, Layer::Bounds, "不满足它保证的关系");
+    refused("要求松了", &|c| c.relations[0].constant = -5, Layer::Bounds, "不满足它保证的关系");
+    // 少一条保证：说明它的那几条理由就没有人查了。
+    refused("少一条保证", &|c| _ = c.promises.pop(), Layer::Bounds, "没有用上");
+    // 要求严一点、给的参数还满足（1 + 8 <= 9）：是另一个守规矩的程序。
+    let stricter = with(&|c| c.relations[0].constant = 8).unwrap();
+    assert_eq!(stricter.steps(), ok.steps());
+
+    // 提到的参数不是整数。
+    let text = "fn pick(s: Str max 10, a: Int, b: Int) -> Int requires a <= b { if s.is_empty() { a } else { b } }
+                check t() -> Finding budget steps 100 total { if pick(\"x\", 1, 2) == 0 { } Finding::pass() }";
+    let (mut q, _, _) = wye_bounds::check_source(text, None).unwrap();
+    assert!(check(q.clone()).is_ok());
+    q.funcs[0].contract.as_mut().unwrap().relations[0].terms[0].0 = 0;
+    let refusal = check(q).expect_err("文字参数");
+    assert!(refusal.layer == Layer::Types && refusal.msg.contains(odd), "{refusal}");
+    // 交出来的不是整数，却保证了关系。
+    let text = "fn same(a: Int, b: Int) -> Bool requires a <= b { a == b }
+                check t() -> Finding budget steps 100 total { if same(1, 2) { } Finding::pass() }";
+    let (mut q, _, _) = wye_bounds::check_source(text, None).unwrap();
+    q.funcs[0].contract.as_mut().unwrap().promises.push(Rel { terms: vec![(0, 1)], result: -1, constant: 0, at: Default::default() });
+    let refusal = check(q).expect_err("不是整数的结果");
+    assert!(refusal.layer == Layer::Types && refusal.msg.contains("对结果的保证不成样子"), "{refusal}");
 }
 
 /// 预算少一步、少一个字节、不写、去掉 `total`，读取的上限改大：一个都不放行。正好够的放行。

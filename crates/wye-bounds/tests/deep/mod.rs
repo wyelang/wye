@@ -1,4 +1,4 @@
-//! 嵌套到上限的程序，22 种写法。前端和几丁、解释器的栈测试共用。
+//! 嵌套到上限的程序，23 种写法。前端和几丁、解释器的栈测试共用。
 
 const PASS: &str = "Finding::pass()";
 
@@ -46,13 +46,19 @@ pub fn shape(name: &str, n: usize) -> String {
         "narrow" => format!("let a = 1; {}{} {PASS}", "if a > 0 { ".repeat(n), "}".repeat(n)),
         // 一行包一层：语法上不深，类型却一直深到上限（64 层）。顺着类型往里走的递归都在这里量。
         "lets" => format!("let a0 = 1; {}match a{n} {{ _ => {PASS} }}", (1..=n).map(|i| format!("let a{i} = Some(a{}); ", i - 1)).collect::<String>()),
+        // 两个数之间的关系藏在一层套一层的“非”后面：记关系的时候要钻进去，找理由、核对理由的时候要用到它。
+        // “非”要是偶数个，条件才还是原来的意思。
+        "rel" => format!(
+            "let Some(a) = \"7\".parse_int() else {{ return {PASS}; }}; let Some(b) = \"9\".parse_int() else {{ return {PASS}; }}; if a < 0 || a > 9 {{ return {PASS}; }} if {}(b < a || b > a + 9) {{ return {PASS}; }} for _ in a..b {{ }} {PASS}",
+            "!".repeat(n - n % 2)
+        ),
         other => panic!("{other}"),
     };
     let grants = if name == "call" { "stats \"/etc/shadow\" " } else { "" };
     format!("check t() -> Finding {grants}budget steps 100_000 total {{ {body} }}")
 }
 
-pub const SHAPES: [&str; 22] = ["fn", "contract", "lets", "paren", "block", "not", "chain", "sum", "type", "some", "gap", "tuple", "if", "ifelse", "match", "for", "letelse", "mixed", "call", "lines", "cond", "narrow"];
+pub const SHAPES: [&str; 23] = ["rel", "fn", "contract", "lets", "paren", "block", "not", "chain", "sum", "type", "some", "gap", "tuple", "if", "ifelse", "match", "for", "letelse", "mixed", "call", "lines", "cond", "narrow"];
 
 /// 这种形状最深能写到几层（再深就被“太深了”拒掉）。
 pub fn deepest(name: &str) -> usize {

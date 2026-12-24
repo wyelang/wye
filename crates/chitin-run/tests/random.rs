@@ -3,12 +3,15 @@
 //! - 前端放行的，几丁独立得出同样的结论：同样的最坏步数、同样的字节数；前端说有问题的，几丁也说有问题。
 //! - 真的执行，实际花的步数和读进的字节数不超过算出来的上界；不会走到“不该出现的情况”。
 //!
+//! - 算不出来、要靠变量之间的关系的地方，前端找出理由挂在程序上，几丁照着核对。理由不是可信的：
+//!   把它们随便改一改，两边还得说一样的话；改过以后两边都还放行的，照样跑，照样不许超。
+//!
 //! 程序是照着语法造的源文本，走完整的一条路：解析、类型、权限、预算、打包、几丁、执行。
 //! 想多跑一些：`WYE_RANDOM=200000 cargo test --release -p chitin-run --test random`。
 
 use chitin::Layer;
 use chitin_run::{run_on_this_stack, Finding, Listener, Proc, Sandbox};
-use wye_core::ir::Limit;
+use wye_core::ir::{Limit, Program, Proof, What};
 use wye_core::pack;
 
 mod gen;
@@ -69,6 +72,15 @@ struct Tally {
     refused_with_contracts: u32,
     refused: u32,
     discarded: u32,
+    /// 放行的里面，带着理由的；契约里写了关系的；被拒的里面带着理由的（找到了一些，还是不够）。
+    with_proofs: u32,
+    with_relations: u32,
+    refused_with_proofs: u32,
+    refused_with_relations: u32,
+    /// 把理由改坏：改了多少回；两边都还放行的（跑了）；两边都拒的。
+    tampered: u32,
+    tampered_still_fine: u32,
+    tampered_refused: u32,
     /// 上界太大、没有真的去跑的。
     too_long: u32,
     runs: u32,
@@ -83,6 +95,104 @@ struct Tally {
 
 /// 上界超过这么多步的不跑：没开优化时一秒大约只有几千万步。
 const MOST_STEPS: u64 = if cfg!(debug_assertions) { 3_000_000 } else { 200_000_000 };
+
+/// 把程序带着的理由随便改一处。改出来的多半不成立，有的连样子都不对。
+fn tamper(program: &mut Program, rng: &mut Rng) {
+    let proofs = &mut program.proofs;
+    let i = rng.below(proofs.len());
+    let what = |rng: &mut Rng| [What::Upper, What::Lower, What::Span, What::Requires(rng.below(3) as u32), What::Ensures(rng.below(3) as u32)][rng.below(5)];
+    match rng.below(14) {
+        0 | 1 => _ = proofs.remove(i),
+        2 => proofs[i].mu = [0, 1, 2, 3, u64::MAX][rng.below(5)],
+        // 两边同乘一个数：说的是同一回事。
+        3 => {
+            let by = [2, 3, 1 << 40][rng.below(3)];
+            proofs[i].mu = proofs[i].mu.saturating_mul(by);
+            proofs[i].terms.iter_mut().for_each(|t| t.1 = t.1.saturating_mul(by));
+        }
+        4 | 5 if !proofs[i].terms.is_empty() => {
+            let j = rng.below(proofs[i].terms.len());
+            let t = &mut proofs[i].terms[j];
+            match rng.below(6) {
+                0 => t.1 = t.1.wrapping_add(1),
+                1 => t.1 = t.1.wrapping_sub(1),
+                2 => t.1 = u64::MAX,
+                3 => t.0 = t.0.wrapping_add(1),
+                4 => t.0 = t.0.saturating_sub(1),
+                _ => _ = proofs[i].terms.remove(j),
+            }
+        }
+        6 => proofs[i].terms.push((rng.below(12) as u32, 1 + rng.below(3) as u64)),
+        7 => proofs[i].terms.insert(0, (rng.below(4) as u32, 1)),
+        8 => proofs[i].terms.clear(),
+        9 => proofs[i].what = what(rng),
+        10 => proofs[i].node = if rng.chance(50) { proofs[i].node.wrapping_add(1) } else { proofs[i].node.saturating_sub(1) },
+        // 往别处再挂一条。
+        11 | 12 => {
+            let mut extra: Proof = proofs[i].clone();
+            extra.node = if rng.chance(30) { u32::MAX } else { rng.below(extra.node as usize * 2 + 8) as u32 };
+            extra.what = what(rng);
+            let at = proofs.iter().position(|p| (p.node, p.what) >= (extra.node, extra.what)).unwrap_or(proofs.len());
+            proofs.insert(if rng.chance(90) { at } else { 0 }, extra);
+        }
+        _ => {
+            let j = rng.below(proofs.len());
+            proofs.swap(i, j)
+        }
+    }
+}
+
+/// 理由被改过的程序：前端和几丁各自核对，说的得是一回事；两边都还放行的，跑一遍，不许超、不许走到不该出现的情况。
+fn tampered(program: &Program, seed: u64, tally: &mut Tally, text: &str) {
+    let mut rng = Rng(seed.wrapping_mul(0xd6e8_feb8_6659_fd93) | 1);
+    let at = Default::default();
+    for _ in 0..4 {
+        let mut changed = program.clone();
+        (0..1 + rng.below(2)).for_each(|_| {
+            if !changed.proofs.is_empty() {
+                tamper(&mut changed, &mut rng)
+            }
+        });
+        if changed.proofs == program.proofs {
+            continue;
+        }
+        tally.tampered += 1;
+        changed.contract.steps = Some(Limit { value: u64::MAX, at });
+        changed.contract.bytes = Some(Limit { value: u64::MAX, at });
+        let shown = || format!("{text}
+原来的理由：{:?}
+改成了：{:?}", program.proofs, changed.proofs);
+        let front = wye_bounds::measure_on_this_stack(&changed);
+        let back = chitin::check_on_this_stack(changed.clone());
+        let (worst, admitted) = match (front, back) {
+            (Ok(worst), Ok(admitted)) => (worst, admitted),
+            (Err(_), Err(refusal)) => {
+                assert_eq!(refusal.layer, Layer::Bounds, "{refusal}
+{}", shown());
+                tally.tampered_refused += 1;
+                continue;
+            }
+            (Ok(worst), Err(refusal)) => panic!("理由改过以后，前端放行（{} 步），几丁拒了：{refusal}
+{}", worst.steps, shown()),
+            (Err(d), Ok(admitted)) => panic!("理由改过以后，前端拒了（{}），几丁放行（{} 步）
+{}", d.msg, admitted.steps(), shown()),
+        };
+        assert_eq!((admitted.steps(), admitted.bytes()), (worst.steps, worst.bytes), "{}", shown());
+        tally.tampered_still_fine += 1;
+        if worst.steps > MOST_STEPS {
+            continue;
+        }
+        changed.contract.steps = Some(Limit { value: worst.steps, at });
+        changed.contract.bytes = Some(Limit { value: worst.bytes, at });
+        let admitted = chitin::check_on_this_stack(changed.clone()).unwrap();
+        let system = sandbox(&mut rng);
+        let ran = run_on_this_stack(&admitted, &system);
+        assert!(ran.outcome.is_ok(), "理由改过以后还放行，跑起来却停了：{:?}，花了 {} 步，上界 {}
+{}
+{system:?}", ran.outcome, ran.steps, worst.steps, shown());
+        assert!(ran.steps <= worst.steps && ran.bytes <= worst.bytes, "{}", shown());
+    }
+}
 
 fn round(seed: u64, tally: &mut Tally) {
     let text = Gen::program(seed);
@@ -99,6 +209,10 @@ fn round(seed: u64, tally: &mut Tally) {
 
     let at = Default::default();
     let contracted = program.funcs.iter().any(|f| f.contract.is_some());
+    let related = program.funcs.iter().any(|f| f.contract.as_ref().is_some_and(|c| c.relational()));
+    // 只看范围算不出来的地方，找一找有没有别的理由。找到的挂在程序上，后面两边都照着它核对。
+    wye_bounds::prove_on_this_stack(&mut program);
+    let proved = !program.proofs.is_empty();
     let measured = wye_bounds::measure_on_this_stack(&program);
     let Ok(worst) = measured else {
         // 前端说可能溢出、圈数没有上界：不管预算给多少，几丁也得拒。
@@ -108,6 +222,8 @@ fn round(seed: u64, tally: &mut Tally) {
         assert_eq!(refusal.layer, Layer::Bounds, "{refusal}\n{text}");
         tally.refused += 1;
         tally.refused_with_contracts += u32::from(contracted);
+        tally.refused_with_proofs += u32::from(proved);
+        tally.refused_with_relations += u32::from(related);
         return;
     };
     program.contract.steps = Some(Limit { value: worst.steps, at });
@@ -117,9 +233,15 @@ fn round(seed: u64, tally: &mut Tally) {
     let package = pack::encode(&program).unwrap();
     let admitted = chitin::admit_on_this_stack(&package).unwrap_or_else(|e| panic!("前端放行了，几丁没有：{e}\n{text}"));
     assert_eq!((admitted.steps(), admitted.bytes()), (worst.steps, worst.bytes), "{text}");
+    assert_eq!(admitted.program().proofs, program.proofs, "{text}");
     program.contract.steps = Some(Limit { value: worst.steps - 1, at });
-    assert!(chitin::check_on_this_stack(program).is_err(), "{text}");
+    assert!(chitin::check_on_this_stack(program.clone()).is_err(), "{text}");
     tally.admitted += 1;
+    tally.with_proofs += u32::from(!program.proofs.is_empty());
+    tally.with_relations += u32::from(related);
+    if !program.proofs.is_empty() {
+        tampered(&program, seed, tally, &text);
+    }
     tally.with_functions += u32::from(!admitted.program().funcs.is_empty());
     tally.with_contracts += u32::from(contracted);
     assert_eq!(admitted.program().funcs.iter().any(|f| f.contract.is_some()), contracted, "{text}");
@@ -162,6 +284,7 @@ fn moved(seed: u64, tally: &mut [u32; 4]) {
     let compile = |typed: Result<wye_core::ir::Program, wye_syntax::Diag>| -> Result<chitin::Admitted, &'static str> {
         let mut program = typed.map_err(|_| "类型")?;
         wye_perms::check_on_this_stack(&program).map_err(|_| "权限")?;
+        wye_bounds::prove_on_this_stack(&mut program);
         let worst = wye_bounds::measure_on_this_stack(&program).map_err(|_| "预算")?;
         program.contract.steps = Some(Limit { value: worst.steps, at });
         program.contract.bytes = Some(Limit { value: worst.bytes, at });
@@ -243,10 +366,14 @@ fn front_end_chitin_and_the_real_run_agree() {
     let (admitted, refused) = (sum(|t| t.admitted), sum(|t| t.refused));
     let closest = tallies.iter().map(|t| t.closest).fold(0.0, f64::max);
     println!("带契约的函数：放行的里面 {} 个有，拒绝的里面 {} 个有", sum(|t| t.with_contracts), sum(|t| t.refused_with_contracts));
+    println!("靠关系算出来的：放行的里面 {} 个带着理由（{} 个的契约里写了关系），拒绝的里面 {} 个带着理由（{} 个的契约里写了关系）", sum(|t| t.with_proofs), sum(|t| t.with_relations), sum(|t| t.refused_with_proofs), sum(|t| t.refused_with_relations));
+    println!("把理由改坏 {} 回：两边都拒 {} 回，两边都还放行 {} 回", sum(|t| t.tampered), sum(|t| t.tampered_refused), sum(|t| t.tampered_still_fine));
     println!("放行 {admitted}（其中 {} 个带函数，{} 个太长没跑），拒绝 {refused}，造坏了 {}；执行 {} 次：没发现 {}，命中 {}，查不了 {}；正好花到上界 {} 次，最接近的到了 {:.1}%", sum(|t| t.with_functions), sum(|t| t.too_long), sum(|t| t.discarded), sum(|t| t.runs), sum(|t| t.pass), sum(|t| t.hit), sum(|t| t.skipped), sum(|t| t.exact), closest * 100.0);
     // 造出来的程序不能一边倒，不然等于没测。
     assert!(admitted as u64 * 3 > count && refused as u64 * 50 > count, "{admitted} {refused}");
     assert!(sum(|t| t.with_functions) as u64 * 5 > count, "带函数的太少");
     assert!(sum(|t| t.with_contracts) as u64 * 20 > count && sum(|t| t.refused_with_contracts) as u64 * 50 > count, "带契约的太少");
+    assert!(sum(|t| t.with_proofs) as u64 * 30 > count && sum(|t| t.with_relations) as u64 * 60 > count, "带理由的太少");
+    assert!(sum(|t| t.tampered_refused) > 0 && sum(|t| t.tampered_still_fine) > 0, "改坏的理由没有测到两头");
     assert!(sum(|t| t.pass) > 0 && sum(|t| t.hit) > 0 && sum(|t| t.skipped) > 0 && sum(|t| t.exact) > 0);
 }

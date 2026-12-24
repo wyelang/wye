@@ -15,11 +15,13 @@ fn the_deepest_programs_are_checked_and_run_in_a_quarter_of_the_stack() {
     let mut ran = 0;
     for name in SHAPES {
         let text = shape(name, deepest(name));
-        let Ok(program) = wye_types::check_source(&text) else {
+        let Ok(mut program) = wye_types::check_source(&text) else {
             // 只有这一个是故意写错的（漏了情况的 match）。
             assert_eq!(name, "gap");
             continue;
         };
+        // 要靠变量之间的关系的那一种：理由是前端找的，跟着程序进包。
+        wye_bounds::prove(&mut program).unwrap();
         let steps = with_stack(STACK / 4, move || -> Result<u64, String> {
             let package = pack::encode(&program).ok_or("装不进程序包")?;
             drop(program);

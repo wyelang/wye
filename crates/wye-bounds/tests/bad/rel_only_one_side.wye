@@ -1,0 +1,28 @@
+// 期望 22:18 不知道它到多大的数为止
+check t() -> Finding
+    reads "/etc/x"
+    budget steps 100_000, bytes 1K
+    total
+{
+    let Ok(text) = fs::read("/etc/x", max: 1K) else {
+        return Finding::skipped("读不了");
+    };
+    let Some((a, b)) = text.split_once(" ") else {
+        return Finding::skipped("格式不对");
+    };
+    let Some(lo) = a.trim().parse_int() else {
+        return Finding::skipped("不是数字");
+    };
+    let Some(hi) = b.trim().parse_int() else {
+        return Finding::skipped("不是数字");
+    };
+    if lo < 0 || lo > 1000 || hi < lo {
+        return Finding::skipped("不合适");
+    }
+    for i in lo..hi {
+        if i == 5 {
+            return Finding::hit("有");
+        }
+    }
+    Finding::pass()
+}

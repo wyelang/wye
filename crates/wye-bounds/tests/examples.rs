@@ -1,4 +1,4 @@
-//! `wye/examples/*.wye`：15 个样例四层都过，预算是按算出来的最坏情况写的，少给一步都过不了。
+//! `wye/examples/*.wye`：16 个样例四层都过，预算是按算出来的最坏情况写的，少给一步都过不了。
 
 use std::path::{Path, PathBuf};
 
@@ -29,7 +29,7 @@ fn sample_policy() -> Policy {
 /// 每个样例最坏要多少步、读进多少字节。价目表或者算法一变，这张表就会对不上：
 /// 那时要回头看的是 `wye_core::cost` 和 README 4.3，不是把新数字抄进来了事。
 /// 01、07、10 这三个数是对着价目表用手算过的（算式在 `rules.rs` 里同样写法的测试旁边）；其余的是钉在这里防止悄悄变化。
-const WORST: [(&str, u64, u64); 15] = [
+const WORST: [(&str, u64, u64); 16] = [
     ("01_file_exists.wye", 69, 0),
     ("02_file_contains.wye", 8_280, 256 << 10),
     ("03_file_lacks.wye", 8_285, 256 << 10),
@@ -45,18 +45,21 @@ const WORST: [(&str, u64, u64); 15] = [
     ("13_ssh_root_login_effective.wye", 9_056_602, 128 << 10),
     ("14_tmp_mount_options.wye", 6_690_890, 16 << 10),
     ("15_password_warn_age.wye", 8_274_707, 32 << 10),
+    ("16_local_port_range.wye", 2_792_670, 64 << 10),
 ];
 
 #[test]
 fn every_example_has_a_worst_case_and_a_budget_that_covers_it() {
     let all = examples();
-    assert_eq!(all.len(), 15);
+    assert_eq!(all.len(), 16);
     let policy = sample_policy();
     for ((name, text), (want_name, steps, bytes)) in all.iter().zip(WORST) {
         assert_eq!(name, want_name);
         let (program, card, bounds) = check_source(text, Some(&policy)).unwrap_or_else(|d| panic!("{}", d.render(&Source::new(text), name)));
         assert_eq!((bounds.steps(), bounds.bytes()), (steps, bytes), "{name}");
         assert_eq!(measure(&program), Ok(Measured { steps, bytes }), "{name}");
+        // 只有最后一个样例要靠变量之间的关系：它带着一条理由。别的一条都不带——原来算得出来的，现在照原样算。
+        assert_eq!(program.proofs.len(), usize::from(name.starts_with("16_")), "{name}");
         // 预算够用，但不是随手写个大数：不到最坏情况的一倍半。
         assert!(bounds.budget_steps() >= steps && bounds.budget_steps() < steps + steps / 2, "{name}: 最坏 {steps} 步，预算 {}", bounds.budget_steps());
         // 读文件的样例写了 bytes，而且正好是读取上限的总和；不读文件的没写。
@@ -99,7 +102,8 @@ fn the_published_sample_has_this_card() {
 #[test]
 fn any_budget_below_the_worst_case_is_caught() {
     for (name, text) in examples() {
-        let program = wye_types::check_source(&text).unwrap();
+        let mut program = wye_types::check_source(&text).unwrap();
+        wye_bounds::prove(&mut program).unwrap();
         let bounds = check(&program).unwrap_or_else(|d| panic!("{name}: {}", d.msg));
         let at = program.at;
         let mut tried = 0;
@@ -157,11 +161,13 @@ fn mangled_input_is_rejected_not_crashed_on() {
                 let variants = [text[..i].to_string(), format!("{}{}", &text[..i], &text[next..]), format!("{}{}{}", &text[..i], swaps[n % swaps.len()], &text[next..])];
                 for v in variants {
                     tried += 1;
-                    let Ok(program) = wye_types::check_source(&v) else { continue };
+                    let Ok(mut program) = wye_types::check_source(&v) else { continue };
                     if wye_perms::check_on_this_stack(&program).is_err() {
                         continue;
                     }
                     reached += 1;
+                    // 找理由的那一遍吃的也是这些改坏的程序：同样只能是找到或者找不到，不能崩。
+                    wye_bounds::prove_on_this_stack(&mut program);
                     // 不看契约也算得出来的，和契约比完还是那个数。
                     let measured = wye_bounds::measure_on_this_stack(&program);
                     match wye_bounds::check_on_this_stack(&program) {

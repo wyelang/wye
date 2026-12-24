@@ -29,6 +29,7 @@ fn admit_typed(text: &str, typed: Result<wye_core::ir::Program, wye_syntax::Diag
         Err(d) => panic!("{}\n{text}", d.msg),
     };
     let at = Default::default();
+    wye_bounds::prove(&mut program).unwrap();
     let Ok(worst) = wye_bounds::measure(&program) else {
         program.contract.steps = Some(Limit { value: u64::MAX, at });
         chitin::check(program).expect_err(text);

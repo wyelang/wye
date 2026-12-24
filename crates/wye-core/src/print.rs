@@ -30,11 +30,36 @@ pub fn program(p: &Program) -> S {
                 Need::Max(max) => S::list("max", [S::atom(max.to_string())]),
             });
             let ensures = c.ensures.map(|p| S::list("ensures", [S::atom(p.lo.to_string()), S::atom(p.hi.to_string())]));
-            S::list("contract", [S::list("needs", needs)].into_iter().chain(ensures))
+            // 关系印成“各项加起来 ≤ 0”：参数是 p0、p1……，结果是 result。
+            let rel = |r: &Rel| {
+                let terms = r.terms.iter().map(|(i, c)| S::list(&format!("p{i}"), [S::atom(c.to_string())]));
+                let result = (r.result != 0).then(|| S::list("result", [S::atom(r.result.to_string())]));
+                S::list("<=0", terms.chain(result).chain([S::atom(r.constant.to_string())]))
+            };
+            let relations = (!c.relations.is_empty()).then(|| S::list("requires", c.relations.iter().map(rel)));
+            let promises = (!c.promises.is_empty()).then(|| S::list("promises", c.promises.iter().map(rel)));
+            S::list("contract", [S::list("needs", needs)].into_iter().chain(ensures).chain(relations).chain(promises))
         });
         S::list("fn", [S::atom(format!("#{k}")), S::atom(&f.name), S::list("params", params), ty(&f.ret)].into_iter().chain(contract).chain([block(&f.body)]))
     });
-    S::list("core", [S::atom(p.version().to_string()), head, contract(&p.contract), S::list("locals", locals)].into_iter().chain(funcs).chain([block(&p.body)]))
+    // 理由：说的是第几个表达式、是什么，然后是 mu 和（第几条关系，乘数）。
+    let proofs = (!p.proofs.is_empty()).then(|| {
+        S::list(
+            "proofs",
+            p.proofs.iter().map(|proof| {
+                let what = match proof.what {
+                    What::Upper => "upper".to_string(),
+                    What::Lower => "lower".to_string(),
+                    What::Span => "span".to_string(),
+                    What::Requires(k) => format!("requires-{k}"),
+                    What::Ensures(k) => format!("ensures-{k}"),
+                };
+                let terms = proof.terms.iter().map(|(fact, by)| S::list(&format!("k{fact}"), [S::atom(by.to_string())]));
+                S::list(&format!("@{}", proof.node), [S::atom(what), S::atom(proof.mu.to_string())].into_iter().chain(terms))
+            }),
+        )
+    });
+    S::list("core", [S::atom(p.version().to_string()), head, contract(&p.contract), S::list("locals", locals)].into_iter().chain(funcs).chain([block(&p.body)]).chain(proofs))
 }
 
 fn contract(c: &Contract) -> S {

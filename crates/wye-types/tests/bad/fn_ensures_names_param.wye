@@ -1,3 +1,3 @@
-// 期望 2:29 ensures 里只能提 result
+// 期望 2:29 ensures 的每一条都要提到 result（函数交出来的值），这一条只提了 `n`
 fn f(n: Int) -> Int ensures n >= 0 { n }
 check t() -> Finding total { if f(1) == 1 { } Finding::pass() }

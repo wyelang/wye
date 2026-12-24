@@ -1,0 +1,13 @@
+// 期望 6:5 保证 n + 1 <= result，这里交出来的值看不出满足这一条
+fn above(n: Int) -> Int
+    requires n >= 0 && n <= 100
+    ensures result > n
+{
+    n
+}
+check t() -> Finding budget steps 1_000 total {
+    if above(3) == 4 {
+        return Finding::hit("有");
+    }
+    Finding::pass()
+}

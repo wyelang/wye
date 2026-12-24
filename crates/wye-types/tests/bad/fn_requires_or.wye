@@ -1,3 +1,3 @@
-// 期望 2:30 requires 里现在只能写“名字和数字比大小”
+// 期望 2:30 requires 里只能写名字、数字拼成的式子比大小
 fn f(n: Int) -> Int requires n < 0 || n > 9 { n }
 check t() -> Finding total { if f(1) == 1 { } Finding::pass() }

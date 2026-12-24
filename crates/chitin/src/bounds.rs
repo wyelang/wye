@@ -10,12 +10,19 @@
 //!
 //! 带契约的函数先单独走一遍（[`Once`]）：参数只当作契约里写的那样——整数在要求的范围里，文字不超过写明的长度。
 //! 走到调用它的地方，核对这一次给的参数确实是那样，然后直接用那一遍的结果，不再进函数体。
+//!
+//! 范围说不清的地方（`hi - lo` 会不会是负的），程序可以带着理由来，见 `proof.rs`。这里一边走一边自己记变量之间的关系，
+//! 碰到挂着理由的地方，照理由把记下的关系加起来，算出来的范围和原来的取重叠的部分。理由只核对，不找。
 
 use wye_core::cost::{GRAIN, MAX_FILES, MAX_FILE_NAME, MAX_LISTENERS, MAX_MODE, MAX_NAME, MAX_PID, MAX_PORT, MAX_PROCS, SYSTEM};
-use wye_core::ir::{BinOp, Block, Expr, ExprKind, FnContract, Function, Iter, LocalId, Need, Pat, Program, Stmt, UnOp};
+use std::collections::HashSet;
+
+use wye_core::ir::{BinOp, Block, Expr, ExprKind, FnContract, Function, Iter, LocalId, Need, Pat, Program, Proof, Rel, Stmt, UnOp, What};
 use wye_core::stdlib::{Field, Func, Variant};
 use wye_core::ty::Ty;
 use wye_core::walk;
+
+use crate::proof::{self, Form, Notes};
 
 type R<T> = Result<T, String>;
 
@@ -59,18 +66,20 @@ fn worst(p: &Program) -> R<(u128, u128)> {
         }
         _ => {}
     });
-    let once = once(p)?;
+    let notes = Notes::read(p)?;
+    let once = once(p, &notes)?;
     // 可变整数的范围：先什么都不假设，预跑三遍，一遍比一遍窄。每一遍的结论单独都成立。
     let mut spans = vec![Span::ANY; p.locals.len()];
     for _ in 0..3 {
-        let mut run = Run::new(p, longest, spans, false, &once);
+        let mut run = Run::new(p, longest, spans, false, &once, &notes);
         run.params()?;
         run.block(&p.body)?;
         spans = run.spans();
     }
-    let mut run = Run::new(p, longest, spans, true, &once);
+    let mut run = Run::new(p, longest, spans, true, &once, &notes);
     run.params()?;
     let (_, mut bill) = run.block(&p.body)?;
+    notes.all_used()?;
     let left: Vec<LocalId> = bill.by_len.iter().map(|(v, _)| *v).collect();
     run.settle(&left, &mut bill);
     if bill.flat == u128::MAX || run.bytes == u128::MAX {
@@ -90,7 +99,7 @@ struct Once {
 }
 
 /// 带契约的函数各自单独走一遍，排在前面的先走（后面的会调用它们）。不带契约的那几项是 `None`。
-fn once(p: &Program) -> R<Vec<Option<Once>>> {
+fn once(p: &Program, notes: &Notes) -> R<Vec<Option<Once>>> {
     let mut done: Vec<Option<Once>> = Vec::new();
     // 每个函数里，连同它调用下去的，写着的最长的一段文字。
     let mut written: Vec<u64> = Vec::new();
@@ -111,11 +120,11 @@ fn once(p: &Program) -> R<Vec<Option<Once>>> {
         let longest = c.needs.iter().fold(most, |m, need| if let Need::Max(max) = need { m.max(*max) } else { m });
         let mut spans = vec![Span::ANY; p.locals.len()];
         for _ in 0..3 {
-            let mut run = Run::new(p, longest, spans, false, &done);
+            let mut run = Run::new(p, longest, spans, false, &done, notes);
             run.alone(k, f, c)?;
             spans = run.spans();
         }
-        let summary = Run::new(p, longest, spans, true, &done).alone(k, f, c)?;
+        let summary = Run::new(p, longest, spans, true, &done, notes).alone(k, f, c)?;
         done.push(Some(summary));
     }
     Ok(done)
@@ -316,12 +325,212 @@ struct Run<'a> {
     returned: Vec<Val>,
     /// 带契约的函数单独走过的结果。
     once: &'a [Option<Once>],
+    /// 程序带来的理由。
+    notes: &'a Notes<'a>,
+    /// 走到这里记下的关系，每一条是“式子 ≤ 0”。出了记下它的那一段代码就扔掉。
+    known: Vec<Form>,
+    /// 现在走的这个函数体（或者程序体）是从第几条关系开始记的。理由里说的第几条，从这里数。
+    frame: usize,
+    /// 单独走的是哪个函数；它交出来的值是哪几个表达式（只有契约里对结果有保证的才记）。
+    alone: Option<usize>,
+    results: HashSet<*const Expr>,
+}
+
+/// 理由说的范围（`None` 是那一头没有说）和算出来的范围取重叠的部分。不重叠，说明这里走不到：留着算出来的。
+fn narrow((lo, hi): (i128, i128), said: (Option<i128>, Option<i128>)) -> (i128, i128) {
+    let (low, high) = (said.0.map_or(lo, |l| l.max(lo)), said.1.map_or(hi, |h| h.min(hi)));
+    if low <= high {
+        (low, high)
+    } else {
+        (lo, hi)
+    }
+}
+
+/// 函数交出来的值是哪几个表达式：函数体的最后一个值，每个 `return` 带的值；是 if、match、块的话，是它们各条路的最后一个值。
+fn results(f: &Function) -> HashSet<*const Expr> {
+    fn last(b: &Block, into: &mut HashSet<*const Expr>) {
+        if let Some(e) = &b.tail {
+            ends(e, into);
+        }
+    }
+    fn ends(e: &Expr, into: &mut HashSet<*const Expr>) {
+        match &e.kind {
+            ExprKind::Block(b) => last(b, into),
+            ExprKind::If(_, then, other) => {
+                last(then, into);
+                other.iter().for_each(|o| ends(o, into));
+            }
+            ExprKind::Match(_, arms) => arms.iter().for_each(|a| ends(&a.body, into)),
+            ExprKind::Return(_) | ExprKind::Break | ExprKind::Continue => {}
+            _ => {
+                into.insert(std::ptr::from_ref(e));
+            }
+        }
+    }
+    let mut into = HashSet::new();
+    last(&f.body, &mut into);
+    walk::exprs_in(&f.body, &mut |e| {
+        if let ExprKind::Return(value) = &e.kind {
+            ends(value, &mut into);
+        }
+    });
+    into
 }
 
 impl<'a> Run<'a> {
-    fn new(program: &'a Program, longest: u64, spans: Vec<Span>, strict: bool, once: &'a [Option<Once>]) -> Run<'a> {
+    fn new(program: &'a Program, longest: u64, spans: Vec<Span>, strict: bool, once: &'a [Option<Once>], notes: &'a Notes<'a>) -> Run<'a> {
         let n = program.locals.len();
-        Run { program, longest, spans, strict, vals: vec![None; n], len: vec![0; n], sources: Vec::new(), set: vec![None; n], pushed: vec![(0, 0); n], undo: Vec::new(), times: 1, bytes: 0, starts: program.starts().unwrap_or_default(), returned: Vec::new(), once }
+        Run { program, longest, spans, strict, vals: vec![None; n], len: vec![0; n], sources: Vec::new(), set: vec![None; n], pushed: vec![(0, 0); n], undo: Vec::new(), times: 1, bytes: 0, starts: program.starts().unwrap_or_default(), returned: Vec::new(), once, notes, known: Vec::new(), frame: 0, alone: None, results: HashSet::new() }
+    }
+
+    // ── 关系和理由 ────────────────────────────────────────
+
+    /// 一个变量现在的范围。只有不可变的整数有；别的当作什么都可能。
+    fn span_now(&self, id: LocalId) -> (i64, i64) {
+        match self.vals.get(id as usize) {
+            Some(Some(Val::Int(Span(lo, hi)))) => (*lo, *hi),
+            _ => (i64::MIN, i64::MAX),
+        }
+    }
+
+    /// 记一条关系。没算出来的、里面没有变量的不记。
+    fn note(&mut self, fact: Option<Form>) {
+        self.known.extend(fact.filter(|f| !f.parts.is_empty()));
+    }
+
+    /// 条件成立（或不成立）时，里面的比较各是一条关系。`&&`、`||`、`!` 的拆法和 [`Run::facts`] 相同。
+    fn learn(&mut self, cond: &Expr, truth: bool) {
+        match &cond.kind {
+            ExprKind::Unary(UnOp::Not, inner) => self.learn(inner, !truth),
+            ExprKind::Binary(op @ (BinOp::And | BinOp::Or), a, b) if truth == (*op == BinOp::And) => {
+                self.learn(a, truth);
+                self.learn(b, truth);
+            }
+            ExprKind::Binary(op, a, b) => {
+                // 成立的是哪一种：左边小（不然是右边小）；带不带等号。整数里 a < b 就是 a + 1 <= b。
+                let (left_small, or_equal) = match (op, truth) {
+                    (BinOp::Lt, true) | (BinOp::Ge, false) => (true, false),
+                    (BinOp::Le, true) | (BinOp::Gt, false) => (true, true),
+                    (BinOp::Gt, true) | (BinOp::Le, false) => (false, false),
+                    (BinOp::Ge, true) | (BinOp::Lt, false) => (false, true),
+                    (BinOp::Eq, true) | (BinOp::Ne, false) => {
+                        // 相等：两个方向各一条。
+                        let (Some(x), Some(y)) = (proof::form(self.program, a), proof::form(self.program, b)) else { return };
+                        let Some(gap) = x.add(&y, -1) else { return };
+                        self.note(gap.scaled(1));
+                        self.note(gap.scaled(-1));
+                        return;
+                    }
+                    _ => return,
+                };
+                let (Some(x), Some(y)) = (proof::form(self.program, a), proof::form(self.program, b)) else { return };
+                let Some(gap) = x.add(&y, -1) else { return };
+                let gap = gap.scaled(if left_small { 1 } else { -1 });
+                self.note(gap.and_then(|g| g.moved(if or_equal { 0 } else { 1 })));
+            }
+            _ => {}
+        }
+    }
+
+    /// `let x = 式子`：x 等于这个式子。式子是对带契约的函数的调用时，记的是契约里对结果的那几条保证。
+    fn define(&mut self, id: LocalId, init: &Expr) -> R<()> {
+        let l = self.local(id)?;
+        if l.mutable || l.ty != Ty::Int {
+            return Ok(());
+        }
+        let x = Form::variable(id);
+        if let ExprKind::Invoke(k, args) = &init.kind {
+            let contract = self.program.funcs.get(*k as usize).and_then(|f| f.contract.as_ref());
+            for rel in contract.iter().flat_map(|c| &c.promises) {
+                let fact = self.fill(rel, args, Some(&x));
+                self.note(fact);
+            }
+        } else if let Some(value) = proof::form(self.program, init) {
+            self.note(x.add(&value, -1));
+            self.note(value.add(&x, -1));
+        }
+        Ok(())
+    }
+
+    /// 契约里的一条关系，参数换成这一次调用给的式子，结果换成 `result`。
+    fn fill(&self, rel: &Rel, args: &[Expr], result: Option<&Form>) -> Option<Form> {
+        let mut out = Form::number(i128::from(rel.constant));
+        for (i, coef) in &rel.terms {
+            let arg = proof::form(self.program, args.get(*i as usize)?)?;
+            out = out.add(&arg, i128::from(*coef))?;
+        }
+        match rel.result {
+            0 => Some(out),
+            coef => out.add(result?, i128::from(coef)),
+        }
+    }
+
+    /// 契约里的一条关系里说参数的那一半，参数就是函数自己的变量（从 `start` 起）。
+    fn on_params(rel: &Rel, start: LocalId) -> Option<Form> {
+        let mut out = Form::number(i128::from(rel.constant));
+        for (i, coef) in &rel.terms {
+            out = out.add(&Form::variable(start.checked_add(*i)?), i128::from(*coef))?;
+        }
+        Some(out)
+    }
+
+    /// 照 `e` 上说 `what` 的那条理由，`f` 最大是多少。没有这条理由、或者照它算不出数来，是 `None`。
+    fn at_most(&self, e: &Expr, what: What, f: Option<&Form>) -> R<Option<i128>> {
+        let Some(proof) = self.notes.find(e, what, self.strict) else { return Ok(None) };
+        self.by(proof, f)
+    }
+
+    fn by(&self, proof: &Proof, f: Option<&Form>) -> R<Option<i128>> {
+        let Some(f) = f else { return self.refuse("理由挂在一个不是一次式子的地方", None) };
+        match proof::weigh(f, &self.known[self.frame..], proof) {
+            Ok(left) => Ok(proof::most(&left, &|id| self.span_now(id)).map(|top| top.div_euclid(i128::from(proof.mu)))),
+            Err(why) => self.refuse(&why, None),
+        }
+    }
+
+    /// `e` 上的理由说它不小于多少、不超过多少。哪一头没有理由（或者算不出来），那一头就是 `None`。
+    fn said(&self, e: &Expr) -> R<(Option<i128>, Option<i128>)> {
+        let (up, down) = (self.notes.find(e, What::Upper, self.strict), self.notes.find(e, What::Lower, self.strict));
+        if up.is_none() && down.is_none() {
+            return Ok((None, None));
+        }
+        let f = proof::form(self.program, e);
+        let high = match up {
+            Some(proof) => self.by(proof, f.as_ref())?,
+            None => None,
+        };
+        // 下界是“相反数的上界”再取一次相反数。
+        let low = match down {
+            Some(proof) => self.by(proof, f.and_then(|f| f.scaled(-1)).as_ref())?.and_then(i128::checked_neg),
+            None => None,
+        };
+        Ok((low, high))
+    }
+
+    /// `f ≤ 0` 有没有被 `e` 上说 `what` 的理由说明。
+    fn shown(&self, e: &Expr, what: What, f: Option<&Form>) -> R<bool> {
+        Ok(self.notes.on() && self.at_most(e, what, f)?.is_some_and(|top| top <= 0))
+    }
+
+    /// 单独走的函数在这里交出一个值：契约里结果和参数之间的每一条保证，在这里都得成立。
+    fn kept(&self, e: &Expr, v: &Val) -> R<()> {
+        let Some(k) = self.alone else { return Ok(()) };
+        let (Some(f), Some(start)) = (self.program.funcs.get(k), self.starts.get(k).copied()) else { return Ok(()) };
+        let Some(c) = &f.contract else { return Ok(()) };
+        // 不会有值：这条路交不出东西。
+        let Val::Int(Span(lo, hi)) = v else { return Ok(()) };
+        let value = proof::form(self.program, e);
+        for (j, rel) in c.promises.iter().enumerate() {
+            let params = Self::on_params(rel, start);
+            // 只看范围够不够：参数那一半最大多少，加上结果那一项最大多少。
+            let top = params.as_ref().and_then(|f| proof::most(f, &|id| self.span_now(id)));
+            let by_span = top.zip(proof::edge(i128::from(rel.result), (*lo, *hi))).and_then(|(a, b)| a.checked_add(b)).is_some_and(|top| top <= 0);
+            let whole = params.zip(value.as_ref()).and_then(|(f, value)| f.add(value, i128::from(rel.result)));
+            if !self.shown(e, What::Ensures(j as u32), whole.as_ref())? && !by_span {
+                self.refuse("函数交出来的数可能不满足它保证的关系", ())?;
+            }
+        }
+        Ok(())
     }
 
     /// 单独走第 `k` 个函数（它带着契约 `c`）。参数只当作契约里写的那样，别的什么都不假设。
@@ -346,6 +555,15 @@ impl<'a> Run<'a> {
             // 类型就是 Str 的参数从这里起按“它自己的长度”记账，留到调用的地方再换成那一次给的文字。
             self.bind(id, v)?;
         }
+        // 契约里要求的参数之间的关系，函数里是已知的。
+        if self.notes.on() {
+            for rel in &c.relations {
+                self.note(Self::on_params(rel, start));
+            }
+        }
+        if !c.promises.is_empty() {
+            (self.alone, self.results) = (Some(k), results(f));
+        }
         self.returned.push(Val::Void);
         let (tail, mut bill) = self.block(&f.body)?;
         let early = self.returned.pop().unwrap_or(Val::Void);
@@ -365,7 +583,7 @@ impl<'a> Run<'a> {
     }
 
     /// 调用带契约的函数：这一次给的参数要满足它的要求；满足的话，账和交出来的值照它单独走那一遍的结果来。
-    fn by_contract(&self, f: &Function, start: LocalId, c: &FnContract, once: &Once, vals: &[Val]) -> R<(Val, Bill)> {
+    fn by_contract(&self, f: &Function, start: LocalId, c: &FnContract, once: &Once, vals: &[Val], (call, args): (&Expr, &[Expr])) -> R<(Val, Bill)> {
         for (v, need) in vals.iter().zip(&c.needs) {
             let ok = match (need, v) {
                 (Need::Within(lo, hi), Val::Int(Span(a, b))) => lo <= a && b <= hi,
@@ -379,6 +597,24 @@ impl<'a> Run<'a> {
             };
             if !ok {
                 self.refuse("调用带契约的函数时，给的参数可能不满足它的要求", ())?;
+            }
+        }
+        // 参数之间的关系：各个参数的范围就够说明的不用理由；不够的，调用的地方要挂着理由。
+        for (j, rel) in c.relations.iter().enumerate() {
+            let mut top = Some(i128::from(rel.constant));
+            for (i, coef) in &rel.terms {
+                let span = match vals.get(*i as usize) {
+                    Some(Val::Int(Span(lo, hi))) => (*lo, *hi),
+                    // 不会有值，说它是什么都行。
+                    Some(Val::Void) => (0, 0),
+                    _ => (i64::MIN, i64::MAX),
+                };
+                top = top.zip(proof::edge(i128::from(*coef), span)).and_then(|(a, b)| a.checked_add(b));
+            }
+            let by_span = top.is_some_and(|top| top <= 0);
+            let given = self.fill(rel, args, None);
+            if !self.shown(call, What::Requires(j as u32), given.as_ref())? && !by_span {
+                self.refuse("调用带契约的函数时，给的参数可能不满足它要求的关系", ())?;
             }
         }
         let mut bill = Bill::of(once.flat);
@@ -525,7 +761,7 @@ impl<'a> Run<'a> {
     }
 
     fn block(&mut self, b: &Block) -> R<(Val, Bill)> {
-        let (mark, undo) = (self.sources.len(), self.undo.len());
+        let (mark, undo) = (self.sources.len(), self.mark());
         let mut bill = Bill::default();
         for s in &b.stmts {
             bill.pay(STEP);
@@ -559,6 +795,9 @@ impl<'a> Run<'a> {
                     bill.add(self.block(b)?.1);
                 }
                 self.pat(pat, &v)?;
+                if let (true, Pat::Bind(id), None) = (self.notes.on(), pat, else_) {
+                    self.define(*id, init)?;
+                }
                 Ok(bill)
             }
             Stmt::For { pat, iter, body, .. } => self.for_(pat, iter, body),
@@ -597,7 +836,7 @@ impl<'a> Run<'a> {
     }
 
     fn for_(&mut self, pat: &Pat, iter: &Iter, body: &Block) -> R<Bill> {
-        let mark = self.sources.len();
+        let (mark, known) = (self.sources.len(), self.known.len());
         // 最多几圈；切的是哪段文字；循环变量如果就是切出来的那一段，是谁。
         let (mut bill, rounds, whole, piece) = match iter {
             Iter::Range(lo, hi) => {
@@ -605,12 +844,30 @@ impl<'a> Run<'a> {
                 let (h, c) = self.expr(hi)?;
                 bill.add(c);
                 let (Span(from, _), Span(_, to)) = (int(&l)?, int(&h)?);
-                let rounds = if from == i64::MIN || to == i64::MAX {
-                    self.refuse("循环的圈数没有上界", u128::MAX)?
-                } else {
-                    (i128::from(to) - i128::from(from)).max(0) as u128
+                let mut rounds = (from != i64::MIN && to != i64::MAX).then(|| (i128::from(to) - i128::from(from)).max(0) as u128);
+                let (first, end) = if self.notes.on() { (proof::form(self.program, lo), proof::form(self.program, hi)) } else { (None, None) };
+                if self.notes.on() {
+                    // 理由说的是两头相差多少：转的圈数不会比它多。
+                    let apart = end.as_ref().zip(first.as_ref()).and_then(|(end, first)| end.add(first, -1));
+                    if let Some(top) = self.at_most(hi, What::Span, apart.as_ref())? {
+                        let said = top.max(0) as u128;
+                        rounds = Some(rounds.map_or(said, |r| r.min(said)));
+                    }
+                }
+                let rounds = match rounds {
+                    Some(rounds) => rounds,
+                    None => self.refuse("循环的圈数没有上界", u128::MAX)?,
                 };
                 self.pat(pat, &Val::Int(Span(from, to.saturating_sub(1).max(from))))?;
+                // 循环变量不小于开头，比结尾小。
+                if let Pat::Bind(id) = pat {
+                    let l = self.local(*id)?;
+                    if !l.mutable && l.ty == Ty::Int {
+                        let i = Form::variable(*id);
+                        self.note(first.and_then(|first| first.add(&i, -1)));
+                        self.note(end.and_then(|end| i.add(&end, -1)).and_then(|f| f.moved(1)));
+                    }
+                }
                 (bill, rounds, None, None)
             }
             Iter::Each(seq) => {
@@ -651,6 +908,7 @@ impl<'a> Run<'a> {
         self.times = outer.saturating_mul(rounds);
         let round = self.block(body);
         self.times = outer;
+        self.known.truncate(known);
         let mut round = round?.1;
         // 函数在循环里 `return` 出去的那一段，出了循环记在整段文字名下。
         if let (Some(piece), Some(seen)) = (piece, self.returned.last_mut()) {
@@ -710,7 +968,9 @@ impl<'a> Run<'a> {
     }
 
     fn expr(&mut self, e: &Expr) -> R<(Val, Bill)> {
-        let (val, mut bill) = match &e.kind {
+        // 这个式子上挂着的理由说的范围。加减乘算完以后，先和它取重叠，再看装不装得下。
+        let said = if self.notes.on() && e.ty == Ty::Int { self.said(e)? } else { (None, None) };
+        let (mut val, mut bill) = match &e.kind {
             ExprKind::Int(n) => (Val::Int(Span(*n, *n)), Bill::default()),
             ExprKind::Str(s) => (Val::Str(Text { from: None, max: s.len() as u64 }), Bill::default()),
             ExprKind::Bool(_) => (Val::Any, Bill::default()),
@@ -726,7 +986,7 @@ impl<'a> Run<'a> {
                 (v, Bill::default())
             }
             ExprKind::Call(f, args) => self.call(*f, args)?,
-            ExprKind::Invoke(k, args) => self.invoke(*k, args)?,
+            ExprKind::Invoke(k, args) => self.invoke(*k, args, e)?,
             ExprKind::Make(v, args) => {
                 let (mut vals, bill) = self.all(args)?;
                 let mut one = || Box::new(vals.pop().unwrap_or(Val::Void));
@@ -750,10 +1010,10 @@ impl<'a> Run<'a> {
                 let (v, bill) = self.expr(inner)?;
                 let val = match op {
                     UnOp::Not => Val::Any,
-                    UnOp::Neg => Val::Int(match int(&v)? {
-                        Span(i64::MIN, _) => self.refuse(OVERFLOW, Span::ANY)?,
-                        Span(lo, hi) => Span(-hi, -lo),
-                    }),
+                    UnOp::Neg => {
+                        let Span(lo, hi) = int(&v)?;
+                        Val::Int(self.fit(narrow((-i128::from(hi), -i128::from(lo)), said))?)
+                    }
                 };
                 (val, bill)
             }
@@ -770,7 +1030,7 @@ impl<'a> Run<'a> {
                         Val::Any
                     }
                     BinOp::Or | BinOp::And | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => Val::Any,
-                    BinOp::BitOr | BinOp::BitAnd | BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => Val::Int(self.arith(*op, int(&x)?, int(&y)?)?),
+                    BinOp::BitOr | BinOp::BitAnd | BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => Val::Int(self.arith(*op, int(&x)?, int(&y)?, said)?),
                 };
                 (val, bill)
             }
@@ -781,7 +1041,7 @@ impl<'a> Run<'a> {
             ExprKind::Block(b) => self.block(b)?,
             ExprKind::If(cond, then, other) => {
                 let (_, mut bill) = self.expr(cond)?;
-                let undo = self.undo.len();
+                let undo = self.mark();
                 self.assume(cond, true);
                 let (a, x) = self.block(then)?;
                 self.restore(undo);
@@ -801,7 +1061,7 @@ impl<'a> Run<'a> {
                 let (subject, mut bill) = self.expr(subject)?;
                 let (mut out, mut dearest) = (Val::Void, Bill::default());
                 for arm in arms {
-                    let (mark, undo) = (self.sources.len(), self.undo.len());
+                    let (mark, undo) = (self.sources.len(), self.mark());
                     // 每一支的模式和条件都当作试过。
                     let mut tried = Bill::of(pat_cost(&arm.pat));
                     self.pat(&arm.pat, &subject)?;
@@ -829,11 +1089,19 @@ impl<'a> Run<'a> {
             }
         };
         bill.pay(STEP);
+        if let Val::Int(Span(lo, hi)) = &mut val {
+            // 两头都在原来的范围里面，装得下。
+            let (low, high) = narrow((i128::from(*lo), i128::from(*hi)), said);
+            (*lo, *hi) = (low as i64, high as i64);
+        }
+        if self.results.contains(&std::ptr::from_ref(e)) {
+            self.kept(e, &val)?;
+        }
         Ok((val, bill))
     }
 
     /// 调用程序自己定义的函数：拿这一次的参数，把函数体走一遍。
-    fn invoke(&mut self, k: u32, args: &[Expr]) -> R<(Val, Bill)> {
+    fn invoke(&mut self, k: u32, args: &[Expr], call: &Expr) -> R<(Val, Bill)> {
         let (vals, mut bill) = self.all(args)?;
         let (Some(f), Some(start)) = (self.program.funcs.get(k as usize), self.starts.get(k as usize).copied()) else { return Err(format!("没有第 {k} 个函数")) };
         if vals.len() != f.params as usize {
@@ -842,7 +1110,7 @@ impl<'a> Run<'a> {
         if let Some(c) = &f.contract {
             // 带契约的函数排在前面，已经单独走过了。
             let Some(Some(once)) = self.once.get(k as usize) else { return Err(format!("第 {k} 个函数还没有核对过")) };
-            let (val, inside) = self.by_contract(f, start, c, once, &vals)?;
+            let (val, inside) = self.by_contract(f, start, c, once, &vals, (call, args))?;
             bill.add(inside);
             return Ok((val, bill));
         }
@@ -851,8 +1119,12 @@ impl<'a> Run<'a> {
         for (id, v) in (start..).zip(vals) {
             self.bind(id, v)?;
         }
+        // 函数体里的理由是各处调用共用的：它只能用函数体里记下的关系，调用方记的那些在这里不算数。
+        let frame = std::mem::replace(&mut self.frame, self.known.len());
         self.returned.push(Val::Void);
         let (tail, mut inside) = self.block(&f.body)?;
+        self.known.truncate(self.frame);
+        self.frame = frame;
         let early = self.returned.pop().unwrap_or(Val::Void);
         let mut val = join(tail, early)?;
         self.leave(mark, [&mut inside, &mut Bill::default()], &mut val);
@@ -919,8 +1191,16 @@ impl<'a> Run<'a> {
         Ok((val, bill))
     }
 
-    /// 两个范围里的数做一次运算，结果在什么范围里。
-    fn arith(&self, op: BinOp, x: Span, y: Span) -> R<Span> {
+    /// 装得进 64 位的话就是这个范围。
+    fn fit(&self, (lo, hi): (i128, i128)) -> R<Span> {
+        match (i64::try_from(lo), i64::try_from(hi)) {
+            (Ok(lo), Ok(hi)) => Ok(Span(lo, hi)),
+            _ => self.refuse(OVERFLOW, Span::ANY),
+        }
+    }
+
+    /// 两个范围里的数做一次运算，结果在什么范围里。`said` 是这个式子上的理由说的范围。
+    fn arith(&self, op: BinOp, x: Span, y: Span, said: (Option<i128>, Option<i128>)) -> R<Span> {
         let ((a, b), (c, d)) = ((i128::from(x.0), i128::from(x.1)), (i128::from(y.0), i128::from(y.1)));
         // 四个角里最小的和最大的。乘法、除数不变号的除法，极值都在角上。
         let corners = |f: fn(i128, i128) -> i128| {
@@ -950,10 +1230,7 @@ impl<'a> Run<'a> {
             BinOp::BitOr if a >= 0 && c >= 0 => (0, ((b.max(d) + 1) as u128).next_power_of_two() as i128 - 1),
             _ => return Ok(Span::ANY),
         };
-        match (i64::try_from(lo), i64::try_from(hi)) {
-            (Ok(lo), Ok(hi)) => Ok(Span(lo, hi)),
-            _ => self.refuse(OVERFLOW, Span::ANY),
-        }
+        self.fit(narrow((lo, hi), said))
     }
 
     // ── 条件 ──────────────────────────────────────────────
@@ -971,12 +1248,22 @@ impl<'a> Run<'a> {
                 self.undo.push((id, slot.replace(Val::Int(both))));
             }
         }
+        if self.notes.on() {
+            self.learn(cond, truth);
+        }
     }
 
-    fn restore(&mut self, mark: usize) {
-        for (id, old) in self.undo.drain(mark..).rev() {
+    /// 到这里为止收窄过几个变量、记了几条关系。
+    fn mark(&self) -> (usize, usize) {
+        (self.undo.len(), self.known.len())
+    }
+
+    /// 退回到 [`Run::mark`] 的时候：后来收窄的还原，后来记的关系扔掉。
+    fn restore(&mut self, (undo, known): (usize, usize)) {
+        for (id, old) in self.undo.drain(undo..).rev() {
             self.vals[id as usize] = old;
         }
+        self.known.truncate(known);
     }
 
     fn facts(&self, cond: &Expr, truth: bool, out: &mut Vec<(LocalId, Span)>) {

@@ -17,6 +17,7 @@ use wye_core::pack;
 fn compile(contract: &str, body: &str) -> Admitted {
     let text = format!("check t() -> Finding {contract} budget steps 1 total {{ {body} Finding::pass() }}");
     let mut program = wye_types::check_source(&text).unwrap_or_else(|d| panic!("{}：{text}", d.msg));
+    wye_bounds::prove(&mut program).unwrap();
     let worst = wye_bounds::measure(&program).unwrap_or_else(|d| panic!("{}：{text}", d.msg));
     program.contract.steps = Some(Limit { value: worst.steps, at: Default::default() });
     program.contract.bytes = Some(Limit { value: worst.bytes, at: Default::default() });
