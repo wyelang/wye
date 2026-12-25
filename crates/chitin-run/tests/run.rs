@@ -709,6 +709,79 @@ fn an_axiom_is_asked_and_not_believed_blindly() {
         assert!(matches!(call_with(&probe, &[line], &max).0, Err(Stop::Unavailable(why)) if why == "公理 `least` 交出来的值不守它的保证"), "{line}");
     }
     assert!(matches!(call_with(&probe, &["3"], &|_: &str, _: &[Datum]| Some(Datum::Int(i64::MIN))).0, Ok(Datum::Bool(false))));
+
+    // 交出文字的公理（S17）：文字收下来接着用；比它说的长，这一次调用就没有结果。
+    let host = "axiom fn host(url: Str max 64) -> Option<Str> max 8 budget steps 20;
+        probe p(line: Str max 64) -> (Bool, Str) budget steps 40 total { match host(line.trim()) { Some(name) => (name.starts_with(\"db\"), name), None => (false, \"\") } }";
+    let probe = chitin::check(wye_bounds::check_source(host, None).unwrap().0).unwrap();
+    // 外面的代码：`//` 后面到下一个 `/` 之前的那一段。
+    let cut = |_: &str, args: &[Datum]| match args {
+        [Datum::Str(url)] => Some(match url.split_once("//") {
+            Some((_, rest)) => Datum::Some(Box::new(Datum::Str(rest.split('/').next().unwrap_or("").to_string()))),
+            None => Datum::None,
+        }),
+        _ => None,
+    };
+    let pair = |yes: bool, name: &str| Ok(Datum::Tuple(vec![Datum::Bool(yes), Datum::Str(name.into())]));
+    // match 1、调用 1、参数 3（trim、变量、trim 扫的 1 步）、公理 20；Some 那一支：模式 2、元组 1、方法 1、变量 1、文字 1、扫 1 步、变量 1。
+    assert_eq!(call_with(&probe, &[" http://db1/x "], &cut), (pair(true, "db1"), 25 + 8));
+    assert_eq!(call_with(&probe, &["http://web/x"], &cut).0, pair(false, "web"));
+    // None 那一支：两个模式都对过（Some 1、None 1），元组 1、false 1、文字 1。
+    assert_eq!(call_with(&probe, &["db1"], &cut), (pair(false, ""), 25 + 5));
+    // 正好 8 字节的收，9 字节的不收；步数停在公理那里（它说的 20 步已经记上）。
+    assert_eq!(call_with(&probe, &["http://db345678/"], &cut).0, pair(true, "db345678"));
+    match call_with(&probe, &["http://db3456789/"], &cut) {
+        (Err(Stop::Unavailable(why)), 25) => assert_eq!(why, "公理 `host` 交出来的值不守它的保证：里面的文字比它说的最长 8 字节还长"),
+        other => panic!("{other:?}"),
+    }
+    // 交出来的不是说好的那种值：文字当成了数，或者少了一层。
+    for wrong in [Datum::Some(Box::new(Datum::Int(1))), Datum::Str("db".into())] {
+        let got = call_with(&probe, &["x"], &move |_: &str, _: &[Datum]| Some(wrong.clone()));
+        assert!(matches!(got, (Err(Stop::Unavailable(why)), 25) if why == "公理 `host` 交出来的不是它说的 Option<Str>"));
+    }
+    // 不交文字的公理，交了文字也不收。
+    let got = call_with(&chitin::check(wye_bounds::check_source(least, None).unwrap().0).unwrap(), &["3"], &|_: &str, _: &[Datum]| Some(Datum::Str("3".into())));
+    assert!(matches!(got.0, Err(Stop::Unavailable(why)) if why == "公理 `least` 交出来的不是它说的 Int"));
+
+    // 样例 `examples/probes/proxy_pass_line.wye`：公理交出来的那段文字，探针接着比、接着交出去。
+    let text = std::fs::read_to_string(format!("{}/../../examples/probes/proxy_pass_line.wye", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let probe = chitin::check(wye_bounds::check_source(&text, None).unwrap().0).unwrap();
+    assert_eq!(probe.steps(), 624);
+    // 外面的代码：`://` 后面到下一个 `/`、`:` 之前的那一段，前面有 `用户@` 的去掉。
+    let cut = |name: &str, args: &[Datum]| match (name, args) {
+        ("url_host", [Datum::Str(url)]) => Some(match url.split_once("://") {
+            Some((_, rest)) => {
+                let host = rest.split(['/', ':']).next().unwrap_or("");
+                Datum::Some(Box::new(Datum::Str(host.rsplit('@').next().unwrap_or("").to_string())))
+            }
+            None => Datum::None,
+        }),
+        _ => None,
+    };
+    let some = |host: &str| Ok(Datum::Some(Box::new(Datum::Str(host.into()))));
+    for (line, want) in [
+        ("    proxy_pass http://db.example:8080/api/;", some("db.example")),
+        ("proxy_pass https://ops@backend/;  # 后台", some("backend")),
+        ("proxy_pass http://localhost:3000;", Ok(Datum::None)),
+        ("proxy_pass http://LocalHost/;", Ok(Datum::None)),
+        ("proxy_pass http://127.0.0.1:8085/v1/;", Ok(Datum::None)),
+        ("proxy_pass backend;", Ok(Datum::None)),
+        ("proxy_pass http://db.example/", Ok(Datum::None)),
+        ("# proxy_pass http://db.example/;", Ok(Datum::None)),
+        ("", Ok(Datum::None)),
+    ] {
+        let (got, steps) = call_with(&probe, &[line], &cut);
+        assert!(got == want && steps <= 624, "{line}：{got:?}（{steps} 步）");
+    }
+    // 主机名正好 255 字节的收；256 字节的，这一次调用没有结果。
+    for (len, fine) in [(255, true), (256, false)] {
+        let host = "h".repeat(len);
+        let got = call_with(&probe, &[&format!("proxy_pass http://{host}/;")], &cut).0;
+        match fine {
+            true => assert_eq!(got, some(&host)),
+            false => assert!(matches!(got, Err(Stop::Unavailable(why)) if why == "公理 `url_host` 交出来的值不守它的保证：里面的文字比它说的最长 255 字节还长")),
+        }
+    }
 }
 
 #[test]

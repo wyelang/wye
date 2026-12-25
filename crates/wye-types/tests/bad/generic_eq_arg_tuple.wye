@@ -1,0 +1,3 @@
+// 期望 3:38 这里给的是 (Int, Int)
+fn same<T: Eq>(a: T, b: T) -> Bool { a == b }
+check t() -> Finding total { if same((1, 2), (1, 2)) { } Finding::pass() }

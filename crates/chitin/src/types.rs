@@ -175,8 +175,9 @@ impl Cx<'_> {
     /// 第 `k` 个函数是一条公理：函数体在程序外面，这里只有契约。
     ///
     /// 它只能在探针里（节点上没有外面的代码）；一定带着契约，调用的地方照契约来；没有自己的变量、没有函数体；
-    /// 交出来的值里不能有文字（文字是从哪里来的、最长多少，后面几层说不出来）；名字只有一种写法，也不能重名——
-    /// 执行的一方是照名字去找外面那段代码的。
+    /// 交出来的值里有文字的话，最长多少一定写着（后面几层照这个数算，执行的一方照这个数量）；没有文字就不许写；
+    /// 名字只有一种写法，也不能重名——执行的一方是照名字去找外面那段代码的。
+    /// （交出来的得是数据，数组不算：这一条所有的函数都一样，在前面核对过了。）
     fn outside(&self, k: usize) -> R<()> {
         let p = self.program;
         let f = &p.funcs[k];
@@ -193,8 +194,11 @@ impl Cx<'_> {
         if f.locals != f.params || !f.body.stmts.is_empty() || f.body.tail.is_some() || f.body.ty != Ty::Unit {
             return Err(format!("第 {k} 个函数是公理，却带着函数体"));
         }
-        if f.ret.has_text() || f.ret.has_array() {
-            return Err(format!("第 {k} 个函数是公理，交出来的 {} 里有文字或者数组", f.ret));
+        match outside.max {
+            None if f.ret.has_text() => return Err(format!("第 {k} 个函数是公理，交出来的 {} 里有文字，却没有写最长多少", f.ret)),
+            Some(_) if !f.ret.has_text() => return Err(format!("第 {k} 个函数是公理，交出来的 {} 里没有文字，却写了最长多少", f.ret)),
+            Some(max) if max == 0 || max > MAX_INPUT => return Err(format!("第 {k} 个函数是公理，交出来的文字最长多少写得不对")),
+            _ => {}
         }
         if outside.steps == 0 || outside.steps > MAX_AXIOM_STEPS {
             return Err(format!("第 {k} 个函数是公理，调用一次记的步数不对"));

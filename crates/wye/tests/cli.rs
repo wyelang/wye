@@ -273,6 +273,16 @@ fn the_trusted_base_of_a_program_is_listed() {
     let text = std::fs::read_to_string(&made).unwrap();
     assert!(text.contains("要放在 `crate::outside` 里") && text.contains("crate::outside::host_bits(a0_0)") && !text.contains("super::axioms"), "{text}");
     std::fs::remove_file(&made).unwrap();
+    // 交出文字的公理（S17）：要给出的函数，交出来的文字和收到的是同一个生命期；调用后面紧跟着量长度。
+    let (code, out, err) = wye(&["rust", "examples/probes/proxy_pass_line.wye", "-o", &made]);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    let text = std::fs::read_to_string(&made).unwrap();
+    assert!(text.contains("//!     pub fn url_host<'a>(url: &'a str) -> Option<&'a str>\n"), "{text}");
+    assert!(text.contains("let r = super::axioms::url_host(a0_0); if !((match &r { Some(t0) => t0.len() <= 255usize, None => true })) { return Err(Refused::Broken); } r"), "{text}");
+    std::fs::remove_file(&made).unwrap();
+    let (code, out, err) = wye(&["check", "--card", "examples/probes/proxy_pass_line.wye"]);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    assert!(out.contains("    Option<Str>（里面的文字是从给它的文字里切出来的、写在程序里的，或者下面那几个外面的函数交出来的）\n") && out.contains("    url_host(url: Str max 4K) -> Option<Str> max 255，每次调用记 300 步\n"), "{out}");
     let (code, _, err) = wye(&["rust", source, "--axioms", "crate::outside; fn evil()", "-o", &made]);
     assert!(code == 1 && err.contains("不是一个模块的路径") && !Path::new(&made).exists(), "{err}");
     let (code, _, err) = wye(&["build", source, "-o", &made]);

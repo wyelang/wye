@@ -70,6 +70,12 @@ fn an_axiom_is_a_function_without_a_body() {
     // 写在探针后面也行；requires 在 ensures 前面，budget 在最后。
     let shown = show("probe p(line: Str max 64) -> Int budget steps 300 total { between(1, 2) }\naxiom fn between(lo: Int, hi: Int) -> Int requires lo <= hi ensures result >= lo budget steps 9;");
     assert!(shown.contains("(axiom between (params (lo Int) (hi Int)) (-> Int) (requires (<= lo hi)) (ensures (>= result lo)) (steps 9))"), "{shown}");
+    // 交出文字的：返回类型后面写最长多少。
+    let shown = show("axiom fn host(url: Str max 4K) -> Option<Str> max 255 budget steps 90;\nprobe p(line: Str max 64) -> Bool budget steps 300 total { host(line) == None }");
+    assert!(shown.contains("(axiom host (params (url Str (max 4096))) (-> (Option Str) (max 255)) (steps 90))"), "{shown}");
+    // 函数不写这个：它交出来的文字多长是算出来的。
+    assert!(parse("fn f(t: Str) -> Str max 8 { t }\nprobe p(line: Str max 64) -> Bool { f(line).is_empty() }").unwrap_err().msg.contains("函数的返回类型后面不写 max"));
+    assert!(parse("axiom fn f(t: Str max 8) -> Str max 0 budget steps 5;\nprobe p(line: Str max 64) -> Bool { f(line).is_empty() }").unwrap_err().msg.contains("上限要在 1 字节到 1M 之间"));
     // `axiom` 只有在最外层、后面跟着 fn 才是这个意思；别处不能当名字用。
     assert!(parse("probe p(line: Str max 64) -> Int { let axiom = 1; 2 }").unwrap_err().msg.contains("`axiom` 是保留字，不能当名字用"));
     assert!(parse("probe p(line: Str max 64) -> Int { axiom fn f(n: Int) -> Int budget steps 5; 2 }").unwrap_err().msg.contains("公理只能写在文件的最外层"));
@@ -263,12 +269,22 @@ fn functions_sit_outside_the_check() {
     );
     // 带契约的也一样写；`max` 可以写在类型参数上。
     assert_eq!(show("fn f<T>(x: T max 4K, n: Int) -> T requires n > 0 { x } check c() -> Finding { x }"), "(file (fn f (generics T) (params (x T (max 4096)) (n Int)) (-> T) (requires (> n 0)) (block (value x))) (check c (-> Finding) (block (value x))))");
+    // 类型参数后面可以带一个约束，只有 `Eq` 这一种；没带的印出来和以前一样。
+    assert_eq!(
+        show("fn is<T: Eq>(x: Option<T>, w: T) -> Bool { w } fn f<A, B: Eq,>(a: A, b: B) -> A { a } check c() -> Finding { x }"),
+        "(file (fn is (generics (T Eq)) (params (x (Option T)) (w T)) (-> Bool) (block (value w))) (fn f (generics A (B Eq)) (params (a A) (b B)) (-> A) (block (value a))) (check c (-> Finding) (block (value x))))"
+    );
     // 没有类型参数的函数印出来和以前一样。
     assert!(!show("fn f(n: Int) -> Int { n } check c() -> Finding { x }").contains("generics"));
     for (src, said) in [
         ("fn f<t>(x: t) -> t { x }", "类型参数的名字要是一个大写字母"),
         ("fn f<Item>(x: Item) -> Item { x }", "类型参数的名字要是一个大写字母"),
-        ("fn f<T: Ord>(x: T) -> T { x }", "类型参数后面不写约束"),
+        ("fn f<T: Ord>(x: T) -> T { x }", "类型参数的约束只有 Eq 一种，这里是 `Ord`"),
+        ("fn f<T: Eq + Eq>(x: T) -> T { x }", "一个类型参数只写一个约束"),
+        ("fn f<T: >(x: T) -> T { x }", "冒号后面要写约束的名字 Eq"),
+        ("fn f<T: 1>(x: T) -> T { x }", "冒号后面要写约束的名字 Eq"),
+        ("fn f<T: Eq<Int>>(x: T) -> T { x }", "`,` 或 `>`"),
+        ("fn f<T: Eq = Int>(x: T) -> T { x }", "类型参数没有默认值"),
         ("fn f<T = Int>(x: T) -> T { x }", "类型参数没有默认值"),
         ("fn f<>(x: Int) -> Int { x }", "尖括号里没有写类型参数"),
         ("fn f<T, T>(x: T) -> T { x }", "类型参数 `T` 写了两次"),

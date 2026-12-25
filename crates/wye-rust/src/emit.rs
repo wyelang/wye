@@ -38,19 +38,61 @@ pub fn names(p: &Program) -> Vec<String> {
 }
 
 /// 这个探针用到的公理，在 Rust 里各该是什么样的函数：`pub fn in_net(addr: &str, net: &str) -> bool`。
+///
+/// 交出文字的写成 `pub fn host<'a>(url: &'a str) -> Option<&'a str>`：交出来的文字和收到的文字是同一个生命期，
+/// 所以它只能是从收到的文字里切出来的一段，或者一段写死的文字——外面的代码造不出一段新的文字交回来。
+/// 一段文字都不收的，交出来的只能是写死的：`&'static str`。
 pub fn axioms(p: &Program) -> R<Vec<String>> {
     let starts = p.starts().ok_or("函数的变量个数和变量表对不上")?;
     let mut out = Vec::new();
     for (k, f) in p.axioms() {
+        let hands_text = f.ret.has_text();
         let mut params = Vec::new();
+        let mut takes_text = false;
         for i in 0..f.params {
             let local = starts.get(k).and_then(|s| p.locals.get((s + i) as usize)).ok_or("公理的参数不在变量表里")?;
             let name = if plain(&local.name) && !KEYWORDS.contains(&local.name.as_str()) { local.name.clone() } else { format!("p{i}") };
-            params.push(format!("{name}: {}", ty(&local.ty)?.replace("&'a str", "&str")));
+            takes_text |= local.ty.has_text();
+            let written = ty(&local.ty)?;
+            params.push(format!("{name}: {}", if hands_text { written } else { written.replace("&'a str", "&str") }));
         }
-        out.push(format!("pub fn {}({}) -> {}", function(&f.name)?, params.join(", "), ty(&f.ret)?));
+        let (generics, ret) = match (hands_text, takes_text) {
+            (true, true) => ("<'a>", ty(&f.ret)?),
+            (true, false) => ("", ty(&f.ret)?.replace("&'a str", "&'static str")),
+            (false, _) => ("", ty(&f.ret)?),
+        };
+        out.push(format!("pub fn {}{generics}({}) -> {ret}", function(&f.name)?, params.join(", ")));
     }
     Ok(out)
+}
+
+/// `value` 这个值（类型是 `t`）里的每一段文字都不超过 `max` 字节：写成 Rust 里的一个条件。里面没有文字就没有条件可写。
+/// `value` 得是一个名字；`depth` 只是用来给里面的名字编号的。
+fn within(t: &Ty, value: &str, max: u64, depth: usize) -> Option<String> {
+    let inner = |t: &Ty, name: String| within(t, &name, max, depth + 1).map(|cond| (name, cond));
+    match t {
+        Ty::Str => Some(format!("{value}.len() <= {max}usize")),
+        Ty::Option(item) => inner(item, format!("t{depth}")).map(|(name, cond)| format!("(match &{value} {{ Some({name}) => {cond}, None => true }})")),
+        Ty::Result(ok, err) => {
+            let (ok, err) = (inner(ok, format!("t{depth}")), inner(err, format!("t{depth}")));
+            if ok.is_none() && err.is_none() {
+                return None;
+            }
+            let arm = |side: Option<(String, String)>| side.map_or(("_".to_string(), "true".to_string()), |(name, cond)| (name, cond));
+            let ((ok_name, ok_cond), (err_name, err_cond)) = (arm(ok), arm(err));
+            Some(format!("(match &{value} {{ Ok({ok_name}) => {ok_cond}, Err({err_name}) => {err_cond} }})"))
+        }
+        Ty::Tuple(items) => {
+            let parts: Vec<Option<(String, String)>> = items.iter().enumerate().map(|(i, item)| inner(item, format!("t{depth}_{i}"))).collect();
+            if parts.iter().all(Option::is_none) {
+                return None;
+            }
+            let names: Vec<&str> = parts.iter().map(|part| part.as_ref().map_or("_", |(name, _)| name.as_str())).collect();
+            let conds: Vec<&str> = parts.iter().flatten().map(|(_, cond)| cond.as_str()).collect();
+            Some(format!("(match &{value} {{ ({}) => {} }})", names.join(", "), conds.join(" && ")))
+        }
+        _ => None,
+    }
 }
 
 /// `axioms` 是生成的代码里去哪里找公理：一个模块的路径，比如 `super::axioms`。
@@ -145,10 +187,16 @@ impl Emit<'_> {
     /// 调用第 `k` 个函数，它是一条公理：调用外面那个同名的函数，交出来的值照契约再看一眼。
     ///
     /// 参数先各放进一个变量里：看保证的时候还要用，不能算两遍。不守保证就没有结果——
-    /// 后面的算术、下标都是照着“它守契约”核对的。
+    /// 后面的算术、下标都是照着“它守契约”核对的。交出来的文字最长多少也是它保证的：扫这段文字的步数是照那个数算的。
     fn outside(&self, k: u32, f: &wye_core::ir::Function, args: &[String]) -> R<String> {
         let call = |args: &[String]| Ok::<_, String>(format!("{}::{}({})", self.axioms, function(&f.name)?, args.join(", ")));
-        let Some(c) = f.contract.as_ref().filter(|c| c.ensures.is_some() || !c.promises.is_empty()) else { return call(args) };
+        let short = f.outside.and_then(|o| o.max).and_then(|max| within(&f.ret, "r", max, 0));
+        let promised = f.contract.as_ref().filter(|c| c.ensures.is_some() || !c.promises.is_empty());
+        if promised.is_none() && short.is_none() {
+            return call(args);
+        }
+        let empty = wye_core::ir::FnContract { needs: Vec::new(), ensures: None, relations: Vec::new(), promises: Vec::new() };
+        let c = promised.unwrap_or(&empty);
         let names: Vec<String> = (0..args.len()).map(|i| format!("a{k}_{i}")).collect();
         let mut out = String::from("({ ");
         for (name, arg) in names.iter().zip(args) {
@@ -165,6 +213,7 @@ impl Emit<'_> {
             }
             conds.push(format!("[{}].iter().try_fold({}i128, |s, (c, v)| s.checked_add(*c as i128 * *v as i128)).is_some_and(|s| s <= 0)", terms.join(", "), rel.constant));
         }
+        conds.extend(short);
         out += &format!("let r = {}; if !({}) {{ return Err(Refused::Broken); }} r }})", call(&names)?, conds.join(" && "));
         Ok(out)
     }

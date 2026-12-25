@@ -1,0 +1,3 @@
+// 期望 2:12 类型参数 `T` 写了 Eq，函数里却没有比过这种值
+fn keep<T: Eq>(x: T) -> T { x }
+check t() -> Finding total { if keep(1) > 0 { } Finding::pass() }

@@ -432,6 +432,22 @@ impl Parser {
         }
         self.bump();
         let ret = self.ty()?;
+        // `-> Str max 64`：公理交出来的文字最长多少。函数不写这个：它交出来的文字多长，核对的时候从函数体算得出来。
+        let mut ret_max = None;
+        if matches!(self.peek(), Tok::Ident(word) if word == "max") {
+            const SHAPE: &str = "写成 axiom fn 名字(text: Str max 4K) -> Str max 64 budget steps 200;  交出来的每一段文字最长 64 字节";
+            if !is_axiom {
+                return Err(Diag::new(self.span(), "函数的返回类型后面不写 max").hint("函数交出来的文字最长多少，核对的时候从函数体算得出来，不用写。只有公理（函数体在程序外面）要写"));
+            }
+            self.bump();
+            let span = self.span();
+            let Tok::Int(value) = *self.peek() else { return Err(self.unexpected(" max 后面的上限，一个整数").hint(SHAPE)) };
+            self.bump();
+            if value == 0 || value > MAX_INPUT {
+                return Err(Diag::new(span, format!("公理交出来的文字的上限要在 1 字节到 {}M 之间", MAX_INPUT >> 20)).hint(SHAPE));
+            }
+            ret_max = Some(Max { value, span });
+        }
         let (mut requires, mut ensures) = (None, None);
         loop {
             let at = self.span();
@@ -476,17 +492,18 @@ impl Parser {
                 return Err(Diag::new(self.prev_end(), "公理这一句后面少了分号 `;`").hint(AXIOM));
             }
             let end = self.bump().span;
-            return Ok(FnDef { span: start.to(end), name, generics, params, ret, requires, ensures, axiom: cost, body: Block { stmts: Vec::new(), tail: None, span: end } });
+            return Ok(FnDef { span: start.to(end), name, generics, params, ret, ret_max, requires, ensures, axiom: cost, body: Block { stmts: Vec::new(), tail: None, span: end } });
         }
         let body = self.block()?;
-        Ok(FnDef { span: start.to(body.span), name, generics, params, ret, requires, ensures, axiom: None, body })
+        Ok(FnDef { span: start.to(body.span), name, generics, params, ret, ret_max, requires, ensures, axiom: None, body })
     }
 
-    /// 函数名后面的 `<T, U>`：类型参数。每个是一个大写字母，后面不带约束。
-    fn generics(&mut self) -> R<Vec<Ident>> {
+    /// 函数名后面的 `<T, U: Eq>`：类型参数。每个是一个大写字母；后面可以带一个约束，只有 `Eq` 这一种。
+    fn generics(&mut self) -> R<Vec<Generic>> {
         const SHAPE: &str = "写成 fn 名字<T>(x: Option<T>, fallback: T) -> T { … }：T 代表某一种数据，调用的地方是哪一种就是哪一种";
+        const BOUND: &str = "Wye 里没有 trait，约束只有 Eq 一种：写成 <T: Eq>，这种值在函数里就可以用 == 和 != 比，调用的地方给的得是 Int、Str 或 Bool。比大小、运算、调用方法，类型参数的值都做不了";
         let open = self.bump().span;
-        let mut out: Vec<Ident> = Vec::new();
+        let mut out: Vec<Generic> = Vec::new();
         loop {
             if self.at(&Tok::Gt) {
                 break;
@@ -495,19 +512,33 @@ impl Parser {
             if name.name.len() != 1 || !starts_upper(&name.name) {
                 return Err(Diag::new(name.span, format!("类型参数的名字要是一个大写字母，这里是 `{}`", name.name)).hint("写成 T、U、A、B 这样。一个字母就够了：它只在这一个函数里有意思"));
             }
-            if out.iter().any(|g| g.name == name.name) {
+            if out.iter().any(|g| g.name.name == name.name) {
                 return Err(Diag::new(name.span, format!("类型参数 `{}` 写了两次", name.name)).hint("两个不同的类型参数用两个字母：<T, U>"));
             }
             if out.len() == MAX_TPARAMS {
                 return Err(Diag::new(name.span, format!("一个函数最多 {MAX_TPARAMS} 个类型参数")));
             }
-            out.push(name);
+            let mut eq = None;
+            if self.at(&Tok::Colon) {
+                self.bump();
+                if !matches!(self.peek(), Tok::Ident(_)) {
+                    return Err(Diag::new(self.span(), format!("冒号后面要写约束的名字 Eq，这里却是{}", self.got())).hint(BOUND));
+                }
+                let bound = self.ident("约束的名字 Eq")?;
+                if bound.name != "Eq" {
+                    return Err(Diag::new(bound.span, format!("类型参数的约束只有 Eq 一种，这里是 `{}`", bound.name)).hint(BOUND));
+                }
+                if self.at(&Tok::Plus) {
+                    return Err(Diag::new(self.span(), "一个类型参数只写一个约束").hint(BOUND));
+                }
+                eq = Some(bound.span);
+            }
+            out.push(Generic { name, eq });
             match self.peek() {
                 Tok::Comma => {
                     self.bump();
                 }
                 Tok::Gt => break,
-                Tok::Colon => return Err(Diag::new(self.span(), "类型参数后面不写约束").hint("Wye 里没有 trait。类型参数代表“某一种数据”，在函数里只能原样传来传去，所以没有什么可约束的。去掉冒号和后面的名字")),
                 Tok::Eq => return Err(Diag::new(self.span(), "类型参数没有默认值").hint("去掉 `=` 和后面的类型：它是哪一种，由调用的地方给的参数决定")),
                 _ => return Err(self.unexpected(" `,` 或 `>`").hint(SHAPE)),
             }

@@ -1,0 +1,3 @@
+// 期望 2:34 在类型参数上写约束：fn 名字<T: Eq>(…)
+fn same<T>(a: T, b: T) -> Bool { a == b }
+check t() -> Finding total { if same(1, 2) { } Finding::pass() }

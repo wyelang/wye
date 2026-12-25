@@ -1,0 +1,4 @@
+// 期望 3:39 在这个函数的类型参数上也写上约束：<U: Eq>
+fn same<T: Eq>(a: T, b: T) -> Bool { a == b }
+fn both<U>(a: U, b: U) -> Bool { same(a, b) }
+check t() -> Finding total { if both(1, 2) { } Finding::pass() }

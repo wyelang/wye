@@ -1,0 +1,3 @@
+// 期望 3:36 `is` 的类型参数 T 写着 Eq，要的是能用 == 比的值，这里给的是 (Int, Int)
+use pick::{is};
+check t() -> Finding total { if is(Some((1, 2)), (1, 2)) { } Finding::pass() }

@@ -370,6 +370,44 @@ fn an_axiom_costs_what_it_says() {
     assert!(probe(&between.replace(" ensures result >= lo && result <= hi", ""), 64, &format!("{narrowed} let m = between(n, n + 1); m - n")).is_err());
 }
 
+/// 公理交出来的文字（S17）：照它写的最长多少算，和给它的文字多长没有关系；说不出是从哪里切出来的，所以每扫一次都照这个数收。
+#[test]
+fn text_from_an_axiom_is_as_long_as_it_says() {
+    let steps = |axioms: &str, max: u64, body: &str| {
+        let text = format!("{axioms} probe p(a: Str max {max}) -> Bool {{ {body} }}");
+        let mut core = wye_types::check_source(&text).unwrap_or_else(|d| panic!("{text}\n{}", d.msg));
+        wye_bounds::prove(&mut core).unwrap();
+        measure(&core).unwrap_or_else(|d| panic!("{text}\n{}", d.msg)).steps
+    };
+    let head = |max: u64| format!("axiom fn head(t: Str max 4K) -> Str max {max} budget steps 50;");
+    // 看是不是空的不用扫：方法 1、调用 1、参数 1、公理 50。
+    assert_eq!(steps(&head(8), 64, "head(a).is_empty()"), 3 + 50);
+    // 比开头要扫：方法 1、调用 1、参数 1、文字 1、公理 50，再加扫的 63 + 8 + 1 粒。给它的文字多长都是这个数。
+    assert_eq!(steps(&head(8), 64, "head(a).starts_with(\"x\")"), from_grains(54 * 64 + 63 + 8 + 1));
+    assert_eq!(steps(&head(8), 4096, "head(a).starts_with(\"x\")"), from_grains(54 * 64 + 63 + 8 + 1));
+    // 它说得长，扫的就多。
+    assert_eq!(steps(&head(640), 64, "head(a).starts_with(\"x\")"), from_grains(54 * 64 + 63 + 640 + 1));
+    // 在循环里每圈都照最长的收，不摊：for 1、调用 1、变量 1、最后的 true 1；切一遍 63 + 64 粒；
+    // 一圈是 圈 1、模式 1、if 1、方法 1、调用 1、参数 1、文字 1、公理 50，一共 57 步，再加扫的 63 + 8 + 1 粒。最多 65 圈。
+    assert_eq!(steps(&head(8), 64, "for l in a.lines() { if head(l).starts_with(\"x\") { } } true"), from_grains(4 * 64 + 63 + 64 + 65 * (57 * 64 + 63 + 8 + 1)));
+    // 装在 Option、元组里的也照这个数。
+    let host = "axiom fn host(t: Str max 4K) -> Option<(Str, Int)> max 16 budget steps 50;";
+    // match 1、调用 1、参数 1、公理 50；Some 那一支：模式 4（Some、元组、两个名字）、&& 1、方法 1、变量 1、文字 1、比较 3，扫 63 + 16 + 1 粒；None 那一支的模式 1（两支的模式都要对）。
+    assert_eq!(steps(host, 64, "match host(a) { Some((name, port)) => name.starts_with(\"x\") && port > 0, None => false }"), from_grains((53 + 4 + 7 + 1) * 64 + 63 + 16 + 1));
+
+    // 可变的变量里的文字按“程序里最长的文字”算：公理交出来的也算在里面。
+    // 说最长 640 的比说最长 8 的（那时最长的是探针的参数，64 字节）多扫 576 字节，正好 9 步。
+    let kept = |max: u64| steps(&head(max), 64, "let mut t = \"\"; t = head(a); t.starts_with(\"x\")");
+    assert_eq!(kept(640) - kept(8), 9);
+    assert_eq!(kept(64), kept(8));
+    // 带契约的函数单独核对：它里面最长的文字，也要把它调用的公理交出来的算进去。
+    let inside = |max: u64| steps(&format!("{} fn first(t: Str max 64) -> Bool {{ let mut s = \"\"; s = head(t); s.starts_with(\"x\") }}", head(max)), 64, "first(a)");
+    assert_eq!(inside(640) - inside(8), 9);
+    // 不带契约的函数在调用的地方算，也一样。
+    let plain = |max: u64| steps(&format!("{} fn first(t: Str) -> Bool {{ let mut s = \"\"; s = head(t); s.starts_with(\"x\") }}", head(max)), 64, "first(a)");
+    assert_eq!(plain(640) - plain(8), 9);
+}
+
 /// 探针的参数按它的 `max` 算，和一段读进来那么长的文字一样。
 #[test]
 fn a_probe_pays_for_the_longest_input() {

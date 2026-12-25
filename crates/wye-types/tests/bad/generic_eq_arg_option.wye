@@ -1,0 +1,3 @@
+// 期望 3:65 `same` 的类型参数 T 写着 Eq，要的是能用 == 比的值，这里给的是 Option<Int>
+fn same<T: Eq>(a: T, b: T) -> Bool { a == b }
+check t() -> Finding total { let a: Option<Int> = None; if same(a, a) { } Finding::pass() }

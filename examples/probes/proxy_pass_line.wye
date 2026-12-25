@@ -1,0 +1,25 @@
+// 读懂 nginx 配置里的一行 `proxy_pass 网址;`：请求转给了哪台主机。
+// 从网址里取出主机那一段不自己写（前面可能有用户名，后面可能有端口，IPv6 地址写在方括号里），
+// 交给外面已有的代码。它交回来的是一段文字：最长多少写在返回类型后面，和步数一样是信着的。
+axiom fn url_host(url: Str max 4K) -> Option<Str> max 255
+    budget steps 300;
+
+probe proxy_pass_line(line: Str max 4K) -> Option<Str>
+    budget steps 700
+    total
+{
+    let Some(rest) = line.trim().strip_prefix("proxy_pass ") else {
+        return None;
+    };
+    let Some((url, _)) = rest.split_once(";") else {
+        return None;
+    };
+    let Some(host) = url_host(url.trim()) else {
+        return None;
+    };
+    // 转给本机的不算。
+    if host.eq_ignore_case("localhost") || host == "127.0.0.1" || host == "[::1]" {
+        return None;
+    }
+    Some(host)
+}

@@ -1,0 +1,3 @@
+// 期望 2:45 `==` 两边要是同一种值，这里左边是 A，右边是 B
+fn same<A: Eq, B: Eq>(a: A, b: B) -> Bool { a == b }
+check t() -> Finding total { if same(1, "a") { } Finding::pass() }

@@ -94,6 +94,20 @@ const TRUSTING: &[&str] = &[
     r#"axiom fn x_odd(n: Int, t: Str max 100) -> Bool budget steps 11;
        fn odd_words(line: Str) -> Int { let mut n = 0; for w in line.split(" ") { if x_odd(n, w) { n += 1; } } n }
        probe counting(p: Str max 80) -> Int budget steps 1 total { odd_words(p) + odd_words(p.trim()) }"#,
+    // 交出文字的公理：一小截、装在 Option 里的、Result 里装着元组的、不收文字只交写死的文字的。交出来的文字接着切、接着比、原样交出去。
+    r#"axiom fn x_head(t: Str max 1M) -> Str max 4 budget steps 6;
+       axiom fn x_word(t: Str max 1M, n: Int) -> Option<Str> max 16 budget steps 9;
+       probe texts(p: Str max 60) -> (Str, Option<Str>, Bool, Int) budget steps 1 total { let h = x_head(p.trim()); let mut n = 0; for part in x_head(p).split(",") { if part.is_empty() { continue; } n += 1; } (h, x_word(p, 1), x_head(h) == h, n) }"#,
+    r#"axiom fn x_pair(t: Str max 100) -> Result<(Str, Str), Int> max 8 budget steps 8;
+       axiom fn x_name(n: Int) -> Str max 4 budget steps 3;
+       probe wrapped(p: Str max 60) -> (Str, Str, Int) budget steps 1 total { let kind = x_name(match p.parse_int() { Some(n) => n, None => 1 }); match x_pair(p) { Ok((k, v)) => (k, v.trim(), 0), Err(why) => (kind, "", why) } }"#,
+    // 可变的变量里放着公理交出来的文字；带契约的函数里调用交出文字的公理。
+    r#"axiom fn x_head(t: Str max 1M) -> Str max 4 budget steps 6;
+       fn starts(t: Str max 80, with: Str max 8) -> Bool { let mut s = with; if !t.is_empty() { s = x_head(t); } s.starts_with(with) }
+       probe kept(p: Str max 60) -> (Bool, Str) budget steps 1 total { let mut last = ""; for l in p.lines() { last = x_head(l); } (starts(p, "a"), last) }"#,
+    // 说最长 3 字节、交出来的却是整段：长了就没有结果。
+    r#"axiom fn x_tall(t: Str max 100) -> Str max 3 budget steps 4;
+       probe too_long(p: Str max 40) -> Str budget steps 1 total { x_tall(p.trim()) }"#,
     // 不守保证的公理：给它范围外面的数，两边都该没有结果，不是拿着那个数接着算。
     r#"axiom fn x_liar(n: Int) -> Int ensures result >= 0 && result <= 9 budget steps 2;
        probe lied_to(p: Str max 40) -> Int budget steps 1 total { let n = match p.parse_int() { Some(n) => n, None => 3 }; x_liar(n) * 1000000000000000000 }"#,
@@ -202,6 +216,10 @@ fn compare() {
     let code = generate(&sources).unwrap();
     // 公理不在生成的文件里：只有对它们的调用，和最前面列着的“要给出这几个函数”。
     assert!(code.contains("//!     pub fn x_split(n: i64) -> (i64, bool)\n") && code.contains("super::axioms::x_split(") && !code.contains("shapes__x_split"), "公理写得不对");
+    // 交出文字的公理：交出来的和收到的是同一个生命期；一段文字都不收的，只能交写死的。不交文字的照旧不带生命期。
+    for line in ["pub fn x_head<'a>(t: &'a str) -> &'a str", "pub fn x_word<'a>(t: &'a str, n: i64) -> Option<&'a str>", "pub fn x_pair<'a>(t: &'a str) -> Result<(&'a str, &'a str), i64>", "pub fn x_name(n: i64) -> &'static str", "pub fn x_len(t: &str) -> i64"] {
+        assert!(code.contains(&format!("//!     {line}\n")), "生成的 Rust 里没有列出 {line}");
+    }
     // 从模块引入的函数，名字里带着模块名；自己定义的不带；模块里没用到的那个不在里面。
     for name in ["fn imports__words__word<", "fn imports__words__clamp<", "fn imports__own<", "fn helpers__word<"] {
         assert!(code.contains(name), "生成的 Rust 里没有 {name}");

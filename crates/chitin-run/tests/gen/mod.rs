@@ -68,8 +68,9 @@ const DATA: [(T, &str); 7] = [(T::Int, "Int"), (T::Bool, "Bool"), (T::Str, "Str"
 /// 两种写法该是一回事。
 ///
 /// 定义里 `#N` 是名字的后缀，`#G` 是类型参数表，`#T`、`#A`、`#B` 是类型，`#M` 是文字参数上的 ` max 1M`。
-/// 后两个带契约：照着没有文字的类型用的时候，`max` 不算数。
-const CARRIERS: [(&str, &str); 8] = [
+/// `g_cap`、`g_nth` 带契约：照着没有文字的类型用的时候，`max` 不算数。
+/// 最后两个的类型参数写着 `: Eq`：函数里比这种值，只照 Int、Bool、Str 用。
+const CARRIERS: [(&str, &str); 10] = [
     ("g_keep", "fn g_keep#N#G(x: #T) -> #T { x } "),
     ("g_pick", "fn g_pick#N#G(c: Bool, a: #T, b: #T) -> #T { if c { a } else { b } } "),
     // 泛型函数里调用别的泛型函数。
@@ -79,23 +80,40 @@ const CARRIERS: [(&str, &str); 8] = [
     ("g_left", "fn g_left#N#G(a: #A, b: #B) -> #A { let _ = b; a } "),
     ("g_cap", "fn g_cap#N#G(x: #T#M) -> #T { x } "),
     ("g_nth", "fn g_nth#N#G(a: #T#M, b: #T#M, n: Int) -> #T requires n >= 0 && n <= 1 { if n == 0 { a } else { b } } "),
+    ("g_same", "fn g_same#N#G(a: #T, b: #T) -> Bool { a == b } "),
+    // 约束跟着传下去：这里自己不比，交给写着 `Eq` 的那一个。
+    ("g_differ", "fn g_differ#N#G(a: #T, b: #T) -> Bool { !g_same#N(b, a) } "),
 ];
+
+/// 泛型函数的类型参数表。
+fn generics_of(name: &str) -> &'static str {
+    match name {
+        "g_left" => "<A, B>",
+        "g_same" | "g_differ" => "<T: Eq>",
+        _ => "<T>",
+    }
+}
 
 /// 公理：只有探针能用。造探针的时候偶尔调用它们，用到了哪几条就在最后把那几条的声明补上（写了不用是不许的）。
 /// 外面的那段代码由用探针的测试给（名字和这里的一样），两种执行的办法各给一份。
 ///
 /// `x_liar` 是故意不守保证的：给它范围外面的数，它交出来的就在保证的范围外面——执行的一方要看得出来。
 /// `x_half` 对参数有要求，`x_odd` 收的文字有上限：给得不对的调用，前端和几丁都该拒。
-pub const AXIOMS: [(&str, &str); 5] = [
+/// 后三条交出文字：`x_head` 是开头的一小截，`x_word` 是第几个词；`x_tall` 也是故意不守保证的——
+/// 说最长 3 字节，交出来的却是收到的整段。
+pub const AXIOMS: [(&str, &str); 8] = [
     ("x_len", "axiom fn x_len(t: Str max 1M) -> Int ensures result >= 0 && result <= 1000000 budget steps 7; "),
     ("x_min", "axiom fn x_min(a: Int, b: Int) -> Int ensures result <= a && result <= b budget steps 3; "),
     ("x_half", "axiom fn x_half(n: Int) -> Option<Int> requires n >= -1000000000 && n <= 1000000000 budget steps 5; "),
     ("x_odd", "axiom fn x_odd(n: Int, t: Str max 100) -> Bool budget steps 11; "),
     ("x_liar", "axiom fn x_liar(n: Int) -> Int ensures result >= 0 && result <= 9 budget steps 2; "),
+    ("x_head", "axiom fn x_head(t: Str max 1M) -> Str max 4 budget steps 6; "),
+    ("x_word", "axiom fn x_word(t: Str max 1M, n: Int) -> Option<Str> max 16 budget steps 9; "),
+    ("x_tall", "axiom fn x_tall(t: Str max 100) -> Str max 3 budget steps 4; "),
 ];
 
 /// 外面的那段代码，解释器用的一份。和 [`OUTSIDE_RUST`] 里的那几个函数一一对应，做的事一样。
-/// `x_split`、`x_try` 是手写的探针用的，造出来的程序不调用它们；`host_bits` 是样例 `examples/probes/allow_line.wye` 用的。
+/// `x_split`、`x_try`、`x_pair`、`x_name` 是手写的探针用的，造出来的程序不调用它们；`host_bits`、`url_host` 是样例 `examples/probes/` 里的 `allow_line.wye`、`proxy_pass_line.wye` 用的。
 #[allow(dead_code)]
 pub fn outside(name: &str, args: &[chitin_run::Datum]) -> Option<chitin_run::Datum> {
     use chitin_run::Datum;
@@ -111,12 +129,45 @@ pub fn outside(name: &str, args: &[chitin_run::Datum]) -> Option<chitin_run::Dat
         }
         ("x_odd", [Datum::Int(n), Datum::Str(t)]) => Datum::Bool((n ^ t.len() as i64) & 1 == 1),
         ("x_liar", [Datum::Int(n)]) => Datum::Int(*n),
+        ("x_head", [Datum::Str(t)]) => Datum::Str(head(t).to_string()),
+        ("x_word", [Datum::Str(t), Datum::Int(n)]) => match word(t, *n) {
+            Some(w) => Datum::Some(Box::new(Datum::Str(w.to_string()))),
+            None => Datum::None,
+        },
+        ("x_tall", [Datum::Str(t)]) => Datum::Str(t.clone()),
+        ("x_pair", [Datum::Str(t)]) => match t.split_once('=') {
+            Some((k, v)) if k.len() <= 8 && v.len() <= 8 => Datum::Ok(Box::new(Datum::Tuple(vec![Datum::Str(k.to_string()), Datum::Str(v.to_string())]))),
+            Some(_) => Datum::Err(Box::new(Datum::Int(1))),
+            None => Datum::Err(Box::new(Datum::Int(0))),
+        },
+        ("x_name", [Datum::Int(n)]) => Datum::Str(if n % 2 == 0 { "even" } else { "odd" }.to_string()),
         ("x_split", [Datum::Int(n)]) => Datum::Tuple(vec![Datum::Int(n / 2), Datum::Bool(n % 2 != 0)]),
         ("x_try", [Datum::Int(n)]) if *n >= 0 => Datum::Ok(Box::new(Datum::Int(*n))),
         ("x_try", [Datum::Int(n)]) => Datum::Err(Box::new(Datum::Bool(n % 2 == 0))),
         ("host_bits", [Datum::Str(net)]) => Datum::Int(host_bits(net)),
+        ("url_host", [Datum::Str(url)]) => match url_host(url) {
+            Some(host) => Datum::Some(Box::new(Datum::Str(host.to_string()))),
+            None => Datum::None,
+        },
         _ => return None,
     })
+}
+
+/// 开头的一小截：最多 4 字节，停在字符的边界上。
+#[allow(dead_code)]
+fn head(t: &str) -> &str {
+    let mut end = t.len().min(4);
+    while !t.is_char_boundary(end) {
+        end -= 1;
+    }
+    &t[..end]
+}
+
+/// 用空格隔开的第 `n` 个词（从 0 数，空的不算）；没有、或者比 16 字节长，就没有。
+#[allow(dead_code)]
+fn word(t: &str, n: i64) -> Option<&str> {
+    let n = usize::try_from(n).ok()?;
+    t.split(' ').filter(|w| !w.is_empty()).nth(n).filter(|w| w.len() <= 16)
 }
 
 /// 一个 IPv4 网段的主机位有几位：`203.0.113.0/24` 是 8，单独一个地址是 0，认不出来的是 -1。只看斜杠后面的数，够测试用。
@@ -132,6 +183,16 @@ pub fn host_bits(net: &str) -> i64 {
     }
 }
 
+/// 网址里的主机那一段：`http://名字@主机:8080/x` 是“主机”那一段，IPv6 地址连方括号一起。没有、或者比 255 字节长，就没有。
+#[allow(dead_code)]
+pub fn url_host(url: &str) -> Option<&str> {
+    let rest = url.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let host = if host.starts_with('[') { &host[..=host.find(']')?] } else { host.split(':').next()? };
+    (!host.is_empty() && host.len() <= 255).then_some(host)
+}
+
 /// 外面的那段代码，生成的 Rust 用的一份。
 #[allow(dead_code)]
 pub const OUTSIDE_RUST: &str = r#"
@@ -141,6 +202,11 @@ mod axioms {
     pub fn x_half(n: i64) -> Option<i64> { if n % 2 == 0 { Some(n / 2) } else { None } }
     pub fn x_odd(n: i64, t: &str) -> bool { (n ^ t.len() as i64) & 1 == 1 }
     pub fn x_liar(n: i64) -> i64 { n }
+    pub fn x_head<'a>(t: &'a str) -> &'a str { let mut end = t.len().min(4); while !t.is_char_boundary(end) { end -= 1; } &t[..end] }
+    pub fn x_word<'a>(t: &'a str, n: i64) -> Option<&'a str> { let n = usize::try_from(n).ok()?; t.split(' ').filter(|w| !w.is_empty()).nth(n).filter(|w| w.len() <= 16) }
+    pub fn x_tall<'a>(t: &'a str) -> &'a str { t }
+    pub fn x_pair<'a>(t: &'a str) -> Result<(&'a str, &'a str), i64> { match t.split_once('=') { Some((k, v)) if k.len() <= 8 && v.len() <= 8 => Ok((k, v)), Some(_) => Err(1), None => Err(0) } }
+    pub fn x_name(n: i64) -> &'static str { if n % 2 == 0 { "even" } else { "odd" } }
     pub fn x_split(n: i64) -> (i64, bool) { (n / 2, n % 2 != 0) }
     pub fn x_try(n: i64) -> Result<i64, bool> { if n >= 0 { Ok(n) } else { Err(n % 2 == 0) } }
     pub fn host_bits(net: &str) -> i64 {
@@ -152,6 +218,13 @@ mod axioms {
             None if net.is_empty() => -1,
             None => 0,
         }
+    }
+    pub fn url_host<'a>(url: &'a str) -> Option<&'a str> {
+        let rest = url.split_once("://")?.1;
+        let authority = rest.split(['/', '?', '#']).next()?;
+        let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+        let host = if host.starts_with('[') { &host[..=host.find(']')?] } else { host.split(':').next()? };
+        (!host.is_empty() && host.len() <= 255).then_some(host)
     }
 }
 "#;
@@ -167,7 +240,7 @@ impl Marked {
     /// 用到了哪些（泛型函数，类型），不重复。
     ///
     /// 先后照的是类型检查出各份的先后：一次调用是在它的参数都查完以后才算数的，所以按各次调用的闭括号排；
-    /// `g_both` 里面用到的那两个，等程序里写出来的调用都过完了才出，排在最后。
+    /// `g_both`、`g_differ` 里面用到的那几个，等程序里写出来的调用都过完了才出，排在最后。
     /// 手写的那种写法照这个先后把函数一个个写出来，两种写法打出来的包才能一个字节不差。
     fn used(&self) -> Vec<(usize, String)> {
         let (text, bytes) = (self.text.as_str(), self.text.as_bytes());
@@ -204,8 +277,13 @@ impl Marked {
             }
         }
         for (k, tag) in out.clone() {
-            // `g_both` 的函数体里先算 `g_keep(b)`，再调用 `g_pick`。
-            for inner in [0, 1].into_iter().filter(|_| CARRIERS[k].0 == "g_both") {
+            // `g_both` 的函数体里先算 `g_keep(b)`，再调用 `g_pick`；`g_differ` 的函数体里调用 `g_same`。
+            let inside: &[usize] = match CARRIERS[k].0 {
+                "g_both" => &[0, 1],
+                "g_differ" => &[8],
+                _ => &[],
+            };
+            for &inner in inside {
                 if !out.iter().any(|(j, t)| *j == inner && *t == tag) {
                     out.push((inner, tag.clone()));
                 }
@@ -234,7 +312,7 @@ impl Marked {
     pub fn carriers(&self) -> String {
         let used = self.used();
         let all = CARRIERS.iter().enumerate().filter(|(k, _)| used.iter().any(|(j, _)| j == k));
-        all.map(|(_, (name, text))| text.replace("#N", "").replace("#G", if *name == "g_left" { "<A, B>" } else { "<T>" }).replace("#T", "T").replace("#A", "A").replace("#B", "B").replace("#M", " max 1M")).collect()
+        all.map(|(_, (name, text))| text.replace("#N", "").replace("#G", generics_of(name)).replace("#T", "T").replace("#A", "A").replace("#B", "B").replace("#M", " max 1M")).collect()
     }
 
     /// 用到的泛型函数的名字。
@@ -367,6 +445,10 @@ impl Gen {
                 }
                 T::Bool => return format!("x_odd({}, {})", self.expr(T::Int, d), self.expr(T::Str, d)),
                 T::OptInt => return format!("x_half({})", self.expr(T::Int, d)),
+                // 交出文字的：多半是守保证的那一条。
+                T::Str if self.rng.chance(75) => return format!("x_head({})", self.expr(T::Str, d)),
+                T::Str => return format!("x_tall({})", self.expr(T::Str, d)),
+                T::OptStr => return format!("x_word({}, {})", self.expr(T::Str, d), self.expr(T::Int, d)),
                 _ => {}
             }
         }
@@ -488,6 +570,12 @@ impl Gen {
     /// 一个给出 `ty`（[`DATA`] 里的第 `i` 个）的表达式：值是从泛型函数里过了一道的。记号见 [`CARRIERS`]。
     fn carried(&mut self, ty: T, i: usize, d: u32) -> String {
         match self.rng.below(12) {
+            // 写着 `Eq` 的：比两个同一种的值，Int、Bool、Str 里挑一种（[`DATA`] 的前三个）。
+            9 | 10 if ty == T::Bool => {
+                let j = self.rng.below(3);
+                let name = if self.rng.chance(60) { "g_same" } else { "g_differ" };
+                format!("{name}@{j}@({}, {})", self.expr(DATA[j].0, d), self.expr(DATA[j].0, d))
+            }
             0 | 1 => format!("g_pick@{i}@({}, {}, {})", self.expr(T::Bool, d.min(1)), self.expr(ty, d), self.expr(ty, d)),
             2 => format!("g_both@{i}@({}, {}, {})", self.expr(T::Bool, d.min(1)), self.expr(ty, d), self.expr(ty, d)),
             3 | 4 if ty == T::Int => format!("g_or@{i}@({}, {})", self.expr(T::OptInt, d), self.expr(ty, d)),

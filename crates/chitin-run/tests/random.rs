@@ -521,7 +521,7 @@ fn trusting(seed: u64, tally: &mut [u32; 8]) {
         assert!(steps <= worst.steps, "{text}\n{texts:?}");
         let asked = match &outcome {
             Ok(_) | Err(Stop::InputTooLong) => false,
-            Err(Stop::Unavailable(why)) if why.contains("x_liar") && why.contains("不守它的保证") => {
+            Err(Stop::Unavailable(why)) if (why.contains("x_liar") || why.contains("x_tall")) && why.contains("不守它的保证") => {
                 tally[4] += 1;
                 true
             }

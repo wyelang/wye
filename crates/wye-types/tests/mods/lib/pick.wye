@@ -3,3 +3,5 @@ fn or<T>(x: Option<T>, fallback: T) -> T { match x { Some(v) => v, None => fallb
 fn first<T>(a: Option<T>, b: Option<T>) -> Option<T> { match a { Some(v) => Some(v), None => b } }
 fn first_or<T>(a: Option<T>, b: Option<T>, fallback: T) -> T { or(first(a, b), fallback) }
 fn nth<T>(a: T, b: T, n: Int) -> T requires n >= 0 && n <= 1 { if n == 0 { a } else { b } }
+// 类型参数带约束的：这种值比得了。
+fn is<T: Eq>(found: Option<T>, wanted: T) -> Bool { match found { Some(v) => v == wanted, None => false } }

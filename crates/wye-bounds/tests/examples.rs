@@ -208,6 +208,59 @@ fn a_probe_that_trusts_an_axiom_says_so_everywhere() {
     assert!(listed.contains(&format!("  公理 2 条：程序外面的代码，函数体不在这里，没有谁核对过。下面每一行都是程序里写的，照着信的：\n    {}\n    {}\n", lines[0], lines[1])), "{listed}");
 }
 
+/// 公理交出文字的探针 `examples/probes/proxy_pass_line.wye`（S17）：卡片上“还你”那一行不再说文字都是切出来的，
+/// 清单里“看得住的”多一样——量文字的长度。
+///
+/// 最坏步数是对着价目表用手算的，一共 348 步外加扫文字的 17624 粒：
+///
+/// - 头一句 `let … else`：10 步（同 `allow_line`）；`trim` 扫 63 + 4096 粒，`strip_prefix` 扫 63 + 4096 + 11 粒。
+/// - 第二句：11 步；`split_once` 扫 63 + 4096 粒。
+/// - 第三句：语句 1、调用 1、参数是一次 `trim`（调用 1、变量 1）、模式 2、else 里 3，**加上公理自己说的 300 步**，共 309 步；
+///   `trim` 扫 63 + 4096 粒。
+/// - `if`：语句 1、if 1、两个 `||` 2、三次比较各 3、里面那句 3，共 16 步。比的是公理交出来的文字：核对的一方不知道它是从哪里来的，
+///   只知道最长 255 字节，三次各照这个数收——63 + 255 粒，再加上对面那段文字的 9、9、5 粒。
+/// - 最后的 `Some(host)` 2 步。
+#[test]
+fn a_probe_whose_axiom_hands_back_text_says_so_too() {
+    let text = std::fs::read_to_string(dir().join("probes").join("proxy_pass_line.wye")).unwrap();
+    let (program, card, bounds) = check_source(&text, None).unwrap_or_else(|d| panic!("{}", d.msg));
+    let steps = (348 * 64 + 4 * (63 + 4096) + 11 + 3 * (63 + 255) + 9 + 9 + 5u64).div_ceil(64);
+    assert_eq!((steps, bounds.steps(), bounds.bytes(), bounds.budget_steps()), (624, 624, 0, 700));
+    assert_eq!(measure(&program), Ok(Measured { steps, bytes: 0 }));
+    let axiom = "url_host(url: Str max 4K) -> Option<Str> max 255，每次调用记 300 步";
+    assert_eq!(card.axioms().iter().map(|a| a.line()).collect::<Vec<_>>(), [axiom]);
+    let want = format!(
+        "\
+探针 proxy_pass_line
+
+给它
+  一段文字，最长 4 KB
+
+还你
+  Option<Str>（里面的文字是从给它的文字里切出来的、写在程序里的，或者下面那几个外面的函数交出来的）
+
+信着的东西（没有核对：这几个函数是程序外面的代码；它们保证什么、一次花多少步，是程序里写的，没有谁查过）
+  {axiom}
+
+碰不了的东西
+  探针自己什么都不碰：不看文件、端口、进程，不能写、不能联网、不能执行命令。上面那几个外面的函数做什么，这里管不了
+
+上限（已核对：最坏情况也不会超过）
+  步数：最坏 624 步，预算 700 步
+  内存：不读文件
+  一定终止：循环都有上界；不会除以零，算术不会溢出
+  公理不在里面：它们的步数是照程序里写的数记的；外面的代码实际花多少、会不会停，这里核对不了
+"
+    );
+    assert_eq!(wye_bounds::card(&card, &bounds), want);
+    assert_eq!(wye_bounds::line(&card, &bounds), "探针，输入最长 4 KB，给出 Option<Str>；自己什么都不碰，信着 1 条公理（url_host）；最坏 624 步（预算 700）；不读文件；一定终止（公理照写的数记）");
+    let listed = wye_bounds::trust(&program, &card, &bounds);
+    assert!(listed.contains(&format!("    {axiom}\n  执行时看得住的：它交出来的值是不是说好的那种、在不在保证的范围里、里面的文字有没有比说好的长。不是的话，这一次调用没有结果\n")), "{listed}");
+    // 公理说的最长多少改小一点，最坏步数跟着小：三次比较照的都是这个数。
+    let shorter = text.replace("max 255", "max 63");
+    assert_eq!(check_source(&shorter, None).unwrap().2.steps(), (348 * 64 + 4 * (63 + 4096) + 11 + 3 * (63 + 63) + 9 + 9 + 5u64).div_ceil(64));
+}
+
 /// 数字每三位一个逗号，和卡片上印的一样。
 fn group(n: u64) -> String {
     let digits = n.to_string();

@@ -143,7 +143,9 @@ impl Card {
     pub fn head(&self) -> String {
         if let Some((params, ret)) = &self.probe {
             let params: Vec<String> = params.iter().map(|max| format!("一段文字，最长 {}", size(*max))).collect();
-            let mut out = format!("探针 {}\n\n给它\n  {}\n\n还你\n  {ret}（里面的文字都是从给它的文字里切出来的，或者写在程序里的）\n", self.name, params.join("\n  "));
+            // 公理交出来的文字，核对的一方说不出是从哪里来的：照实写，不说成“都是切出来的”。
+            let texts = if self.axioms.iter().any(|a| a.text.is_some()) { "里面的文字是从给它的文字里切出来的、写在程序里的，或者下面那几个外面的函数交出来的" } else { "里面的文字都是从给它的文字里切出来的，或者写在程序里的" };
+            let mut out = format!("探针 {}\n\n给它\n  {}\n\n还你\n  {ret}（{texts}）\n", self.name, params.join("\n  "));
             if self.axioms.is_empty() {
                 out += "\n碰不了的东西\n  什么都不碰：不看文件、端口、进程，不能写、不能联网、不能执行命令\n";
             } else {

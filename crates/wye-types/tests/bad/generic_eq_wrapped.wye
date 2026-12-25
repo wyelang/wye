@@ -1,0 +1,3 @@
+// 期望 2:54 `==` 只能比 Int、Str、Bool，这里是 Option<T>
+fn same<T: Eq>(a: Option<T>, b: Option<T>) -> Bool { a == b }
+check t() -> Finding total { if same(Some(1), None) { } Finding::pass() }

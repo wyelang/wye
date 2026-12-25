@@ -43,7 +43,7 @@ pub fn program(p: &Program) -> S {
         let head = [S::atom(format!("#{k}")), S::atom(&f.name), S::list("params", params), ty(&f.ret)].into_iter().chain(contract);
         match f.outside {
             // 公理没有函数体：印出来的是它的契约，和调用一次记多少步。
-            Some(outside) => S::list("axiom", head.chain([S::list("steps", [S::atom(outside.steps.to_string())])])),
+            Some(outside) => S::list("axiom", head.chain(outside.max.map(|max| S::list("max", [S::atom(max.to_string())]))).chain([S::list("steps", [S::atom(outside.steps.to_string())])])),
             None => S::list("fn", head.chain([block(&f.body)])),
         }
     });

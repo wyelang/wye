@@ -59,8 +59,10 @@ pub fn check(p: &Program) -> R<(u64, u64)> {
 }
 
 fn worst(p: &Program) -> R<(u128, u128)> {
-    // 任何一段文字都不会比这更长：文字只能来自文件、写在程序里的字面量、文件名、两张表里的名字，而且只能切短。
+    // 任何一段文字都不会比这更长：文字只能来自文件、写在程序里的字面量、文件名、两张表里的名字、
+    // 公理交出来的（照它写的最长多少），而且只能切短。
     let mut longest = p.params.iter().copied().fold(MAX_NAME, u64::max);
+    longest = p.funcs.iter().filter_map(|f| f.outside.and_then(|o| o.max)).fold(longest, u64::max);
     walk::exprs(p, &mut |e| match &e.kind {
         ExprKind::Str(s) => longest = longest.max(s.len() as u64),
         ExprKind::Call(f @ (Func::FsRead | Func::FsReadDir), args) => {
@@ -117,14 +119,16 @@ fn once(p: &Program, notes: &Notes) -> R<Vec<Option<Once>>> {
             ExprKind::Invoke(j, _) => most = most.max(written.get(*j as usize).copied().unwrap_or(0)),
             _ => {}
         });
-        written.push(most);
+        // 公理没有函数体：它交出来的文字最长多少，是它自己写的那个数。
+        written.push(f.outside.and_then(|o| o.max).map_or(most, |max| most.max(max)));
         let Some(c) = &f.contract else {
             done.push(None);
             continue;
         };
-        // 公理：没有函数体可走。账是它自己说的那个数；交出来的值只知道类型，和它保证的范围。这两样都是信着的。
+        // 公理：没有函数体可走。账是它自己说的那个数；交出来的值只知道类型、它保证的范围，
+        // 和里面的文字最长多少（说不出是从哪里切出来的）。这几样都是信着的。
         if let Some(outside) = &f.outside {
-            let mut out = Run::new(p, 0, Vec::new(), true, &done, notes).any(&f.ret);
+            let mut out = Run::new(p, outside.max.unwrap_or(0), Vec::new(), true, &done, notes).any(&f.ret);
             if let (Some(promise), Val::Int(_)) = (&c.ensures, &out) {
                 out = Val::Int(Span(promise.lo, promise.hi));
             }

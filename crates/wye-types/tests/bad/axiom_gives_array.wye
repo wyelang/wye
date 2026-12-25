@@ -1,0 +1,3 @@
+// 期望 2:34 函数交不出数组
+axiom fn parts(t: Str max 64) -> [Str; max 4] max 8 budget steps 5;
+probe p(line: Str max 64) -> Int budget steps 1000, bytes 1K total { parts(line).len() }

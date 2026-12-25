@@ -1,0 +1,3 @@
+// 期望 2:41 公理交出来的文字的上限要在 1 字节到 1M 之间
+axiom fn head(t: Str max 64) -> Str max 2M budget steps 5;
+probe p(line: Str max 64) -> Bool budget steps 1000 total { head(line).is_empty() }

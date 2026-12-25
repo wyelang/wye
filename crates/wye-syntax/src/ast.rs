@@ -42,9 +42,11 @@ pub struct Use {
 pub struct FnDef {
     pub name: Ident,
     /// `fn or<T>(…)` 里尖括号中的类型参数，每个是一个大写字母。没有写就是空的。
-    pub generics: Vec<Ident>,
+    pub generics: Vec<Generic>,
     pub params: Vec<FnParam>,
     pub ret: Type,
+    /// `-> Str max 64`：交出来的文字最长多少字节。只有公理能写（函数交出来的文字多长是算出来的）。
+    pub ret_max: Option<Max>,
     /// `requires 条件`：对参数的要求。
     pub requires: Option<Expr>,
     /// `ensures 条件`：对交出来的值的承诺，条件里用 `result` 指它。
@@ -53,6 +55,15 @@ pub struct FnDef {
     pub axiom: Option<Axiom>,
     pub body: Block,
     pub span: Span,
+}
+
+/// 一个类型参数：`T`，或者带着约束的 `T: Eq`。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Generic {
+    pub name: Ident,
+    /// `T: Eq` 里的 `Eq` 在哪里。写了它，这种值在函数里可以用 `==`、`!=` 比；
+    /// 调用的地方给的就得是比得了的那几种。约束只有这一种。
+    pub eq: Option<Span>,
 }
 
 /// 公理后面的 `budget steps N`：调用一次记多少步。这个数是信着的，没有谁核对。

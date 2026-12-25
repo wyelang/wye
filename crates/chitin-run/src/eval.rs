@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use wye_core::cost::{self, GRAIN, MAX_FILES, MAX_FILE_NAME, MAX_LISTENERS, MAX_NAME, MAX_PID, MAX_PROCS, SYSTEM};
-use wye_core::ir::{BinOp, Block, Expr, ExprKind, FnContract, Function, Iter, LocalId, Pat, Program, Stmt, UnOp};
+use wye_core::ir::{BinOp, Block, Expr, ExprKind, FnContract, Function, Iter, LocalId, Outside, Pat, Program, Stmt, UnOp};
 use wye_core::rules::MAX_ARRAY;
 use wye_core::stdlib::{Field, Func, Variant};
 use wye_core::ty::Ty;
@@ -178,11 +178,12 @@ impl<'p, 's> Vm<'p, 's> {
 }
 
 /// 外面的代码交出来的一份数据，照 `ty` 这种类型读成值。不是这种类型的就是 `None`。
-/// 文字不收：公理交出来的值里不许有文字（几丁核对过），所以这里也读不出来。
+/// 里面的文字抄一份收下；长不长另外量（[`fits`]）。
 fn typed<'p>(d: &Datum, ty: &Ty) -> Option<Value<'p>> {
     Some(match (d, ty) {
         (Datum::Int(n), Ty::Int) => Value::Int(*n),
         (Datum::Bool(b), Ty::Bool) => Value::Bool(*b),
+        (Datum::Str(s), Ty::Str) => Value::Str(Text::read(s.as_str().into())),
         (Datum::None, Ty::Option(_)) => Value::Option(None),
         (Datum::Some(x), Ty::Option(t)) => Value::Option(Some(Rc::new(typed(x, t)?))),
         (Datum::Ok(x), Ty::Result(t, _)) => Value::Result(Ok(Rc::new(typed(x, t)?))),
@@ -190,6 +191,16 @@ fn typed<'p>(d: &Datum, ty: &Ty) -> Option<Value<'p>> {
         (Datum::Tuple(items), Ty::Tuple(tys)) if items.len() == tys.len() => Value::Tuple(items.iter().zip(tys).map(|(d, t)| typed(d, t)).collect::<Option<Vec<_>>>()?.into()),
         _ => return None,
     })
+}
+
+/// 外面的代码交出来的数据里，每一段文字都不超过 `max` 字节。先照类型读过一遍（[`typed`]）再量：形状是对的，不会深得没边。
+fn fits(d: &Datum, max: u64) -> bool {
+    match d {
+        Datum::Int(_) | Datum::Bool(_) | Datum::None => true,
+        Datum::Str(s) => s.len() as u64 <= max,
+        Datum::Some(x) | Datum::Ok(x) | Datum::Err(x) => fits(x, max),
+        Datum::Tuple(items) => items.iter().all(|x| fits(x, max)),
+    }
 }
 
 /// 公理保证的事，在它这一次交出来的值上成不成立：结果的范围，和结果同参数之间的每一条关系。
@@ -253,8 +264,8 @@ impl<'p> Vm<'p, '_> {
     ///
     /// 步数照公理上写的数记，先付再调用。外面的代码是信着的，可它交出来的值要照契约再看一眼——
     /// 几丁后面的核对（算术不溢出、下标不越界……）都是照着“它守契约”算的，它不守的话这一次就到此为止。
-    fn outside(&mut self, f: &'p Function, steps: u64, vals: &[Value<'p>]) -> R<'p, Value<'p>> {
-        self.pay(steps)?;
+    fn outside(&mut self, f: &'p Function, outside: Outside, vals: &[Value<'p>]) -> R<'p, Value<'p>> {
+        self.pay(outside.steps)?;
         let stop = |why: String| Err(Exit::Stop(Stop::Unavailable(why)));
         let Some(axioms) = self.axioms else { return stop(format!("这里没有提供公理 `{}`", f.name)) };
         let Some(args) = vals.iter().map(datum).collect::<Option<Vec<Datum>>>() else { return broken("给公理的参数不是数据") };
@@ -262,6 +273,10 @@ impl<'p> Vm<'p, '_> {
         let Some(value) = typed(&out, &f.ret) else { return stop(format!("公理 `{}` 交出来的不是它说的 {}", f.name, f.ret)) };
         if !kept(f.contract.as_ref(), &args, &out) {
             return stop(format!("公理 `{}` 交出来的值不守它的保证", f.name));
+        }
+        // 交出来的文字最长多少也是它保证的：后面扫这段文字花的步数，是照这个数算的。
+        if !fits(&out, outside.max.unwrap_or(0)) {
+            return stop(format!("公理 `{}` 交出来的值不守它的保证：里面的文字比它说的最长 {} 字节还长", f.name, outside.max.unwrap_or(0)));
         }
         Ok(value)
     }
@@ -450,8 +465,8 @@ impl<'p> Vm<'p, '_> {
                 if k >= self.unit || vals.len() != f.params as usize {
                     return broken("这个函数不能这样调用");
                 }
-                if let Some(outside) = &f.outside {
-                    return self.outside(f, outside.steps, &vals);
+                if let Some(outside) = f.outside {
+                    return self.outside(f, outside, &vals);
                 }
                 // 没有递归，一个函数同一时刻只在跑一次：参数直接放进它自己的那几个变量里。
                 for (id, v) in (start..).zip(vals) {

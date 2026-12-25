@@ -1,0 +1,3 @@
+// 期望 2:12 类型参数的约束只有 Eq 一种，这里是 `eq`
+fn same<T: eq>(a: T, b: T) -> Bool { a == b }
+check t() -> Finding total { if same(1, 2) { } Finding::pass() }

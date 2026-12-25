@@ -573,7 +573,7 @@ fn damaging_a_function_contract_is_refused() {
 fn damaging_an_axiom_is_refused() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/probes/allow_line.wye");
     let (p, _, bounds) = wye_bounds::check_source(&std::fs::read_to_string(path).unwrap(), None).unwrap();
-    assert_eq!(p.axioms().map(|(k, f)| (k, f.name.as_str(), f.outside)).collect::<Vec<_>>(), [(0, "host_bits", Some(Outside { steps: 200 }))]);
+    assert_eq!(p.axioms().map(|(k, f)| (k, f.name.as_str(), f.outside)).collect::<Vec<_>>(), [(0, "host_bits", Some(Outside { steps: 200, max: None }))]);
     let contract = p.funcs[0].contract.clone().unwrap();
     assert_eq!((&contract.needs[..], contract.ensures.map(|e| (e.lo, e.hi))), (&[Need::Max(4 << 10)][..], Some((-1, 128))));
     let admitted = check(p.clone()).unwrap();
@@ -595,26 +595,27 @@ fn damaging_an_axiom_is_refused() {
     refuse("带着函数体", Layer::Types, "却带着函数体", &|p| p.funcs[0].body.tail = Some(Box::new(Expr { ty: Ty::Int, at, kind: ExprKind::Int(0) })));
     refuse("函数体里有一句话", Layer::Types, "却带着函数体", &|p| p.funcs[0].body.stmts.push(Stmt::Expr(Expr { ty: Ty::Unit, at, kind: ExprKind::Block(Block { stmts: Vec::new(), tail: None, ty: Ty::Unit }) })));
     refuse("函数体的类型不是空的", Layer::Types, "却带着函数体", &|p| p.funcs[0].body.ty = Ty::Int);
-    refuse("一步都不记", Layer::Types, "步数不对", &|p| p.funcs[0].outside = Some(Outside { steps: 0 }));
-    refuse("记得太多", Layer::Types, "步数不对", &|p| p.funcs[0].outside = Some(Outside { steps: 1_000_001 }));
+    refuse("一步都不记", Layer::Types, "步数不对", &|p| p.funcs[0].outside = Some(Outside { steps: 0, max: None }));
+    refuse("记得太多", Layer::Types, "步数不对", &|p| p.funcs[0].outside = Some(Outside { steps: 1_000_001, max: None }));
     refuse("名字不是小写的", Layer::Types, "只能有小写字母", &|p| p.funcs[0].name = "Host_bits".into());
     refuse("名字里有路径", Layer::Types, "只能有小写字母", &|p| p.funcs[0].name = "std::process::exit".into());
     refuse("名字是空的", Layer::Types, "只能有小写字母", &|p| p.funcs[0].name.clear());
     refuse("名字太长", Layer::Types, "太长", &|p| p.funcs[0].name = "a".repeat(65));
     refuse("文字参数没有写最长多少", Layer::Types, "没有写最长多少", &|p| p.funcs[0].contract.as_mut().unwrap().needs[0] = Need::Any);
     refuse("保证的范围是空的", Layer::Types, "对结果的保证不成样子", &|p| p.funcs[0].contract.as_mut().unwrap().ensures = Some(Promise { lo: 1, hi: 0, at }));
-    // 交出来的值里不能有文字：文字从哪里来、最长多少，后面说不出来。
+    // 交出来的值里有文字，就得写着最长多少：后面几层是照这个数算的。没有文字的不许写。
     for ret in [Ty::Str, Ty::option(Ty::Str), Ty::Tuple(vec![Ty::Int, Ty::Str])] {
-        refuse("交出文字", Layer::Types, "里有文字或者数组", &|p| {
+        refuse("交出文字却没说多长", Layer::Types, "却没有写最长多少", &|p| {
             p.funcs[0].ret = ret.clone();
             p.funcs[0].contract.as_mut().unwrap().ensures = None;
         });
     }
+    refuse("没有文字却说了多长", Layer::Types, "里没有文字，却写了最长多少", &|p| p.funcs[0].outside = Some(Outside { steps: 200, max: Some(8) }));
     // 改成一个普通的函数：那就得有函数体，而且交出来的得是它说的类型。
     refuse("不说自己是公理", Layer::Types, "", &|p| p.funcs[0].outside = None);
 
     // 步数是照着记的：公理贵一步，最坏的步数就多一步；贵到超过预算就拒。
-    let dearer = |steps: u64| with(&|p| p.funcs[0].outside = Some(Outside { steps }));
+    let dearer = |steps: u64| with(&|p| p.funcs[0].outside = Some(Outside { steps, max: None }));
     assert_eq!(dearer(201).unwrap().steps(), 575);
     assert_eq!(dearer(226).unwrap().steps(), 600);
     assert_eq!(dearer(227).unwrap_err().layer, Layer::Bounds);
@@ -624,6 +625,34 @@ fn damaging_an_axiom_is_refused() {
     refuse("收的文字短了", Layer::Bounds, "不满足它的要求", &|p| p.funcs[0].contract.as_mut().unwrap().needs[0] = Need::Max((4 << 10) - 1));
     assert_eq!(with(&|p| p.funcs[0].contract.as_mut().unwrap().needs[0] = Need::Max(8 << 10)).unwrap().steps(), 574);
     assert_eq!(with(&|p| p.funcs[0].contract.as_mut().unwrap().ensures = None).unwrap().steps(), 574);
+
+    // 交出文字的公理（S17）：最长多少是照着算的，改它等于改账。
+    let cut = "axiom fn head(t: Str max 64) -> Str max 8 budget steps 5;
+        probe p(line: Str max 64) -> Bool budget steps 11 total { head(line).starts_with(\"x\") }";
+    let (q, ..) = wye_bounds::check_source(cut, None).unwrap();
+    // 方法 1、调用 1、参数 1、文字 1、公理 5 是 9 步，扫 63 + 8 + 1 粒：9 步零 72 粒，进成 11 步。少给一步就拒。
+    assert_eq!(check(q.clone()).unwrap().steps(), 11);
+    let mut less = q.clone();
+    less.contract.steps.as_mut().unwrap().value = 10;
+    assert_eq!(check(less).unwrap_err().layer, Layer::Bounds);
+    let text = |max: Option<u64>| {
+        let mut r = q.clone();
+        r.funcs[0].outside = Some(Outside { steps: 5, max });
+        check(r)
+    };
+    for (max, why) in [(None, "却没有写最长多少"), (Some(0), "最长多少写得不对"), (Some((1 << 20) + 1), "最长多少写得不对")] {
+        let refusal = text(max).expect_err(why);
+        assert!(refusal.layer == Layer::Types && refusal.msg.contains(why), "{refusal}");
+    }
+    // 扫的字节是照它算的：9 步之外是 63 + 最长多少 + 1 粒。说到 64 字节还是 11 步，65 字节就是 12 步，超了预算。
+    assert_eq!(text(Some(1)).unwrap().steps(), 11);
+    assert_eq!(text(Some(64)).unwrap().steps(), 11);
+    assert_eq!(text(Some(65)).unwrap_err().layer, Layer::Bounds);
+    // 数组还是交不出来：和别的函数一样，交出来的得是数据。
+    let mut r = q.clone();
+    r.funcs[0].ret = Ty::Array(Box::new(Ty::Str), 2);
+    let refusal = check(r).expect_err("数组");
+    assert!(refusal.layer == Layer::Types && refusal.msg.contains("不是数据"), "{refusal}");
 
     // 两条公理不能同名：执行的一方是照名字去找外面那段代码的。
     let two = "axiom fn first(n: Int) -> Bool budget steps 3; axiom fn second(n: Int) -> Bool budget steps 4;
@@ -640,7 +669,7 @@ fn damaging_an_axiom_is_refused() {
     let (mut q, ..) = wye_bounds::check_source(&nine, None).unwrap();
     assert!(check(q.clone()).is_ok());
     let last = q.funcs.iter().position(|f| f.name == "a8").unwrap();
-    (q.funcs[last].outside, q.funcs[last].body) = (Some(Outside { steps: 5 }), Block { stmts: Vec::new(), tail: None, ty: Ty::Unit });
+    (q.funcs[last].outside, q.funcs[last].body) = (Some(Outside { steps: 5, max: None }), Block { stmts: Vec::new(), tail: None, ty: Ty::Unit });
     let refusal = check(q).expect_err("九条");
     assert!(refusal.layer == Layer::Types && refusal.msg.contains("公理超过了 8 条"), "{refusal}");
 
@@ -650,7 +679,7 @@ fn damaging_an_axiom_is_refused() {
         if q.funcs.is_empty() {
             continue;
         }
-        q.funcs[0].outside = Some(Outside { steps: 5 });
+        q.funcs[0].outside = Some(Outside { steps: 5, max: None });
         assert!(pack::encode(&q).is_none(), "{name}");
         let refusal = check(q).expect_err(&name);
         assert!(refusal.layer == Layer::Types && refusal.msg.contains("公理只能用在探针里"), "{name}: {refusal}");

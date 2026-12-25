@@ -8,7 +8,7 @@ use crate::ir::{FnContract, Need, Program, Rel};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Written {
     pub name: String,
-    /// `名字(参数: 类型 max N, …) -> 类型`
+    /// `名字(参数: 类型 max N, …) -> 类型`，交出来的值里有文字的话后面还有 ` max N`
     pub head: String,
     /// 对参数的要求，一条一句。核对过：每一处调用给的参数都满足。
     pub requires: Vec<String>,
@@ -16,6 +16,8 @@ pub struct Written {
     pub ensures: Vec<String>,
     /// 调用一次记多少步。也是信着的。
     pub steps: u64,
+    /// 交出来的值里有文字的话，每一段最长多少字节。信着的，执行的时候每次都量。
+    pub text: Option<u64>,
 }
 
 impl Written {
@@ -59,7 +61,8 @@ pub fn written(p: &Program) -> Vec<Written> {
         requires.extend(c.relations.iter().map(|rel| relation(rel, &names)));
         let mut ensures: Vec<String> = c.ensures.iter().filter_map(|promise| range("result", promise.lo, promise.hi)).collect();
         ensures.extend(c.promises.iter().map(|rel| relation(rel, &names)));
-        out.push(Written { name: f.name.clone(), head: format!("{}({}) -> {}", f.name, params.join(", "), f.ret), requires, ensures, steps: outside.steps });
+        let text = outside.max.map_or(String::new(), |max| format!(" max {}", amount(max)));
+        out.push(Written { name: f.name.clone(), head: format!("{}({}) -> {}{text}", f.name, params.join(", "), f.ret), requires, ensures, steps: outside.steps, text: outside.max });
     }
     out
 }

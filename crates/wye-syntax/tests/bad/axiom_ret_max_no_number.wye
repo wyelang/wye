@@ -1,0 +1,3 @@
+// 期望 2:41 max 后面的上限，一个整数
+axiom fn head(t: Str max 64) -> Str max budget steps 5;
+probe p(line: Str max 64) -> Bool budget steps 1000 total { head(line).is_empty() }

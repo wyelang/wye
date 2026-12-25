@@ -3,6 +3,9 @@
 //! 泛型只存在于类型检查之前：调用的地方用到哪几种类型，函数就照着各出一份，出来的每一份都是普通的函数。
 //! 后面几层、程序包、几丁、节点都不知道有过泛型。所以这里要钉住的是三件事：
 //! 出来的和照着每种类型手写一遍的一样；类型参数的值在函数里只能原样传来传去；类型参数是哪一种只从给的参数看。
+//!
+//! 约束只有一种：`<T: Eq>`。写了它，这种值在函数里可以用 `==`、`!=` 比，调用的地方给的只能是 Int、Str、Bool。
+//! 它也只存在于类型检查之前：出来的每一份里比的就是那一种类型的两个值。
 
 use wye_core::ir::{Need, Program};
 use wye_core::{pack, print};
@@ -11,6 +14,7 @@ use wye_types::{check_module, check_source, check_sources};
 
 const OR: &str = "fn or<T>(x: Option<T>, fallback: T) -> T { match x { Some(v) => v, None => fallback } }";
 const KEEP: &str = "fn keep<T>(x: T) -> T { x }";
+const IS: &str = "fn is<T: Eq>(found: Option<T>, wanted: T) -> Bool { match found { Some(value) => value == wanted, None => false } }";
 
 /// 前面带着几个函数的一项检查。
 fn with(fns: &str, stmts: &str) -> String {
@@ -177,6 +181,73 @@ fn a_value_of_a_type_parameter_can_only_be_passed_around() {
     assert!(no(&format!("{KEEP} fn g(x: T) -> Int {{ let _ = x; 1 }}"), "if g(keep(1)) > 0 { }").msg.contains("不认识的类型 `T`"));
     // 两个函数各有各的 T。
     assert_eq!(names(&ok(&format!("{KEEP} {OR}"), "let a: Option<Str> = None; if keep(1) > 0 && or(a, \"\").is_empty() { }")), ["keep<Int>", "or<Str>"]);
+}
+
+/// 类型参数上写了 `: Eq`，这种值就可以比：`==` 和 `!=`，别的还是不行。
+#[test]
+fn an_eq_type_parameter_can_be_compared() {
+    let program = ok(IS, "let a: Option<Int> = None; let b: Option<Str> = None; let c: Option<Bool> = None; if is(a, 1) || is(b, \"x\") || is(c, true) { }");
+    assert_eq!(names(&program), ["is<Int>", "is<Str>", "is<Bool>"]);
+    // 出来的每一份里比的是那一种类型的两个值，和手写的一样；约束没有留下一点痕迹。
+    let text = print::program(&program).compact();
+    assert!(text.contains("(fn #0 is<Int> (params $3 $4) Bool (block Bool (value (match Bool $3 (arm (Some $5) (== $5 $4)) (arm None false)))))"), "{text}");
+    assert!(!program.locals.iter().any(|l| l.ty.has_param()));
+    let by_hand = "fn is_int(found: Option<Int>, wanted: Int) -> Bool { match found { Some(value) => value == wanted, None => false } } \
+        fn is_str(found: Option<Str>, wanted: Str) -> Bool { match found { Some(value) => value == wanted, None => false } } \
+        fn is_bool(found: Option<Bool>, wanted: Bool) -> Bool { match found { Some(value) => value == wanted, None => false } }";
+    let written = ok(by_hand, "let a: Option<Int> = None; let b: Option<Str> = None; let c: Option<Bool> = None; if is_int(a, 1) || is_str(b, \"x\") || is_bool(c, true) { }");
+    assert_eq!(pack::encode(&program).unwrap(), pack::encode(&written).unwrap());
+    // `!=` 也行；几个类型参数各写各的，没写的那个照旧只能传来传去。
+    ok("fn pick<A: Eq, B>(a: A, b: A, yes: B, no: B) -> B { if a != b { yes } else { no } }", "if pick(1, 2, \"x\", \"y\").is_empty() { } if pick(\"a\", \"b\", 1, 2) > 0 { } if pick(true, false, true, false) { }");
+    // 带契约的也一样。
+    ok("fn same<T: Eq>(a: T max 4K, b: T max 4K) -> Bool { a == b }", "if same(\"a\", \"b\") && same(1, 2) { }");
+    // 约束跟着传下去：自己不比、交给写着 Eq 的那一个，也算用到了。
+    let program = ok("fn same<T: Eq>(a: T, b: T) -> Bool { a == b } fn differ<U: Eq>(a: U, b: U) -> Bool { !same(a, b) }", "if differ(1, 2) && differ(\"a\", \"b\") { }");
+    assert_eq!(names(&program), ["same<Int>", "same<Str>", "differ<Int>", "differ<Str>"]);
+    // 没有约束的类型参数，还是不能比；提示里教怎么写。
+    let d = no("fn same<T>(a: T, b: T) -> Bool { a == b }", "if same(1, 2) { }");
+    assert!(d.msg.contains("`==` 只能比 Int、Str、Bool，这里是 T") && d.hint.unwrap().contains("fn 名字<T: Eq>(…)"));
+    // Eq 只管相等：比大小、运算、方法、拆开，照旧都不行。
+    for (body, said) in [
+        ("a < b || a == b", "`<` 左边要的是 Int，这里是 T"),
+        ("a == b && a + 1 > 0", "`+` 左边要的是 Int，这里是 T"),
+        ("a == b && a.is_empty()", "T 没有 `.is_empty()` 这个方法"),
+        ("a == b && match a { 1 => true, _ => false }", "这里的值是 T，模式却是"),
+        ("a == 1 && a == b", "`==` 两边要是同一种值，这里左边是 T，右边是 Int"),
+        ("Some(a) == Some(b) && a == b", "`==` 只能比 Int、Str、Bool，这里是 Option<T>"),
+        ("(a, b) == (b, a) && a == b", "`==` 只能比 Int、Str、Bool，这里是 (T, T)"),
+    ] {
+        let d = no(&format!("fn f<T: Eq>(a: T, b: T) -> Bool {{ {body} }}"), "if f(1, 2) { }");
+        assert!(d.msg.contains(said), "{body}: {}", d.msg);
+    }
+    // 两个类型参数各有各的 Eq，也不能互相比：它们可以是不同的两种。
+    assert!(no("fn f<A: Eq, B: Eq>(a: A, b: B) -> Bool { a == b }", "if f(1, 1) { }").msg.contains("两边要是同一种值，这里左边是 A，右边是 B"));
+}
+
+/// 写着 `Eq` 的类型参数只收 Int、Str、Bool：在调用的地方拒，报在把它定下来的那个参数上。
+#[test]
+fn an_eq_type_parameter_takes_only_what_can_be_compared() {
+    for (stmts, given) in [
+        ("let a: Option<Option<Int>> = None; if is(a, Some(1)) { }", "Option<Int>"),
+        ("if is(Some((1, \"a\")), (1, \"a\")) { }", "(Int, Str)"),
+        ("if is(Some(Some(true)), Some(true)) { }", "Option<Bool>"),
+    ] {
+        let d = check_source(&format!("{IS} check t() -> Finding budget steps 1000 total {{ {stmts} Finding::pass() }}")).expect_err(stmts);
+        assert!(d.msg.contains(&format!("`is` 的类型参数 T 写着 Eq，要的是能用 == 比的值，这里给的是 {given}")), "{stmts}: {}", d.msg);
+        assert!(d.hint.unwrap().contains("Int、Str、Bool"), "{stmts}");
+    }
+    // 不是数据的，先被“要的是数据”那一条拒。
+    assert!(no("fn same<T: Eq>(a: T, b: T) -> Bool { a == b }", "if same(Finding::pass(), Finding::pass()) { }").msg.contains("要的是数据"));
+    // 别的泛型函数把自己没有约束的类型参数交过来：查那个函数的定义时就拒，不等到用的时候。
+    let d = no(&format!("{IS} fn has<U>(x: U) -> Bool {{ is(Some(x), x) }}"), "if has(1) { }");
+    assert!(d.msg.contains("`is` 的类型参数 T 写着 Eq") && d.msg.contains("这里给的是 U") && d.hint.unwrap().contains("<U: Eq>"), "{}", d.msg);
+    // 装着类型参数的也不行：Option<U> 不是比得了的那几种，哪怕 U 写了 Eq。
+    let d = no(&format!("{IS} fn has<U: Eq>(x: U) -> Bool {{ x == x && is(Some(Some(x)), Some(x)) }}"), "if has(1) { }");
+    assert!(d.msg.contains("这里给的是 Option<U>"), "{}", d.msg);
+    // 写了约束却没有比过：多余的约束只会让调用的地方少了能给的类型。
+    let d = no("fn keep<T: Eq>(x: T) -> T { x }", "if keep(1) > 0 { }");
+    assert!(d.msg.contains("类型参数 `T` 写了 Eq，函数里却没有比过这种值") && d.hint.unwrap().contains("去掉 `: Eq`"));
+    assert!(no("fn f<A: Eq, B: Eq>(a: A, b: A, c: B) -> B { if a == b { c } else { c } }", "if f(1, 2, 3) > 0 { }").msg.contains("类型参数 `B` 写了 Eq"));
 }
 
 /// 泛型函数调用泛型函数：查定义的时候只记下调用了谁；真用到哪一种，照着那一种一路出下去。

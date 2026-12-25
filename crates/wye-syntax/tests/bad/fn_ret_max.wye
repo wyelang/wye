@@ -1,0 +1,3 @@
+// 期望 2:24 函数的返回类型后面不写 max
+fn head(t: Str) -> Str max 8 { t }
+probe p(line: Str max 64) -> Bool budget steps 1000 total { head(line).is_empty() }

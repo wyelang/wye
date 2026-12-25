@@ -170,10 +170,11 @@ pub fn functions_on_this_stack(program: &Program) -> R<Vec<(String, u64)>> {
     Ok(out)
 }
 
-/// 程序里任何一段文字都不会比这更长：文字只能来自读进来的文件、写在程序里的字面量、文件名、端口表和进程表里的名字，
-/// 而且只能切短，不能拼长。
+/// 程序里任何一段文字都不会比这更长：文字只能来自读进来的文件、写在程序里的字面量、文件名、端口表和进程表里的名字、
+/// 公理交出来的（照它写的最长多少），而且只能切短，不能拼长。
 fn longest(program: &Program) -> u64 {
     let mut longest = program.params.iter().copied().fold(MAX_NAME, u64::max);
+    longest = program.funcs.iter().filter_map(|f| f.outside.and_then(|o| o.max)).fold(longest, u64::max);
     walk::exprs(program, &mut |e| match &e.kind {
         ExprKind::Str(s) => longest = longest.max(s.len() as u64),
         ExprKind::Call(func @ (Func::FsRead | Func::FsReadDir), args) => {
@@ -212,15 +213,17 @@ fn summaries(program: &Program, notes: &Notes) -> R<Vec<Option<Summary>>> {
             ExprKind::Invoke(k, _) => most = most.max(written.get(*k as usize).copied().unwrap_or(0)),
             _ => {}
         });
-        written.push(most);
+        // 公理没有函数体：它交出来的文字最长多少，是它自己写的那个数。
+        written.push(func.outside.and_then(|o| o.max).map_or(most, |max| most.max(max)));
     }
     let mut done: Vec<Option<Summary>> = Vec::with_capacity(program.funcs.len());
     for (k, func) in program.funcs.iter().enumerate() {
         let summary = match &func.contract {
-            // 公理：没有函数体可走。账是它自己说的那个数；交出来的值只知道类型，和它保证的范围。这两样都是信着的。
+            // 公理：没有函数体可走。账是它自己说的那个数；交出来的值只知道类型、它保证的范围，
+            // 和里面的文字最长多少（说不出是从哪里切出来的）。这几样都是信着的。
             Some(contract) if func.outside.is_some() => {
-                let steps = func.outside.map_or(0, |o| o.steps);
-                let mut value = Cx::new(program, 0, Vec::new(), true, &done, notes).top(&func.ret);
+                let (steps, text) = func.outside.map_or((0, 0), |o| (o.steps, o.max.unwrap_or(0)));
+                let mut value = Cx::new(program, text, Vec::new(), true, &done, notes).top(&func.ret);
                 if let (Some(promise), Abs::Int(_)) = (&contract.ensures, &value) {
                     value = Abs::Int(Range { lo: promise.lo, hi: promise.hi });
                 }

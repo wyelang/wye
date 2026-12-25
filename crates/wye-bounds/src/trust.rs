@@ -80,7 +80,11 @@ pub fn trust(program: &Program, card: &Card, bounds: &Bounds) -> String {
         for axiom in axioms {
             out += &format!("    {}\n", axiom.line());
         }
-        out += "  执行时看得住的：它交出来的值是不是说好的那种、在不在保证的范围里。不是的话，这一次调用没有结果\n";
+        out += if axioms.iter().any(|a| a.text.is_some()) {
+            "  执行时看得住的：它交出来的值是不是说好的那种、在不在保证的范围里、里面的文字有没有比说好的长。不是的话，这一次调用没有结果\n"
+        } else {
+            "  执行时看得住的：它交出来的值是不是说好的那种、在不在保证的范围里。不是的话，这一次调用没有结果\n"
+        };
         out += "  看不住的：它实际花多少步、会不会停、碰了什么。这几样只能去读那段代码\n";
     }
 
