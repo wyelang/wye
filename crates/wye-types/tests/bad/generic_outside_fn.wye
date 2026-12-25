@@ -1,0 +1,2 @@
+// 期望 2:37 单个大写字母是泛型函数的类型参数
+check t() -> Finding total { let n: T = 1; if n > 0 { } Finding::pass() }

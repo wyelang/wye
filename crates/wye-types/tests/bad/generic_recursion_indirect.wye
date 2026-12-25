@@ -1,0 +1,4 @@
+// 期望 3:23 绕了一圈又调用了自己
+fn f<T>(x: T) -> Int { let _ = x; g(1) }
+fn g(n: Int) -> Int { f(Some(n)) }
+check t() -> Finding total { if f(1) > 0 { } Finding::pass() }

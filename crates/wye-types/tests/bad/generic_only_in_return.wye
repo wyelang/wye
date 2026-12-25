@@ -1,0 +1,3 @@
+// 期望 2:6 类型参数 `T` 没有出现在参数的类型里
+fn f<T>(x: Int) -> Option<T> { if x > 0 { } None }
+check t() -> Finding total { match f(1) { Some(n) => { if n > 0 { } } None => {} } Finding::pass() }

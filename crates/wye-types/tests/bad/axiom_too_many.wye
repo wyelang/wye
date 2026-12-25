@@ -1,0 +1,11 @@
+// 期望 10:10 一个探针最多用 8 条公理
+axiom fn a0(n: Int) -> Bool budget steps 5;
+axiom fn a1(n: Int) -> Bool budget steps 5;
+axiom fn a2(n: Int) -> Bool budget steps 5;
+axiom fn a3(n: Int) -> Bool budget steps 5;
+axiom fn a4(n: Int) -> Bool budget steps 5;
+axiom fn a5(n: Int) -> Bool budget steps 5;
+axiom fn a6(n: Int) -> Bool budget steps 5;
+axiom fn a7(n: Int) -> Bool budget steps 5;
+axiom fn a8(n: Int) -> Bool budget steps 5;
+probe p(line: Str max 64) -> Int budget steps 1000 total { if line.is_empty() { return 0; } if a0(0) { return 0; } if a1(1) { return 1; } if a2(2) { return 2; } if a3(3) { return 3; } if a4(4) { return 4; } if a5(5) { return 5; } if a6(6) { return 6; } if a7(7) { return 7; } if a8(8) { return 8; } 9 }

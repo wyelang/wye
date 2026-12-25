@@ -1,0 +1,3 @@
+// 期望 3:44 类型参数 T 要的是数据，这里给的是 Seq<Str>
+fn keep<T>(x: T) -> T { x }
+check t() -> Finding total { for _ in keep("a b".split(" ")) { } Finding::pass() }

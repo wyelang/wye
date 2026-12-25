@@ -1,0 +1,12 @@
+// 期望 9:39 一共出了 256 份
+fn a0<T>(x: T) -> Int { a1(Some(x)) + a1((x, 1)) }
+fn a1<T>(x: T) -> Int { a2(Some(x)) + a2((x, 1)) }
+fn a2<T>(x: T) -> Int { a3(Some(x)) + a3((x, 1)) }
+fn a3<T>(x: T) -> Int { a4(Some(x)) + a4((x, 1)) }
+fn a4<T>(x: T) -> Int { a5(Some(x)) + a5((x, 1)) }
+fn a5<T>(x: T) -> Int { a6(Some(x)) + a6((x, 1)) }
+fn a6<T>(x: T) -> Int { a7(Some(x)) + a7((x, 1)) }
+fn a7<T>(x: T) -> Int { a8(Some(x)) + a8((x, 1)) }
+fn a8<T>(x: T) -> Int { a9(Some(x)) + a9((x, 1)) }
+fn a9<T>(x: T) -> Int { let _ = x; 1 }
+check t() -> Finding total { if a0(1) > 0 { } Finding::pass() }

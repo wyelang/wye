@@ -1,0 +1,3 @@
+// 期望 2:13 这一次调用里它是 Str
+fn first<T>(x: T, n: Int) -> T requires n >= 0 { let _ = n; x }
+check t() -> Finding total { if first(1, 0) > 0 { } if first("a", 0) == "a" { } Finding::pass() }

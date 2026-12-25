@@ -29,9 +29,11 @@
 mod bounds;
 mod form;
 mod linear;
+mod trust;
 mod value;
 
 pub use bounds::{functions, functions_on_this_stack, measure, measure_on_this_stack, prove, prove_on_this_stack, Measured};
+pub use trust::trust;
 
 use wye_core::ir::{At, Program};
 use wye_perms::card::{size, thousands};
@@ -192,12 +194,18 @@ pub fn check_sources(sources: &mut Sources, find: Find, policy: Option<&Policy>)
 
 /// 整张卡片：权限那一层核对过的部分，接上这一层核对过的上限。
 pub fn card(card: &Card, bounds: &Bounds) -> String {
-    format!("{}\n{}", card.head(), bounds.text())
+    let mut out = format!("{}\n{}", card.head(), bounds.text());
+    // 用了公理的探针：上面核对的只是探针自己的那一部分。
+    if !card.axioms().is_empty() {
+        out += "  公理不在里面：它们的步数是照程序里写的数记的；外面的代码实际花多少、会不会停，这里核对不了\n";
+    }
+    out
 }
 
 /// 一行话的版本。
 pub fn line(card: &Card, bounds: &Bounds) -> String {
-    format!("{}；{}", card.summary(), bounds.summary())
+    let trusted = if card.axioms().is_empty() { "" } else { "（公理照写的数记）" };
+    format!("{}；{}{trusted}", card.summary(), bounds.summary())
 }
 
 fn span(at: At) -> Span {

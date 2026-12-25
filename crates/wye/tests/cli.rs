@@ -25,7 +25,7 @@ fn scratch(name: &str, text: &[u8]) -> String {
 fn the_examples_pass_all_four_layers() {
     let (code, out, err) = wye(&["check", "examples"]);
     assert_eq!((code, err.as_str()), (0, ""), "{out}");
-    assert_eq!(out.matches("通过（语法、类型、权限、预算）").count(), 17, "{out}");
+    assert_eq!(out.matches("通过（语法、类型、权限、预算）").count(), 18, "{out}");
     // 靠变量之间的关系算出来的地方，说一声；别的样例没有这句话。
     assert_eq!(out.matches("带着 1 条理由：有的地方是靠变量之间的关系算出来的，节点上的几丁会照着理由再核对一遍").count(), 1, "{out}");
     assert_eq!(out.matches("靠变量之间的关系").count(), 1, "{out}");
@@ -33,7 +33,7 @@ fn the_examples_pass_all_four_layers() {
 
     let (code, out, _) = wye(&["check", "--policy", "examples/sample.policy", "examples"]);
     assert_eq!(code, 0);
-    assert_eq!(out.matches("通过（语法、类型、权限、预算、示例的政策）").count(), 17, "{out}");
+    assert_eq!(out.matches("通过（语法、类型、权限、预算、示例的政策）").count(), 18, "{out}");
 
     let (code, out, _) = wye(&["check", "--card", "examples/07_ssh_password_login.wye"]);
     assert_eq!(code, 0);
@@ -42,7 +42,7 @@ fn the_examples_pass_all_four_layers() {
     }
 
     let (code, out, _) = wye(&["parse", "examples"]);
-    assert_eq!((code, out.matches("语法通过").count()), (0, 17));
+    assert_eq!((code, out.matches("语法通过").count()), (0, 18));
     assert!(out.contains("只看了语法，没有核对"));
 }
 
@@ -219,6 +219,64 @@ fn a_probe_becomes_rust_and_never_a_package() {
     for args in [&["rust"][..], &["rust", source], &["rust", "-o", &made], &["rust", source, "--fast", "-o", &made]] {
         assert_eq!(wye(args).0, 2, "{args:?}");
     }
+}
+
+/// 可信基清单（`wye trust`）：核对过的、信着的、没有人保证的，一样一样列出来。公理在卡片上和清单里都印着。
+#[test]
+fn the_trusted_base_of_a_program_is_listed() {
+    let source = "examples/probes/allow_line.wye";
+    let axiom = "host_bits(net: Str max 4K) -> Int，保证 result >= -1 && result <= 128，每次调用记 200 步";
+    let (code, out, err) = wye(&["check", "--card", source]);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    assert!(out.contains("probe allow_line　探针，输入最长 4 KB，给出 Option<Int>；自己什么都不碰，信着 1 条公理（host_bits）；最坏 574 步（预算 600）；不读文件；一定终止（公理照写的数记）"), "{out}");
+    assert!(out.contains(&format!("  信着的东西（没有核对：这几个函数是程序外面的代码；它们保证什么、一次花多少步，是程序里写的，没有谁查过）\n    {axiom}\n")), "{out}");
+
+    let (code, out, err) = wye(&["trust", source]);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    for line in [
+        "  可信基清单：探针 allow_line",
+        "  核对过的（写程序的一侧查一遍；几丁照自己的那份规则从头再查一遍，两边都过了才算）",
+        "  信着的：检查器和执行的一方",
+        "  信着的：这个程序自己带来的",
+        "    公理 1 条：程序外面的代码，函数体不在这里，没有谁核对过。下面每一行都是程序里写的，照着信的：",
+        &format!("      {axiom}"),
+        "  信着的：别人的",
+        "  没有人保证的",
+    ] {
+        assert!(out.lines().any(|l| l == line), "少了一行「{line}」：\n{out}");
+    }
+    let (_, out, _) = wye(&["trust", "--json", source]);
+    assert!(out.contains("\"ok\":true,\"probe\":\"allow_line\"") && out.contains("\"trust\":\"可信基清单：探针 allow_line\\n") && out.contains(&format!("\\n    {axiom}\\n")), "{out}");
+    // 没有用公理的也有这一段，写明没有。给目录就是里面每个程序一份。
+    let (code, out, err) = wye(&["trust", "examples"]);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    assert_eq!(out.matches("  可信基清单：检查 ").count(), 18, "{out}");
+    assert_eq!(out.matches("    没有。它没有用公理：除了标准库，不调用程序外面的任何代码").count(), 18, "{out}");
+    assert!(out.contains("    替程序碰系统的那一层（这个程序用到 fs::read）"), "{out}");
+    // 模块没有清单；没过检查的也没有。
+    let (code, out, _) = wye(&["trust", "examples/modules/text.wye"]);
+    assert!(code == 0 && out.contains("模块没有自己的可信基清单") && !out.contains("  可信基清单："), "{out}");
+    let (code, out, err) = wye(&["trust", "crates/wye-bounds/tests/bad/axiom_result_unbounded.wye"]);
+    assert!(code == 1 && !out.contains("可信基清单") && !err.contains("可信基清单"), "{out}{err}");
+    assert_eq!(wye(&["trust"]).0, 2);
+
+    // 写成 Rust：公理不在生成的文件里，只有对它的调用；去哪里找它可以改。打不成程序包。
+    let made = scratch("trusting.rs", b"");
+    let (code, out, err) = wye(&["rust", source, "-o", &made]);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    let text = std::fs::read_to_string(&made).unwrap();
+    assert!(text.contains("//! 这个文件里的探针用了公理：程序外面的代码，没有核对过。下面这几个函数要放在 `super::axioms` 里：\n//!\n//!     pub fn host_bits(net: &str) -> i64\n"), "{text}");
+    assert!(text.contains("let r = super::axioms::host_bits(a0_0); if !(r >= -1i64 && r <= 128i64) { return Err(Refused::Broken); } r") && !text.contains("fn allow_line__host_bits"), "{text}");
+    assert!(text.contains(&format!("/// 信着的、没有核对的外面的代码（在 `super::axioms` 里）：{axiom}\n")), "{text}");
+    let (code, _, err) = wye(&["rust", source, "--axioms", "crate::outside", "-o", &made]);
+    assert_eq!((code, err.as_str()), (0, ""));
+    let text = std::fs::read_to_string(&made).unwrap();
+    assert!(text.contains("要放在 `crate::outside` 里") && text.contains("crate::outside::host_bits(a0_0)") && !text.contains("super::axioms"), "{text}");
+    std::fs::remove_file(&made).unwrap();
+    let (code, _, err) = wye(&["rust", source, "--axioms", "crate::outside; fn evil()", "-o", &made]);
+    assert!(code == 1 && err.contains("不是一个模块的路径") && !Path::new(&made).exists(), "{err}");
+    let (code, _, err) = wye(&["build", source, "-o", &made]);
+    assert!(code == 1 && err.contains("打不成程序包") && !Path::new(&made).exists(), "{err}");
 }
 
 /// 修复：检查、卡片、打包都认得它；打出来是版本 5 的包，写不成 Rust。

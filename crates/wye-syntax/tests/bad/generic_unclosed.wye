@@ -1,0 +1,3 @@
+// 期望 2:10 T 代表某一种数据
+fn keep<T(x: T) -> T { x }
+check t() -> Finding total { if keep(1) > 0 { } Finding::pass() }

@@ -1,0 +1,3 @@
+// 期望 3:74 Int 没有 `.is_empty()` 这个方法
+axiom fn port(t: Str max 64) -> Int budget steps 5;
+probe p(line: Str max 64) -> Int budget steps 1000 total { if port(line).is_empty() { 0 } else { 1 } }

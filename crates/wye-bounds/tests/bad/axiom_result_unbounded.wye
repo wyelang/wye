@@ -1,0 +1,3 @@
+// 期望 3:60 这里可能算出超出 Int 范围的数
+axiom fn port(t: Str max 64) -> Int budget steps 5;
+probe p(line: Str max 64) -> Int budget steps 1000 total { port(line) + 1 }

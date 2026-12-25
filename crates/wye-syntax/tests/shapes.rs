@@ -60,6 +60,23 @@ fn a_probe_has_parameters_and_a_return_type() {
     assert!(parse("probe p(a: Str max 1M) -> Int { 1 }").is_ok());
 }
 
+/// 公理：`axiom fn 名字(参数) -> 类型 [requires …] [ensures …] budget steps N;`，没有函数体。
+#[test]
+fn an_axiom_is_a_function_without_a_body() {
+    let show = |text: &str| dump::file(&parse(text).unwrap()).compact();
+    let shown = show("axiom fn host_bits(net: Str max 4K) -> Int ensures result >= -1 && result <= 128 budget steps 200;\nprobe p(line: Str max 64) -> Int budget steps 300 total { host_bits(line) }");
+    assert!(shown.contains("(axiom host_bits (params (net Str (max 4096))) (-> Int) (ensures (&& (>= result (neg 1)) (<= result 128))) (steps 200))"), "{shown}");
+    assert!(shown.contains("(block (value (call host_bits line)))"), "{shown}");
+    // 写在探针后面也行；requires 在 ensures 前面，budget 在最后。
+    let shown = show("probe p(line: Str max 64) -> Int budget steps 300 total { between(1, 2) }\naxiom fn between(lo: Int, hi: Int) -> Int requires lo <= hi ensures result >= lo budget steps 9;");
+    assert!(shown.contains("(axiom between (params (lo Int) (hi Int)) (-> Int) (requires (<= lo hi)) (ensures (>= result lo)) (steps 9))"), "{shown}");
+    // `axiom` 只有在最外层、后面跟着 fn 才是这个意思；别处不能当名字用。
+    assert!(parse("probe p(line: Str max 64) -> Int { let axiom = 1; 2 }").unwrap_err().msg.contains("`axiom` 是保留字，不能当名字用"));
+    assert!(parse("probe p(line: Str max 64) -> Int { axiom fn f(n: Int) -> Int budget steps 5; 2 }").unwrap_err().msg.contains("公理只能写在文件的最外层"));
+    // 模块里不许有公理。
+    assert!(parse_module("m", "axiom fn f(n: Int) -> Int budget steps 5;\nfn g(n: Int) -> Int { n }").unwrap_err().msg.contains("公理不能写在模块里"));
+}
+
 #[test]
 fn a_fix_says_what_it_changes() {
     let show = |text: &str| dump::file(&parse(text).unwrap()).compact();
@@ -239,6 +256,38 @@ fn functions_sit_outside_the_check() {
     assert!(e(&format!("fn yes(mut a: Int) -> Bool {{ true }} {check}")).msg.contains("函数的参数不能改"));
     assert!(e(&format!("fn yes(a) -> Bool {{ true }} {check}")).msg.contains("没有写类型"));
     assert!(e(&format!("fn Yes() -> Bool {{ true }} {check}")).msg.contains("小写字母开头"));
+    // 泛型函数：名字后面的尖括号里是类型参数，每个一个大写字母。参数和返回类型里用到它的地方读成普通的类型名，是不是类型参数类型检查时才分。
+    assert_eq!(
+        show("fn or<T>(x: Option<T>, d: T) -> T { d } fn swap<A, B,>(p: (A, B)) -> (B, A) { p } check c() -> Finding { x }"),
+        "(file (fn or (generics T) (params (x (Option T)) (d T)) (-> T) (block (value d))) (fn swap (generics A B) (params (p (tuple A B))) (-> (tuple B A)) (block (value p))) (check c (-> Finding) (block (value x))))"
+    );
+    // 带契约的也一样写；`max` 可以写在类型参数上。
+    assert_eq!(show("fn f<T>(x: T max 4K, n: Int) -> T requires n > 0 { x } check c() -> Finding { x }"), "(file (fn f (generics T) (params (x T (max 4096)) (n Int)) (-> T) (requires (> n 0)) (block (value x))) (check c (-> Finding) (block (value x))))");
+    // 没有类型参数的函数印出来和以前一样。
+    assert!(!show("fn f(n: Int) -> Int { n } check c() -> Finding { x }").contains("generics"));
+    for (src, said) in [
+        ("fn f<t>(x: t) -> t { x }", "类型参数的名字要是一个大写字母"),
+        ("fn f<Item>(x: Item) -> Item { x }", "类型参数的名字要是一个大写字母"),
+        ("fn f<T: Ord>(x: T) -> T { x }", "类型参数后面不写约束"),
+        ("fn f<T = Int>(x: T) -> T { x }", "类型参数没有默认值"),
+        ("fn f<>(x: Int) -> Int { x }", "尖括号里没有写类型参数"),
+        ("fn f<T, T>(x: T) -> T { x }", "类型参数 `T` 写了两次"),
+        ("fn f<A, B, C, D, E>(a: A, b: B, c: C, d: D, e: E) -> A { a }", "一个函数最多 4 个类型参数"),
+        ("fn f<T(x: T) -> T { x }", "`,` 或 `>`"),
+        ("fn f<T x: T) -> T { x }", "`,` 或 `>`"),
+        ("fn f<1>(x: Int) -> Int { x }", "类型参数的名字"),
+    ] {
+        assert!(e(&format!("{src} {check}")).msg.contains(said), "{src}: {}", e(&format!("{src} {check}")).msg);
+    }
+    // 四个是许的。
+    assert!(parse(&format!("fn f<A, B, C, D>(a: A, b: B, c: C, d: D) -> A {{ a }} {check}")).is_ok());
+    // 调用的时候不写类型参数；check、probe、fix 不带类型参数。
+    assert!(err("let a = f::<Int>(1);").msg.contains("调用的时候不写类型参数"));
+    assert!(e("check c<T>() -> Finding { x }").msg.contains("check 不带类型参数"));
+    assert!(e("probe p<T>(a: Str max 8) -> Bool { true }").msg.contains("probe 不带类型参数"));
+    assert!(e("fix f<T>() -> Outcome { x }").msg.contains("fix 不带类型参数"));
+    // 尖括号在别处还是比大小。
+    assert_eq!(expr("a < b"), "(< a b)");
     // 别的定义还是没有。
     assert!(e(&format!("struct A {{}} {check}")).msg.contains("现在还不支持 `struct`"));
 }

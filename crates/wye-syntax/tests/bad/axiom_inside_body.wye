@@ -1,0 +1,5 @@
+// 期望 3:5 公理只能写在文件的最外层
+probe p(line: Str max 64) -> Int budget steps 1000 total {
+    axiom fn port(t: Str max 64) -> Int budget steps 5;
+    port(line)
+}

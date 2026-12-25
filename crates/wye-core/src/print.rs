@@ -40,7 +40,12 @@ pub fn program(p: &Program) -> S {
             let promises = (!c.promises.is_empty()).then(|| S::list("promises", c.promises.iter().map(rel)));
             S::list("contract", [S::list("needs", needs)].into_iter().chain(ensures).chain(relations).chain(promises))
         });
-        S::list("fn", [S::atom(format!("#{k}")), S::atom(&f.name), S::list("params", params), ty(&f.ret)].into_iter().chain(contract).chain([block(&f.body)]))
+        let head = [S::atom(format!("#{k}")), S::atom(&f.name), S::list("params", params), ty(&f.ret)].into_iter().chain(contract);
+        match f.outside {
+            // 公理没有函数体：印出来的是它的契约，和调用一次记多少步。
+            Some(outside) => S::list("axiom", head.chain([S::list("steps", [S::atom(outside.steps.to_string())])])),
+            None => S::list("fn", head.chain([block(&f.body)])),
+        }
     });
     // 理由：说的是第几个表达式、是什么，然后是 mu 和（第几条关系，乘数）。
     let proofs = (!p.proofs.is_empty()).then(|| {

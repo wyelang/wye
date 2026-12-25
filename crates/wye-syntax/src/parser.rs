@@ -17,6 +17,9 @@ pub const MAX_DEPTH: u32 = 64;
 /// 探针的一个参数、带契约的函数的一个参数，最长这么多字节。和 `wye_core::cost::MAX_INPUT` 一样（测试卡着）。
 pub const MAX_INPUT: u64 = 1 << 20;
 
+/// 一个泛型函数最多这么多个类型参数。
+pub const MAX_TPARAMS: usize = 4;
+
 /// 契约里现在能写的词。
 const CONTRACT_WORDS: &str = "reads、stats、sees、budget、total";
 /// 修复的契约里多一个词。
@@ -227,6 +230,10 @@ impl Parser {
             funcs.push(self.func()?);
         }
         if self.at(&Tok::Eof) {
+            // 公理是程序外面的代码，得和用它的探针写在同一个文件里，让看这个文件的人一眼看全。
+            if let Some(f) = funcs.iter().find(|f| f.axiom.is_some()) {
+                return Err(Diag::new(f.name.span, "公理不能写在模块里").hint("公理是对程序外面的代码的假设，没有谁核对。它要和用它的探针写在同一个文件里：看这个文件的人要能一眼看全信了什么"));
+            }
             return match want {
                 _ if funcs.is_empty() && want != Want::Module => Err(Diag::new(self.prev_end(), "文件里没有 check").hint("use 只是把函数引进来。再写一项检查：check 名字() -> Finding … { … }")),
                 _ if funcs.is_empty() => Err(Diag::new(self.prev_end(), "模块里没有函数").hint(NO_FUNCS)),
@@ -263,6 +270,10 @@ impl Parser {
         while self.at_fn() {
             funcs.push(self.func()?);
         }
+        // 公理只给探针用：检查和修复是下发到节点上执行的，节点上没有外面的代码。
+        if let Some(f) = funcs.iter().find(|f| f.axiom.is_some() && !probe) {
+            return Err(Diag::new(f.name.span, format!("公理只能给探针用，这个文件里是一项{}", if fix { "修复" } else { "检查" })).hint("检查和修复是发到节点上执行的，节点只有标准库，没有外面的代码。探针是编进别的程序里的，只有它用得上公理"));
+        }
         match self.peek() {
             Tok::Eof => Ok(Parsed::Program(File { uses, funcs, check })),
             Tok::Check if !probe && !fix => Err(Diag::new(self.span(), "一个文件只能有一项 check").hint("一件工具只做一项检查；另一项放到另一个文件里")),
@@ -280,6 +291,7 @@ impl Parser {
         if starts_upper(&name.name) {
             return Err(Diag::new(name.span, format!("检查的名字 `{}` 要用小写字母开头", name.name)).hint("大写开头留给类型和变体"));
         }
+        self.no_generics("check")?;
         self.expect(Tok::LParen, " `(`")?;
         if !self.at(&Tok::RParen) {
             return Err(Diag::new(self.span(), "阶段一的 check 不带参数").hint("写成 check 名字() -> Finding；要用的路径、端口直接写在程序里"));
@@ -303,6 +315,7 @@ impl Parser {
         if starts_upper(&name.name) {
             return Err(Diag::new(name.span, format!("修复的名字 `{}` 要用小写字母开头", name.name)).hint("大写开头留给类型和变体"));
         }
+        self.no_generics("fix")?;
         self.expect(Tok::LParen, " `(`")?;
         if !self.at(&Tok::RParen) {
             return Err(Diag::new(self.span(), "fix 不带参数").hint(format!("要改的路径直接写在程序里。{SHAPE}")));
@@ -318,8 +331,17 @@ impl Parser {
         Ok(Check { probe: false, fix: true, params: Vec::new(), span: start.to(body.span), name, ret, contract, body })
     }
 
+    /// 检查、修复、探针的名字后面不能跟 `<T>`。
+    fn no_generics(&self, what: &str) -> R<()> {
+        if self.at(&Tok::Lt) {
+            return Err(Diag::new(self.span(), format!("{what} 不带类型参数")).hint("只有函数（fn）能带类型参数：fn 名字<T>(x: T) -> T { … }。去掉这里的 `<…>`"));
+        }
+        Ok(())
+    }
+
+    /// 最外层的一个函数：`fn …`，或者一条公理 `axiom fn …;`。
     fn at_fn(&self) -> bool {
-        matches!(self.peek(), Tok::Reserved("fn"))
+        matches!(self.peek(), Tok::Reserved("fn" | "axiom"))
     }
 
     fn at_use(&self) -> bool {
@@ -384,11 +406,25 @@ impl Parser {
     fn func(&mut self) -> R<FnDef> {
         const SHAPE: &str = "写成 fn 名字(a: Str, n: Int) -> 类型 { … }";
         const ORDER: &str = "写成 fn 名字(…) -> 类型 requires 条件 ensures 条件 { … }：先说要求什么，再说保证什么";
-        let start = self.bump().span;
-        let name = self.ident("这个函数的名字")?;
+        const AXIOM: &str = "写成 axiom fn 名字(text: Str max 64) -> Int ensures result >= 0 budget steps 200;  公理是程序外面的代码：这里写它收什么、交什么、保证什么、调用一次记多少步，没有函数体";
+        let mut start = self.bump().span;
+        // `axiom` 只在文件的最外层、紧跟着 `fn` 才有这个意思，别处还是保留字。
+        let is_axiom = !matches!(self.toks[self.i - 1].tok, Tok::Reserved("fn"));
+        if is_axiom {
+            if !matches!(self.peek(), Tok::Reserved("fn")) {
+                return Err(Diag::new(self.span(), format!("axiom 后面要跟着 fn，这里却是{}", self.got())).hint(AXIOM));
+            }
+            start = start.to(self.bump().span);
+        }
+        let mut cost: Option<Axiom> = None;
+        let name = self.ident(if is_axiom { "这条公理的名字" } else { "这个函数的名字" })?;
         if starts_upper(&name.name) {
             return Err(Diag::new(name.span, format!("函数的名字 `{}` 要用小写字母开头", name.name)).hint("大写开头留给类型和变体"));
         }
+        if is_axiom && self.at(&Tok::Lt) {
+            return Err(Diag::new(self.span(), "公理不带类型参数").hint("公理说的是程序外面一个确定的函数：它收的、交的是哪种数据都要写明。去掉这里的 `<…>`"));
+        }
+        let generics = if self.at(&Tok::Lt) { self.generics()? } else { Vec::new() };
         self.expect(Tok::LParen, " `(`")?;
         let params = self.list(Tok::RParen, " `)`", Self::fn_param)?;
         if !self.at(&Tok::Arrow) {
@@ -400,19 +436,87 @@ impl Parser {
         loop {
             let at = self.span();
             match self.peek() {
+                Tok::Reserved(word @ ("requires" | "ensures")) if cost.is_some() => return Err(Diag::new(at, format!("{word} 要写在 budget 的前面")).hint(AXIOM)),
                 Tok::Reserved("requires") if ensures.is_some() => return Err(Diag::new(at, "requires 要写在 ensures 的前面").hint(ORDER)),
                 Tok::Reserved("requires") if requires.is_some() => return Err(Diag::new(at, "requires 写了两次").hint("合成一条，用 && 连起来：requires n >= 0 && n <= 64")),
                 Tok::Reserved("ensures") if ensures.is_some() => return Err(Diag::new(at, "ensures 写了两次").hint("合成一条，用 && 连起来：ensures result >= 0 && result <= 64")),
                 Tok::Reserved("requires") => requires = Some(self.condition("requires", "requires n >= 0 && n <= 64")?),
                 Tok::Reserved("ensures") => ensures = Some(self.condition("ensures", "ensures result >= 0 && result <= 64")?),
+                Tok::Ident(word) if is_axiom && word == "budget" => {
+                    if cost.is_some() {
+                        return Err(Diag::new(at, "budget 写了两次").hint(AXIOM));
+                    }
+                    self.bump();
+                    let item = self.budget_item()?;
+                    if item.kind != BudgetKind::Steps {
+                        return Err(Diag::new(item.span, "公理的预算只有步数").hint(AXIOM));
+                    }
+                    if self.at(&Tok::Comma) {
+                        return Err(Diag::new(self.span(), "公理的预算只有步数").hint(AXIOM));
+                    }
+                    cost = Some(Axiom { steps: item.value, span: item.span });
+                }
+                Tok::Ident(word) if is_axiom && matches!(word.as_str(), "reads" | "stats" | "sees" | "total" | "tightens") => {
+                    return Err(Diag::new(at, format!("公理上不写 `{word}`")).hint("外面的代码碰什么、会不会停，这里核对不了，写了也没有人查。公理只写参数上的 max、requires、ensures 和 budget steps"));
+                }
                 Tok::Ident(word) if matches!(word.as_str(), "reads" | "stats" | "sees" | "budget" | "total") => {
                     return Err(Diag::new(at, format!("函数上不写 `{word}`")).hint("函数碰不了系统，reads、budget、total 这些只写在 check 上。函数自己的契约是参数上的 max，加上 requires 和 ensures"));
                 }
                 _ => break,
             }
         }
+        if is_axiom {
+            if cost.is_none() {
+                return Err(Diag::new(self.prev_end(), "公理没有写调用一次记多少步").hint(format!("在最后加上 budget steps N。这个数是信着的：算整个探针最坏多少步的时候，每调用它一次就记这么多。{AXIOM}")));
+            }
+            if self.at(&Tok::LBrace) {
+                return Err(Diag::new(self.span(), "公理没有函数体").hint("公理是程序外面的代码，这里只有它的契约，用分号结束。要自己写函数体的话，去掉 axiom 和 budget"));
+            }
+            if !self.at(&Tok::Semi) {
+                return Err(Diag::new(self.prev_end(), "公理这一句后面少了分号 `;`").hint(AXIOM));
+            }
+            let end = self.bump().span;
+            return Ok(FnDef { span: start.to(end), name, generics, params, ret, requires, ensures, axiom: cost, body: Block { stmts: Vec::new(), tail: None, span: end } });
+        }
         let body = self.block()?;
-        Ok(FnDef { span: start.to(body.span), name, params, ret, requires, ensures, body })
+        Ok(FnDef { span: start.to(body.span), name, generics, params, ret, requires, ensures, axiom: None, body })
+    }
+
+    /// 函数名后面的 `<T, U>`：类型参数。每个是一个大写字母，后面不带约束。
+    fn generics(&mut self) -> R<Vec<Ident>> {
+        const SHAPE: &str = "写成 fn 名字<T>(x: Option<T>, fallback: T) -> T { … }：T 代表某一种数据，调用的地方是哪一种就是哪一种";
+        let open = self.bump().span;
+        let mut out: Vec<Ident> = Vec::new();
+        loop {
+            if self.at(&Tok::Gt) {
+                break;
+            }
+            let name = self.ident("类型参数的名字，一个大写字母")?;
+            if name.name.len() != 1 || !starts_upper(&name.name) {
+                return Err(Diag::new(name.span, format!("类型参数的名字要是一个大写字母，这里是 `{}`", name.name)).hint("写成 T、U、A、B 这样。一个字母就够了：它只在这一个函数里有意思"));
+            }
+            if out.iter().any(|g| g.name == name.name) {
+                return Err(Diag::new(name.span, format!("类型参数 `{}` 写了两次", name.name)).hint("两个不同的类型参数用两个字母：<T, U>"));
+            }
+            if out.len() == MAX_TPARAMS {
+                return Err(Diag::new(name.span, format!("一个函数最多 {MAX_TPARAMS} 个类型参数")));
+            }
+            out.push(name);
+            match self.peek() {
+                Tok::Comma => {
+                    self.bump();
+                }
+                Tok::Gt => break,
+                Tok::Colon => return Err(Diag::new(self.span(), "类型参数后面不写约束").hint("Wye 里没有 trait。类型参数代表“某一种数据”，在函数里只能原样传来传去，所以没有什么可约束的。去掉冒号和后面的名字")),
+                Tok::Eq => return Err(Diag::new(self.span(), "类型参数没有默认值").hint("去掉 `=` 和后面的类型：它是哪一种，由调用的地方给的参数决定")),
+                _ => return Err(self.unexpected(" `,` 或 `>`").hint(SHAPE)),
+            }
+        }
+        let close = self.bump().span;
+        if out.is_empty() {
+            return Err(Diag::new(open.to(close), "尖括号里没有写类型参数").hint(format!("不是泛型函数就去掉 `<>`。{SHAPE}")));
+        }
+        Ok(out)
     }
 
     /// `requires`、`ensures` 后面的条件。这里只管读成一个表达式；能写什么由类型那一层说。
@@ -460,6 +564,7 @@ impl Parser {
         if starts_upper(&name.name) {
             return Err(Diag::new(name.span, format!("探针的名字 `{}` 要用小写字母开头", name.name)).hint("大写开头留给类型和变体"));
         }
+        self.no_generics("probe")?;
         let open = self.expect(Tok::LParen, " `(`")?;
         let params = self.list(Tok::RParen, " `)`", Self::param)?;
         if params.is_empty() {
@@ -955,6 +1060,9 @@ impl Parser {
     fn path(&mut self) -> R<Vec<Ident>> {
         let mut segs = vec![self.ident("一个名字")?];
         while self.eat(&Tok::ColonColon) {
+            if self.at(&Tok::Lt) {
+                return Err(Diag::new(self.span(), "调用的时候不写类型参数").hint("去掉 `::<…>`。泛型函数的类型参数是哪一种，从给它的参数就看得出来"));
+            }
             segs.push(self.ident(" `::` 后面的名字")?);
         }
         Ok(segs)
@@ -1130,6 +1238,7 @@ fn reserved(word: &str, span: Span) -> Diag {
         "while" | "loop" => (format!("阶段一没有 `{word}` 循环"), "每个循环都要有上界，几丁才能算出它一定会停。用 for：for line in text.lines() { … } 或 for i in 0..10 { … }"),
         "fn" => ("函数只能写在文件的最外层".to_string(), "把这个 fn 挪到 check 的外面，写在它前面或者后面；函数里面也不能再定义函数"),
         "unsafe" | "extern" => (format!("Wye 没有 `{word}`"), "不留后门：不能绕过检查，也不能内嵌别的语言"),
+        "axiom" => ("公理只能写在文件的最外层".to_string(), "把它挪到 probe 的外面，写在前面或者后面：axiom fn 名字(text: Str max 64) -> Int budget steps 200;"),
         "use" => ("use 只能写在文件的最前面".to_string(), "引入别的文件里的函数：use 模块名::{函数名}; 写在第一个 fn 和 check 的前面"),
         "mod" => ("Wye 里不用 `mod`".to_string(), "只放函数的文件就是模块，文件名去掉 .wye 就是它的名字；要用它的函数，在文件的最前面写 use 模块名::{函数名};"),
         "pub" => ("Wye 里不用 `pub`".to_string(), "模块里的函数都能被别的文件引入，不用标出来。去掉 pub"),

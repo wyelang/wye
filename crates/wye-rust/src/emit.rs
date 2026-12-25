@@ -31,18 +31,39 @@ fn comment(text: &str) -> String {
     text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
 
-/// 这个探针在生成的文件里占了哪些函数名：它自己的，加上它定义的各个函数的。
+/// 这个探针在生成的文件里占了哪些函数名：它自己的，加上它定义的各个函数的。公理不占：它们在别处。
 pub fn names(p: &Program) -> Vec<String> {
-    let e = Emit { p };
-    std::iter::once(p.name.clone()).chain((0..).take(p.funcs.len()).map(|k| e.helper(k))).collect()
+    let e = Emit { p, axioms: "" };
+    std::iter::once(p.name.clone()).chain((0..).zip(&p.funcs).filter(|(_, f)| f.outside.is_none()).map(|(k, _)| e.helper(k))).collect()
 }
 
-pub fn probe(file: &str, admitted: &Admitted) -> R<String> {
+/// 这个探针用到的公理，在 Rust 里各该是什么样的函数：`pub fn in_net(addr: &str, net: &str) -> bool`。
+pub fn axioms(p: &Program) -> R<Vec<String>> {
+    let starts = p.starts().ok_or("函数的变量个数和变量表对不上")?;
+    let mut out = Vec::new();
+    for (k, f) in p.axioms() {
+        let mut params = Vec::new();
+        for i in 0..f.params {
+            let local = starts.get(k).and_then(|s| p.locals.get((s + i) as usize)).ok_or("公理的参数不在变量表里")?;
+            let name = if plain(&local.name) && !KEYWORDS.contains(&local.name.as_str()) { local.name.clone() } else { format!("p{i}") };
+            params.push(format!("{name}: {}", ty(&local.ty)?.replace("&'a str", "&str")));
+        }
+        out.push(format!("pub fn {}({}) -> {}", function(&f.name)?, params.join(", "), ty(&f.ret)?));
+    }
+    Ok(out)
+}
+
+/// `axioms` 是生成的代码里去哪里找公理：一个模块的路径，比如 `super::axioms`。
+pub fn probe(file: &str, admitted: &Admitted, axioms: &str) -> R<String> {
     let p = admitted.program();
-    let e = Emit { p };
+    let e = Emit { p, axioms };
     let (name, ret) = (function(&p.name)?, ty(&p.ret)?);
     let params: Vec<String> = (0..).take(p.params.len()).map(|i| format!("{}: &'a str", e.var(i))).collect();
     let mut out = format!("/// 来自 {}。最坏 {} 步（契约给了 {}）。\n", comment(file), admitted.steps(), p.contract.steps.map_or(0, |l| l.value));
+    // 用了公理的探针：写明信了什么。它们的步数是照程序里写的数记的，结果每次都照契约再看一眼。
+    for axiom in wye_core::outside::written(p) {
+        out += &format!("///\n/// 信着的、没有核对的外面的代码（在 `{axioms}` 里）：{}\n", comment(&axiom.line()));
+    }
     out += &format!("pub fn {name}<'a>({}) -> Result<{ret}, Refused> {{\n", params.join(", "));
     for (i, max) in (0..).zip(&p.params) {
         out += &format!("    if {}.len() > {max} {{\n        return Err(Refused::TooLong);\n    }}\n", e.var(i));
@@ -51,6 +72,10 @@ pub fn probe(file: &str, admitted: &Admitted) -> R<String> {
     // 探针自己定义的函数：各写成一个不公开的函数，名字前面带着探针的名字（一个文件里可以有好几个探针）。
     let starts = p.starts().ok_or("函数的变量个数和变量表对不上")?;
     for ((k, f), start) in (0..).zip(&p.funcs).zip(starts) {
+        // 公理的函数体不在这里。
+        if f.outside.is_some() {
+            continue;
+        }
         let mut params = Vec::new();
         for id in start..start.saturating_add(f.params) {
             let local = p.locals.get(id as usize).ok_or("函数的参数不在变量表里")?;
@@ -73,7 +98,7 @@ fn ty(t: &Ty) -> R<String> {
         Ty::Array(item, _) => format!("Vec<{}>", ty(item)?),
         // 探针里的一串值只可能是从文字里切出来的。
         Ty::Seq(item) if **item == Ty::Str => "rt::Pieces<'a>".into(),
-        Ty::Never | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Seq(_) => return Err(format!("生成的 Rust 里没有 {t} 这种值")),
+        Ty::Never | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Seq(_) | Ty::Param(_) => return Err(format!("生成的 Rust 里没有 {t} 这种值")),
     })
 }
 
@@ -86,6 +111,8 @@ fn int(n: i64) -> String {
 
 struct Emit<'a> {
     p: &'a Program,
+    /// 去哪里找公理：一个模块的路径。
+    axioms: &'a str,
 }
 
 impl Emit<'_> {
@@ -99,11 +126,47 @@ impl Emit<'_> {
 
     /// 探针用到的第 `k` 个函数在 Rust 里叫什么：它自己定义的是“探针名__函数名”，
     /// 从模块引入的是“探针名__模块名__函数名”。
+    ///
+    /// 泛型函数照着类型出的那一份（名字是 `or<Int>` 这样）叫“探针名__函数名__t编号”：
+    /// 类型写不进名字里，编号是它在这个探针的函数里排第几，不会重。
     fn helper(&self, k: u32) -> String {
-        match self.p.funcs.get(k as usize) {
-            Some(f) if f.name.split("::").all(plain) => format!("{}__{}", self.p.name, f.name.replace("::", "__")),
-            _ => format!("{}__f{k}", self.p.name),
+        let Some(f) = self.p.funcs.get(k as usize) else { return format!("{}__f{k}", self.p.name) };
+        let (base, instance) = match f.name.split_once('<') {
+            Some((base, _)) => (base, true),
+            None => (f.name.as_str(), false),
+        };
+        match (base.split("::").all(plain), instance) {
+            (true, false) => format!("{}__{}", self.p.name, base.replace("::", "__")),
+            (true, true) => format!("{}__{}__t{k}", self.p.name, base.replace("::", "__")),
+            (false, _) => format!("{}__f{k}", self.p.name),
         }
+    }
+
+    /// 调用第 `k` 个函数，它是一条公理：调用外面那个同名的函数，交出来的值照契约再看一眼。
+    ///
+    /// 参数先各放进一个变量里：看保证的时候还要用，不能算两遍。不守保证就没有结果——
+    /// 后面的算术、下标都是照着“它守契约”核对的。
+    fn outside(&self, k: u32, f: &wye_core::ir::Function, args: &[String]) -> R<String> {
+        let call = |args: &[String]| Ok::<_, String>(format!("{}::{}({})", self.axioms, function(&f.name)?, args.join(", ")));
+        let Some(c) = f.contract.as_ref().filter(|c| c.ensures.is_some() || !c.promises.is_empty()) else { return call(args) };
+        let names: Vec<String> = (0..args.len()).map(|i| format!("a{k}_{i}")).collect();
+        let mut out = String::from("({ ");
+        for (name, arg) in names.iter().zip(args) {
+            out += &format!("let {name} = {arg}; ");
+        }
+        let mut conds = Vec::new();
+        if let Some(p) = &c.ensures {
+            conds.push(format!("r >= {} && r <= {}", int(p.lo), int(p.hi)));
+        }
+        for rel in &c.promises {
+            let mut terms = vec![format!("({}, r)", int(rel.result))];
+            for (i, coef) in &rel.terms {
+                terms.push(format!("({}, {})", int(*coef), names.get(*i as usize).ok_or("公理的保证里提到了没有的参数")?));
+            }
+            conds.push(format!("[{}].iter().try_fold({}i128, |s, (c, v)| s.checked_add(*c as i128 * *v as i128)).is_some_and(|s| s <= 0)", terms.join(", "), rel.constant));
+        }
+        out += &format!("let r = {}; if !({}) {{ return Err(Refused::Broken); }} r }})", call(&names)?, conds.join(" && "));
+        Ok(out)
     }
 
     fn pat(&self, p: &Pat) -> R<String> {
@@ -179,7 +242,10 @@ impl Emit<'_> {
             ExprKind::Index(id, index) => format!("rt::at(&{}, {})?", self.var(*id), sub(index)?),
             ExprKind::Array(items) => format!("vec![{}]", all(items)?),
             ExprKind::Call(f, args) => call(*f, &args.iter().map(sub).collect::<R<Vec<_>>>()?)?,
-            ExprKind::Invoke(k, args) => format!("{}({})?", self.helper(*k), all(args)?),
+            ExprKind::Invoke(k, args) => match self.p.funcs.get(*k as usize) {
+                Some(f) if f.outside.is_some() => self.outside(*k, f, &args.iter().map(sub).collect::<R<Vec<_>>>()?)?,
+                _ => format!("{}({})?", self.helper(*k), all(args)?),
+            },
             ExprKind::Make(v, args) => {
                 let types = match &e.ty {
                     Ty::Option(t) => ty(t)?,

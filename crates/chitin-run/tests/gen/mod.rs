@@ -62,6 +62,218 @@ struct Helper {
 /// 能进出函数、能由探针交出来的类型，和它们的写法。
 const DATA: [(T, &str); 7] = [(T::Int, "Int"), (T::Bool, "Bool"), (T::Str, "Str"), (T::OptInt, "Option<Int>"), (T::OptStr, "Option<Str>"), (T::OptPair, "Option<(Str, Str)>"), (T::Pair, "(Str, Int)")];
 
+/// 泛型函数。造程序的时候，调用它们的地方写成 `g_keep@3@(…)`：两个 `@` 中间是这一次的类型（[`DATA`] 里的第几个；
+/// 两个类型参数的是 `3_5`）。造完以后，同一份文字出两种写法（[`Marked`]）：
+/// 泛型的——去掉记号，前面放上泛型函数的定义；手写的——每个（函数，类型）各写一个普通函数，调用的地方换成它的名字。
+/// 两种写法该是一回事。
+///
+/// 定义里 `#N` 是名字的后缀，`#G` 是类型参数表，`#T`、`#A`、`#B` 是类型，`#M` 是文字参数上的 ` max 1M`。
+/// 后两个带契约：照着没有文字的类型用的时候，`max` 不算数。
+const CARRIERS: [(&str, &str); 8] = [
+    ("g_keep", "fn g_keep#N#G(x: #T) -> #T { x } "),
+    ("g_pick", "fn g_pick#N#G(c: Bool, a: #T, b: #T) -> #T { if c { a } else { b } } "),
+    // 泛型函数里调用别的泛型函数。
+    ("g_both", "fn g_both#N#G(c: Bool, a: #T, b: #T) -> #T { g_pick#N(!c, g_keep#N(b), a) } "),
+    ("g_or", "fn g_or#N#G(x: Option<#T>, d: #T) -> #T { match x { Some(v) => v, None => d } } "),
+    ("g_some", "fn g_some#N#G(x: #T) -> Option<#T> { Some(x) } "),
+    ("g_left", "fn g_left#N#G(a: #A, b: #B) -> #A { let _ = b; a } "),
+    ("g_cap", "fn g_cap#N#G(x: #T#M) -> #T { x } "),
+    ("g_nth", "fn g_nth#N#G(a: #T#M, b: #T#M, n: Int) -> #T requires n >= 0 && n <= 1 { if n == 0 { a } else { b } } "),
+];
+
+/// 公理：只有探针能用。造探针的时候偶尔调用它们，用到了哪几条就在最后把那几条的声明补上（写了不用是不许的）。
+/// 外面的那段代码由用探针的测试给（名字和这里的一样），两种执行的办法各给一份。
+///
+/// `x_liar` 是故意不守保证的：给它范围外面的数，它交出来的就在保证的范围外面——执行的一方要看得出来。
+/// `x_half` 对参数有要求，`x_odd` 收的文字有上限：给得不对的调用，前端和几丁都该拒。
+pub const AXIOMS: [(&str, &str); 5] = [
+    ("x_len", "axiom fn x_len(t: Str max 1M) -> Int ensures result >= 0 && result <= 1000000 budget steps 7; "),
+    ("x_min", "axiom fn x_min(a: Int, b: Int) -> Int ensures result <= a && result <= b budget steps 3; "),
+    ("x_half", "axiom fn x_half(n: Int) -> Option<Int> requires n >= -1000000000 && n <= 1000000000 budget steps 5; "),
+    ("x_odd", "axiom fn x_odd(n: Int, t: Str max 100) -> Bool budget steps 11; "),
+    ("x_liar", "axiom fn x_liar(n: Int) -> Int ensures result >= 0 && result <= 9 budget steps 2; "),
+];
+
+/// 外面的那段代码，解释器用的一份。和 [`OUTSIDE_RUST`] 里的那几个函数一一对应，做的事一样。
+/// `x_split`、`x_try` 是手写的探针用的，造出来的程序不调用它们；`host_bits` 是样例 `examples/probes/allow_line.wye` 用的。
+#[allow(dead_code)]
+pub fn outside(name: &str, args: &[chitin_run::Datum]) -> Option<chitin_run::Datum> {
+    use chitin_run::Datum;
+    Some(match (name, args) {
+        ("x_len", [Datum::Str(t)]) => Datum::Int(t.len() as i64),
+        ("x_min", [Datum::Int(a), Datum::Int(b)]) => Datum::Int(*a.min(b)),
+        ("x_half", [Datum::Int(n)]) => {
+            if n % 2 == 0 {
+                Datum::Some(Box::new(Datum::Int(n / 2)))
+            } else {
+                Datum::None
+            }
+        }
+        ("x_odd", [Datum::Int(n), Datum::Str(t)]) => Datum::Bool((n ^ t.len() as i64) & 1 == 1),
+        ("x_liar", [Datum::Int(n)]) => Datum::Int(*n),
+        ("x_split", [Datum::Int(n)]) => Datum::Tuple(vec![Datum::Int(n / 2), Datum::Bool(n % 2 != 0)]),
+        ("x_try", [Datum::Int(n)]) if *n >= 0 => Datum::Ok(Box::new(Datum::Int(*n))),
+        ("x_try", [Datum::Int(n)]) => Datum::Err(Box::new(Datum::Bool(n % 2 == 0))),
+        ("host_bits", [Datum::Str(net)]) => Datum::Int(host_bits(net)),
+        _ => return None,
+    })
+}
+
+/// 一个 IPv4 网段的主机位有几位：`203.0.113.0/24` 是 8，单独一个地址是 0，认不出来的是 -1。只看斜杠后面的数，够测试用。
+#[allow(dead_code)]
+pub fn host_bits(net: &str) -> i64 {
+    match net.rsplit_once('/') {
+        Some((addr, n)) => match n.parse::<i64>() {
+            Ok(n) if (0..=32).contains(&n) && !addr.is_empty() => 32 - n,
+            _ => -1,
+        },
+        None if net.is_empty() => -1,
+        None => 0,
+    }
+}
+
+/// 外面的那段代码，生成的 Rust 用的一份。
+#[allow(dead_code)]
+pub const OUTSIDE_RUST: &str = r#"
+mod axioms {
+    pub fn x_len(t: &str) -> i64 { t.len() as i64 }
+    pub fn x_min(a: i64, b: i64) -> i64 { a.min(b) }
+    pub fn x_half(n: i64) -> Option<i64> { if n % 2 == 0 { Some(n / 2) } else { None } }
+    pub fn x_odd(n: i64, t: &str) -> bool { (n ^ t.len() as i64) & 1 == 1 }
+    pub fn x_liar(n: i64) -> i64 { n }
+    pub fn x_split(n: i64) -> (i64, bool) { (n / 2, n % 2 != 0) }
+    pub fn x_try(n: i64) -> Result<i64, bool> { if n >= 0 { Ok(n) } else { Err(n % 2 == 0) } }
+    pub fn host_bits(net: &str) -> i64 {
+        match net.rsplit_once('/') {
+            Some((addr, n)) => match n.parse::<i64>() {
+                Ok(n) if (0..=32).contains(&n) && !addr.is_empty() => 32 - n,
+                _ => -1,
+            },
+            None if net.is_empty() => -1,
+            None => 0,
+        }
+    }
+}
+"#;
+
+/// 造出来的程序，调用泛型函数的地方还带着记号。
+pub struct Marked {
+    text: String,
+    /// 泛型函数的定义放在最前面还是最后面。
+    front: bool,
+}
+
+impl Marked {
+    /// 用到了哪些（泛型函数，类型），不重复。
+    ///
+    /// 先后照的是类型检查出各份的先后：一次调用是在它的参数都查完以后才算数的，所以按各次调用的闭括号排；
+    /// `g_both` 里面用到的那两个，等程序里写出来的调用都过完了才出，排在最后。
+    /// 手写的那种写法照这个先后把函数一个个写出来，两种写法打出来的包才能一个字节不差。
+    fn used(&self) -> Vec<(usize, String)> {
+        let (text, bytes) = (self.text.as_str(), self.text.as_bytes());
+        // 每次调用：闭括号在哪里，是第几个泛型函数，这一次的类型。
+        let mut calls: Vec<(usize, usize, &str)> = Vec::new();
+        let mut from = 0;
+        while let Some(at) = text[from..].find('@').map(|i| i + from) {
+            let Some(end) = text[at + 1..].find('@').map(|i| i + at + 1) else { break };
+            if let Some(k) = CARRIERS.iter().position(|(name, _)| text[..at].ends_with(name)) {
+                let (mut depth, mut quoted, mut close) = (0, false, end + 1);
+                for (i, b) in bytes.iter().enumerate().skip(end + 1) {
+                    match b {
+                        b'"' => quoted = !quoted,
+                        b'(' if !quoted => depth += 1,
+                        b')' if !quoted => {
+                            depth -= 1;
+                            if depth == 0 {
+                                close = i;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                calls.push((close, k, &text[at + 1..end]));
+            }
+            from = end + 1;
+        }
+        calls.sort();
+        let mut out: Vec<(usize, String)> = Vec::new();
+        for (_, k, tag) in calls {
+            if !out.iter().any(|(j, t)| *j == k && t == tag) {
+                out.push((k, tag.to_string()));
+            }
+        }
+        for (k, tag) in out.clone() {
+            // `g_both` 的函数体里先算 `g_keep(b)`，再调用 `g_pick`。
+            for inner in [0, 1].into_iter().filter(|_| CARRIERS[k].0 == "g_both") {
+                if !out.iter().any(|(j, t)| *j == inner && *t == tag) {
+                    out.push((inner, tag.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// 去掉记号的正文。`by_hand` 是说调用的地方换成手写的那个函数的名字。
+    fn body(&self, by_hand: bool) -> String {
+        let mut out = String::new();
+        let mut rest = self.text.as_str();
+        while let Some(at) = rest.find('@') {
+            let (before, after) = rest.split_at(at);
+            let Some(end) = after[1..].find('@') else { break };
+            out += before;
+            if by_hand {
+                out += &format!("_{}", &after[1..1 + end]);
+            }
+            rest = &after[end + 2..];
+        }
+        out + rest
+    }
+
+    /// 泛型函数的定义：用到了哪几个就放哪几个（写了不用是不许的）。
+    pub fn carriers(&self) -> String {
+        let used = self.used();
+        let all = CARRIERS.iter().enumerate().filter(|(k, _)| used.iter().any(|(j, _)| j == k));
+        all.map(|(_, (name, text))| text.replace("#N", "").replace("#G", if *name == "g_left" { "<A, B>" } else { "<T>" }).replace("#T", "T").replace("#A", "A").replace("#B", "B").replace("#M", " max 1M")).collect()
+    }
+
+    /// 用到的泛型函数的名字。
+    pub fn names(&self) -> Vec<&'static str> {
+        let used = self.used();
+        CARRIERS.iter().enumerate().filter(|(k, _)| used.iter().any(|(j, _)| j == k)).map(|(_, (name, _))| *name).collect()
+    }
+
+    fn whole(&self, carriers: String, by_hand: bool) -> String {
+        if self.front { format!("{carriers}{}", self.body(by_hand)) } else { format!("{} {carriers}", self.body(by_hand)) }
+    }
+
+    /// 泛型的写法。
+    pub fn generic(&self) -> String {
+        self.whole(self.carriers(), false)
+    }
+
+    /// 手写的写法：每个（函数，类型）一个普通函数。没有用到泛型函数的时候，两种写法一字不差。
+    #[allow(dead_code)]
+    pub fn by_hand(&self) -> String {
+        let text = |tag: &str, which: usize| DATA[tag.split('_').nth(which).and_then(|n| n.parse::<usize>().ok()).unwrap_or(0)];
+        // 同一个泛型函数的各份挨在一起，放在泛型的那种写法里它的定义所在的位置上。
+        let mut used = self.used();
+        used.sort_by_key(|(k, _)| *k);
+        let made = used.into_iter().map(|(k, tag)| {
+            let (t, b) = (text(&tag, 0), text(&tag, 1));
+            let max = if matches!(t.0, T::Str | T::OptStr | T::OptPair | T::Pair) { " max 1M" } else { "" };
+            CARRIERS[k].1.replace("#N", &format!("_{tag}")).replace("#G", "").replace("#T", t.1).replace("#A", t.1).replace("#B", b.1).replace("#M", max)
+        });
+        self.whole(made.collect(), true)
+    }
+
+    /// 有没有用到泛型函数。
+    #[allow(dead_code)]
+    pub fn any(&self) -> bool {
+        self.text.contains('@')
+    }
+}
+
 pub const FILES: [&str; 3] = ["/etc/a", "/etc/b", "/etc/c"];
 pub const DIR: &str = "/etc/d/";
 
@@ -72,6 +284,8 @@ pub struct Gen {
     answers: Vec<String>,
     /// 造的是探针的话，它交出来的是什么。
     probe: Option<T>,
+    /// 造的是探针（连同它的函数）：可以调用公理。
+    outside: bool,
     /// 已经造好的函数：后面的代码可以调用它们。
     helpers: Vec<Helper>,
     vars: Vec<Var>,
@@ -141,6 +355,27 @@ impl Gen {
             }
         }
         let d = depth.saturating_sub(1);
+        // 探针里：问外面的代码要一个。
+        if self.outside && depth > 0 && self.rng.chance(5) {
+            match ty {
+                T::Int => {
+                    return match self.rng.below(4) {
+                        0 | 1 => format!("x_len({})", self.expr(T::Str, d)),
+                        2 => format!("x_min({}, {})", self.expr(T::Int, d), self.expr(T::Int, d)),
+                        _ => format!("x_liar({})", self.expr(T::Int, d)),
+                    };
+                }
+                T::Bool => return format!("x_odd({}, {})", self.expr(T::Int, d), self.expr(T::Str, d)),
+                T::OptInt => return format!("x_half({})", self.expr(T::Int, d)),
+                _ => {}
+            }
+        }
+        // 让这个值从泛型函数里过一道。
+        if depth > 0 && self.rng.chance(4) {
+            if let Some(i) = DATA.iter().position(|(t, _)| *t == ty) {
+                return self.carried(ty, i, d);
+            }
+        }
         // 有交出这种类型的函数：调用它。
         if depth > 0 && !self.helpers.is_empty() && self.rng.chance(15) {
             let found: Vec<usize> = (0..self.helpers.len()).filter(|k| self.helpers[*k].ret == ty).collect();
@@ -247,6 +482,25 @@ impl Gen {
             }
             // 只能从表里来；没有的话由调用方避开。
             T::Listener | T::Proc | T::Files | T::File | T::Content | T::Strs | T::Nums => self.var(ty).unwrap_or_default(),
+        }
+    }
+
+    /// 一个给出 `ty`（[`DATA`] 里的第 `i` 个）的表达式：值是从泛型函数里过了一道的。记号见 [`CARRIERS`]。
+    fn carried(&mut self, ty: T, i: usize, d: u32) -> String {
+        match self.rng.below(12) {
+            0 | 1 => format!("g_pick@{i}@({}, {}, {})", self.expr(T::Bool, d.min(1)), self.expr(ty, d), self.expr(ty, d)),
+            2 => format!("g_both@{i}@({}, {}, {})", self.expr(T::Bool, d.min(1)), self.expr(ty, d), self.expr(ty, d)),
+            3 | 4 if ty == T::Int => format!("g_or@{i}@({}, {})", self.expr(T::OptInt, d), self.expr(ty, d)),
+            3 | 4 if ty == T::Str => format!("g_or@{i}@({}, {})", self.expr(T::OptStr, d), self.expr(ty, d)),
+            3 | 4 if ty == T::OptInt => format!("g_some@0@({})", self.expr(T::Int, d)),
+            3 | 4 if ty == T::OptStr => format!("g_some@2@({})", self.expr(T::Str, d)),
+            5 | 6 => {
+                let j = self.rng.below(DATA.len());
+                format!("g_left@{i}_{j}@({}, {})", self.expr(ty, d), self.expr(DATA[j].0, d.min(1)))
+            }
+            7 => format!("g_cap@{i}@({})", self.expr(ty, d)),
+            8 => format!("g_nth@{i}@({}, {}, {})", self.expr(ty, d), self.expr(ty, d), self.rng.pick(&["0", "1", "1", "2"])),
+            _ => format!("g_keep@{i}@({})", self.expr(ty, d)),
         }
     }
 
@@ -364,6 +618,12 @@ impl Gen {
     /// 函数写在前面还是后面都行。
     fn place(&mut self, helpers: String, main: String) -> String {
         if self.rng.chance(50) { format!("{helpers}{main}") } else { format!("{main} {helpers}") }
+    }
+
+    /// 同上，带着调用泛型函数的记号：泛型函数的定义放前面还是后面也在这里定。
+    fn mark(&mut self, helpers: String, main: String) -> Marked {
+        let text = self.place(helpers, main);
+        Marked { text, front: self.rng.chance(50) }
     }
 
     fn file(&mut self, stat: bool) -> &'static str {
@@ -703,7 +963,7 @@ impl Gen {
     }
 
     fn new(seed: u64) -> Gen {
-        let mut g = Gen { probe: None, answers: Vec::new(), helpers: Vec::new(), rng: Rng(seed | 1), vars: Vec::new(), count: 0, loops: 0, reads: [false; 3], stats: [false; 3], dir: false, ports: false, procs: false, fix: false, tightens: [false; 3] };
+        let mut g = Gen { probe: None, outside: false, answers: Vec::new(), helpers: Vec::new(), rng: Rng(seed | 1), vars: Vec::new(), count: 0, loops: 0, reads: [false; 3], stats: [false; 3], dir: false, ports: false, procs: false, fix: false, tightens: [false; 3] };
         (0..20).for_each(|_| _ = g.rng.below(2));
         g
     }
@@ -712,6 +972,7 @@ impl Gen {
     #[allow(dead_code)]
     pub fn probe(seed: u64, name: &str) -> (String, [usize; 2]) {
         let mut g = Gen::new(seed);
+        g.outside = true;
         let helpers = g.helpers();
         let (ty, ret) = DATA[g.rng.below(DATA.len())];
         let max = [0; 2].map(|_| [1, 3, 64, 65, 200][g.rng.below(5)]);
@@ -726,15 +987,24 @@ impl Gen {
         let last = g.finding();
         body += &g.close(0);
         let main = format!("probe {name}(p: Str max {}, q: Str max {}) -> {ret} budget steps 1 total {{ {body}{last} }}", max[0], max[1]);
-        (g.place(helpers.concat(), main), max)
+        let text = g.mark(helpers.concat(), main).generic();
+        // 用到的公理，声明补在最后。
+        let axioms: String = AXIOMS.iter().filter(|(name, _)| text.contains(&format!("{name}("))).map(|(_, decl)| *decl).collect();
+        (format!("{text} {axioms}"), max)
     }
 
     #[allow(dead_code)]
     pub fn program(seed: u64) -> String {
+        Gen::marked(seed).generic()
+    }
+
+    /// 同 [`Gen::program`]，调用泛型函数的地方还带着记号：可以出泛型的和手写的两种写法。
+    #[allow(dead_code)]
+    pub fn marked(seed: u64) -> Marked {
         let mut g = Gen::new(seed);
         let helpers = g.helpers();
         let main = g.check();
-        g.place(helpers.concat(), main)
+        g.mark(helpers.concat(), main)
     }
 
     /// 同一个程序的两种写法：函数都写在程序文件里的（和 [`Gen::program`] 给的一字不差），和把函数分到几个模块里的。
@@ -742,12 +1012,18 @@ impl Gen {
     ///
     /// 函数照造出来的先后切成几段，前面的每一段是一个模块（`m0`、`m1`……），最后一段有时留在程序文件里。
     /// 后造的只调用先造的，所以引入都是往前指的；每个文件只引入它真的调用了的。
+    ///
+    /// 用到了泛型函数的话，它们的定义另放在模块 `gx` 里，哪个文件用到了就引入。
     #[allow(dead_code)]
     pub fn split(seed: u64) -> (String, Vec<(String, String)>, String) {
         let mut g = Gen::new(seed);
         let helpers = g.helpers();
         let main = g.check();
-        let flat = g.place(helpers.concat(), main.clone());
+        let marked = g.mark(helpers.concat(), main.clone());
+        let flat = marked.generic();
+        let plain = |text: &str| Marked { text: text.to_string(), front: true }.body(false);
+        let (helpers, main): (Vec<String>, String) = (helpers.iter().map(|h| plain(h)).collect(), plain(&main));
+        let carriers = marked.names();
         // 每个函数放在第几段。
         let mut group = Vec::new();
         for k in 0..helpers.len() {
@@ -767,9 +1043,17 @@ impl Gen {
                 })
                 .collect()
         };
-        let files = (0..modules).map(|i| (format!("m{i}"), format!("{}{}", uses(&text_of(i), i), text_of(i)))).collect();
+        // 这段文字用到了哪些泛型函数。
+        let generic = |text: &str| -> String {
+            let names: Vec<&str> = carriers.iter().copied().filter(|name| text.contains(&format!("{name}("))).collect();
+            if names.is_empty() { String::new() } else { format!("use gx::{{{}}};\n", names.join(", ")) }
+        };
+        let mut files: Vec<(String, String)> = (0..modules).map(|i| (format!("m{i}"), format!("{}{}{}", generic(&text_of(i)), uses(&text_of(i), i), text_of(i)))).collect();
+        if !carriers.is_empty() {
+            files.push(("gx".into(), marked.carriers()));
+        }
         let own = if modules < groups { g.place(text_of(modules), main) } else { main };
-        (flat, files, format!("{}{own}", uses(&own, modules)))
+        (flat, files, format!("{}{}{own}", generic(&own), uses(&own, modules)))
     }
 
     /// 一项检查的源文本；前面造的函数都会被调用到。八个里有一个是修复：对一到三个文件各动一次手，夹在别的话中间。

@@ -17,6 +17,9 @@ Wye（Y 语言）命令行
                                      再核对契约在不在这份政策允许的范围里
   wye build <文件> -o <程序包>       检查，然后打成节点上用的程序包（可以带 --policy）
   wye rust <文件>... -o <文件.rs>    检查，然后把探针（probe）写成 Rust，一个探针一个函数
+                                     （探针用了公理的话，加 --axioms <模块路径> 说去哪里找它们，默认 super::axioms）
+  wye trust <文件或目录>...          检查，然后印出可信基清单：哪些是核对过的，哪些是信着的；
+                                     程序用到的公理（axiom）一条一条列在里面
   wye parse <文件或目录>...          只检查语法
   wye parse --ast <文件或目录>...    再把语法树印出来
   wye --version
@@ -40,6 +43,8 @@ Wye（Y 语言）命令行
 enum Mode {
     Parse,
     Check,
+    /// 和 `Check` 一样查，通过了印的是可信基清单。
+    Trust,
 }
 
 #[derive(Default)]
@@ -56,6 +61,7 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("parse") => run(Mode::Parse, &args[1..]),
         Some("check") => run(Mode::Check, &args[1..]),
+        Some("trust") => run(Mode::Trust, &args[1..]),
         Some("build") => build(&args[1..]),
         Some("rust") => rust(&args[1..]),
         Some("--version" | "-V") => {
@@ -82,6 +88,8 @@ struct Passed {
     line: String,
     /// 整张卡片（只有 `wye check`）。
     card: Option<String>,
+    /// 可信基清单（只有 `wye trust`；模块没有）。
+    trust: Option<String>,
     /// 算出来的最坏情况：多少步、读进多少字节（只有 `wye check`）。
     worst: Option<(u64, u64)>,
     /// 程序带着几条理由：有的地方是靠变量之间的关系才算得出来的。
@@ -132,7 +140,7 @@ fn inspect(mode: Mode, sources: &mut Sources, options: &Options) -> Outcome {
                 let names: Vec<&str> = module.funcs.iter().map(|f| f.name.name.as_str()).collect();
                 let listed = format!("{} 个函数：{}", names.len(), names.join("、"));
                 if mode == Mode::Parse {
-                    return Ok(Passed { kind: "module", check: name, line: listed, card: None, worst: None, proofs: 0, tree: options.tree.then(|| dump::module(&module).pretty(100)) });
+                    return Ok(Passed { kind: "module", check: name, line: listed, card: None, trust: None, worst: None, proofs: 0, tree: options.tree.then(|| dump::module(&module).pretty(100)) });
                 }
                 let others = modules::load(&module.uses, sources, &find).map_err(|d| ("syntax", d))?;
                 // 模块没有自己的核心表示：它的函数是接进用到它的程序里的。这里的是一个没有程序体的空壳。
@@ -149,7 +157,7 @@ fn inspect(mode: Mode, sources: &mut Sources, options: &Options) -> Outcome {
                     n if n == names.len() => format!("{listed}（都带契约，已单独核对：{}）", alone.join("，")),
                     _ => format!("{listed}（带契约的已单独核对：{}；其余的花多少步，在用到它们的程序里算）", alone.join("，")),
                 };
-                return Ok(Passed { kind: "module", check: name, line, card: None, worst: None, proofs: shell.proofs.len(), tree: None });
+                return Ok(Passed { kind: "module", check: name, line, card: None, trust: None, worst: None, proofs: shell.proofs.len(), tree: None });
             }
         };
         let check = file.check.name.name.clone();
@@ -161,7 +169,7 @@ fn inspect(mode: Mode, sources: &mut Sources, options: &Options) -> Outcome {
             "check"
         };
         if mode == Mode::Parse {
-            return Ok(Passed { kind, check, line: summary(&file), card: None, worst: None, proofs: 0, tree: options.tree.then(|| dump::file(&file).pretty(100)) });
+            return Ok(Passed { kind, check, line: summary(&file), card: None, trust: None, worst: None, proofs: 0, tree: options.tree.then(|| dump::file(&file).pretty(100)) });
         }
         // 模块里的语法错也算语法这一层。
         let loaded = modules::load(&file.uses, sources, &find).map_err(|d| ("syntax", d))?;
@@ -174,7 +182,8 @@ fn inspect(mode: Mode, sources: &mut Sources, options: &Options) -> Outcome {
             policy.check(&core.contract).map_err(|d| ("policy", d))?;
         }
         let worst = Some((bounds.steps(), bounds.bytes()));
-        Ok(Passed { kind, check, line: wye_bounds::line(&card, &bounds), card: Some(wye_bounds::card(&card, &bounds)), worst, proofs: core.proofs.len(), tree: options.tree.then(|| wye_core::print::program(&core).pretty(100)) })
+        let trust = (mode == Mode::Trust).then(|| wye_bounds::trust(&core, &card, &bounds));
+        Ok(Passed { kind, check, line: wye_bounds::line(&card, &bounds), card: Some(wye_bounds::card(&card, &bounds)), trust, worst, proofs: core.proofs.len(), tree: options.tree.then(|| wye_core::print::program(&core).pretty(100)) })
     };
     wye_syntax::stack::on_own_stack(|| Ok(work())).unwrap_or_else(|d| Err(("env", d)))
 }
@@ -235,11 +244,12 @@ fn build(args: &[String]) -> ExitCode {
 
 /// 检查，过几丁，写成 Rust。
 fn rust(args: &[String]) -> ExitCode {
-    let (mut inputs, mut output) = (Vec::new(), None);
+    let (mut inputs, mut output, mut axioms) = (Vec::new(), None, None);
     let mut rest = args.iter();
     while let Some(a) = rest.next() {
         match a.as_str() {
             "-o" => output = rest.next(),
+            "--axioms" => axioms = rest.next(),
             flag if flag.starts_with('-') => {
                 eprintln!("不认识的选项 {flag}\n\n{USAGE}");
                 return ExitCode::from(2);
@@ -263,7 +273,7 @@ fn rust(args: &[String]) -> ExitCode {
         // 注释里只写文件名：路径在别的机器上不一样，会让生成的文件跟着变。
         let names: Vec<_> = inputs.iter().map(|p| std::path::Path::new(p.as_str()).file_name().unwrap_or_default().to_string_lossy()).collect();
         let sources: Vec<_> = names.iter().zip(&admitted).map(|(file, probe)| wye_rust::Source { file, probe }).collect();
-        let code = wye_rust::generate(&sources)?;
+        let code = wye_rust::generate_with(&sources, axioms.map_or(wye_rust::AXIOMS, String::as_str))?;
         std::fs::write(output, code).map_err(|e| format!("写不了 {output}：{e}"))?;
         println!("生成  {output}\n{}", lines.join("\n"));
         Ok::<_, String>(())
@@ -290,7 +300,7 @@ fn run(mode: Mode, args: &[String]) -> ExitCode {
             "--json" => options.json = true,
             flag if flag == tree_flag => options.tree = true,
             "--card" if mode == Mode::Check => options.card = true,
-            "--policy" if mode == Mode::Check => {
+            "--policy" if mode != Mode::Parse => {
                 let Some(path) = rest.next() else { return usage_error("--policy 后面要给政策文件".to_string()) };
                 let text = match std::fs::read_to_string(path) {
                     Ok(text) => text,
@@ -324,8 +334,8 @@ fn run(mode: Mode, args: &[String]) -> ExitCode {
     const MODULE: (&str, &str) = ("通过（语法、类型、权限）", "[\"syntax\",\"types\",\"perms\"]");
     let (passed, layers) = match (mode, &options.policy) {
         (Mode::Parse, _) => ("语法通过".to_string(), "[\"syntax\"]"),
-        (Mode::Check, None) => ("通过（语法、类型、权限、预算）".to_string(), "[\"syntax\",\"types\",\"perms\",\"bounds\"]"),
-        (Mode::Check, Some(p)) => (format!("通过（语法、类型、权限、预算、{}政策）", if p.name.is_empty() { String::new() } else { format!("{}的", p.name) }), "[\"syntax\",\"types\",\"perms\",\"bounds\",\"policy\"]"),
+        (Mode::Check | Mode::Trust, None) => ("通过（语法、类型、权限、预算）".to_string(), "[\"syntax\",\"types\",\"perms\",\"bounds\"]"),
+        (Mode::Check | Mode::Trust, Some(p)) => (format!("通过（语法、类型、权限、预算、{}政策）", if p.name.is_empty() { String::new() } else { format!("{}的", p.name) }), "[\"syntax\",\"types\",\"perms\",\"bounds\",\"policy\"]"),
     };
     let mut failed = false;
     for name in &files {
@@ -346,16 +356,17 @@ fn run(mode: Mode, args: &[String]) -> ExitCode {
         let mut sources = Sources::new(name.as_str(), text);
         let outcome = inspect(mode, &mut sources, &options);
         let (passed, layers) = match &outcome {
-            Ok(p) if p.kind == "module" && mode == Mode::Check => (MODULE.0, MODULE.1),
+            Ok(p) if p.kind == "module" && mode != Mode::Parse => (MODULE.0, MODULE.1),
             _ => (passed.as_str(), layers),
         };
         match outcome {
             Ok(p) if options.json => {
                 let card = p.card.as_deref().map_or(String::new(), |c| format!(",\"card\":{}", quote(c)));
+                let trust = p.trust.as_deref().map_or(String::new(), |t| format!(",\"trust\":{}", quote(t)));
                 let worst = p.worst.map_or(String::new(), |(steps, bytes)| format!(",\"worst\":{{\"steps\":{steps},\"bytes\":{bytes}}}"));
                 // 带着理由的才有这一项。
                 let proofs = if p.proofs > 0 { format!(",\"proofs\":{}", p.proofs) } else { String::new() };
-                println!("{{\"file\":{},\"ok\":true,\"{}\":{},\"passed\":{layers}{worst}{proofs}{card}}}", quote(name), p.kind, quote(&p.check));
+                println!("{{\"file\":{},\"ok\":true,\"{}\":{},\"passed\":{layers}{worst}{proofs}{card}{trust}}}", quote(name), p.kind, quote(&p.check));
             }
             Ok(p) => {
                 println!("{passed}  {name}\n  {} {}　{}", p.kind, p.check, p.line);
@@ -364,6 +375,12 @@ fn run(mode: Mode, args: &[String]) -> ExitCode {
                 }
                 if let (true, Some(card)) = (options.card, &p.card) {
                     println!("\n{}", indent(card));
+                }
+                match &p.trust {
+                    Some(trust) => println!("\n{}", indent(trust)),
+                    // 模块没有清单：它的函数是接进用到它的程序里的，要信什么看那个程序的。
+                    None if mode == Mode::Trust => println!("  模块没有自己的可信基清单：它的函数接进哪个程序，就看那个程序的\n"),
+                    None => {}
                 }
                 if let Some(tree) = &p.tree {
                     println!("{tree}\n");

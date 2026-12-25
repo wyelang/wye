@@ -1,0 +1,3 @@
+// 期望 3:65 公理 `port` 的参数 `t` 最长 16 字节，这里给的文字可能有 64 字节
+axiom fn port(t: Str max 16) -> Int budget steps 5;
+probe p(line: Str max 64) -> Int budget steps 1000 total { port(line) }

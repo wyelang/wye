@@ -1,0 +1,3 @@
+// 期望 2:29 T 没有 `.len()` 这个方法
+fn size<T>(x: T) -> Int { x.len() }
+check t() -> Finding total { if size("abc") > 0 { } Finding::pass() }

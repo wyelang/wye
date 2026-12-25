@@ -1,0 +1,9 @@
+// 期望 7:28 的参数 `x` 最长 1 KB，这里给的文字可能有 4 KB
+fn keep<T>(x: T max 1K) -> T {
+    x
+}
+check t() -> Finding reads "/etc/x" budget steps 1_000_000, bytes 4K total {
+    let Ok(text) = fs::read("/etc/x", max: 4K) else { return Finding::skipped("读不了"); };
+    if keep(7) > 0 && keep(text).is_empty() { return Finding::hit("空的"); }
+    Finding::pass()
+}

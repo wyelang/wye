@@ -20,7 +20,7 @@ fn examples() -> Vec<(String, String)> {
 #[test]
 fn all_examples_parse() {
     let all = examples();
-    assert_eq!(all.len(), 17, "六种旧检查各一个，七个旧格式做不了的，一个用函数的，一个函数带契约的，一个要靠变量之间的关系才算得出来的，一个用数组和下标的");
+    assert_eq!(all.len(), 18, "六种旧检查各一个，七个旧格式做不了的，一个用函数的，一个函数带契约的，一个要靠变量之间的关系才算得出来的，一个用数组和下标的，一个用泛型函数的");
     for (name, text) in &all {
         let file = parse(text).unwrap_or_else(|d| panic!("{}", d.render(&Source::new(text), name)));
         let c = &file.check;

@@ -1,4 +1,4 @@
-//! `wye/examples/*.wye`：17 个样例都要通过类型检查；再拿它们当种子，确认检查器对任何输入都不会崩。
+//! `wye/examples/*.wye`：18 个样例都要通过类型检查；再拿它们当种子，确认检查器对任何输入都不会崩。
 
 use std::path::{Path, PathBuf};
 
@@ -95,7 +95,7 @@ fn calls(p: &Program) -> Vec<Func> {
 #[test]
 fn all_examples_type_check() {
     let all = examples();
-    assert_eq!(all.len(), 17);
+    assert_eq!(all.len(), 18);
     let mut used = Vec::new();
     for (name, text) in &all {
         let core = check_source(text).unwrap_or_else(|d| panic!("{}", d.render(&Source::new(text), name)));

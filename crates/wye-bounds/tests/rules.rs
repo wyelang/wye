@@ -310,6 +310,66 @@ fn a_contracted_function_is_charged_by_the_text_it_is_given() {
     assert_eq!(steps(&empty(""), &body), from_grains(5 * 64 + 8 * 64 + 63 + 3 + 64));
 }
 
+/// 公理（S16）：函数体在程序外面，账是照它自己写的数记的——调用 1 步、各个参数照算、再加公理说的那么多步，
+/// 和给它的文字有多长没有关系。它交出来的值，只知道契约里保证的；给它的参数，每一处都要满足它的要求。
+#[test]
+fn an_axiom_costs_what_it_says() {
+    let probe = |axioms: &str, max: u64, body: &str| {
+        let text = format!("{axioms} probe p(a: Str max {max}) -> Int {{ {body} }}");
+        let mut core = wye_types::check_source(&text).unwrap_or_else(|d| panic!("{text}\n{}", d.msg));
+        wye_bounds::prove(&mut core)?;
+        measure(&core).map(|m| (m, core.proofs.len(), text))
+    };
+    let steps = |axioms: &str, max: u64, body: &str| probe(axioms, max, body).unwrap_or_else(|d| panic!("{body}\n{}", d.msg)).0.steps;
+    let port = "axiom fn port(t: Str max 4K) -> Int ensures result >= 0 && result <= 65535 budget steps 50;";
+    // 调用 1 + 参数 1 + 公理说的 50。给的文字多长都是这个数：公理不按字节收。
+    assert_eq!(steps(port, 64, "port(a)"), 2 + 50);
+    assert_eq!(steps(port, 4096, "port(a)"), 2 + 50);
+    assert_eq!(steps(&port.replace("steps 50", "steps 1_000_000"), 64, "port(a)"), 2 + 1_000_000);
+    // 调用两次收两次：加 1 + 两次各 52。
+    assert_eq!(steps(port, 64, "port(a) + port(a)"), 1 + 2 * 52);
+    // 在循环里每圈都收。for 1、调用 1、变量 1、最后的 0 一共 4 步；切一遍扫 64 字节（63 + 64 粒）；
+    // 一圈是 圈 1、模式 1、if 1、比较 1、调用 1、参数 1、数字 1，再加公理的 50：57 步。64 字节最多切出 65 段。
+    assert_eq!(steps(port, 64, "for l in a.lines() { if port(l) > 9 { } } 0"), from_grains((3 + 1) * 64 + (63 + 64) + 65 * 57 * 64));
+
+    // 交出来的数照保证的范围算：0 到 65535 加 1 不会溢出。加 1、调用 1、参数 1、公理 50、数字 1。
+    assert_eq!(steps(port, 64, "port(a) + 1"), 4 + 50);
+    // 没有保证的，什么数都可能：接着算就被拒。
+    let bare = port.replace(" ensures result >= 0 && result <= 65535", "");
+    assert_eq!(steps(&bare, 64, "port(a)"), 2 + 50);
+    assert_eq!(probe(&bare, 64, "port(a) + 1").unwrap_err().msg, "这里可能算出超出 Int 范围的数");
+    // 保证的范围也拿去算圈数：多保证 7，就多 7 圈，一圈 2 步（圈 1、模式 1）。
+    let small = |top: u32| format!("axiom fn small(t: Str max 64) -> Int ensures result >= 0 && result <= {top} budget steps 9;");
+    assert_eq!(steps(&small(10), 64, "for _ in 0..small(a) { } 0") - steps(&small(3), 64, "for _ in 0..small(a) { } 0"), 7 * 2);
+
+    // 给的参数不满足要求：错报在那个参数上，说的是“公理”。
+    let half = "axiom fn half(n: Int) -> Int requires n >= 0 && n <= 10 budget steps 5;";
+    assert_eq!(steps(half, 64, "if a.is_empty() { half(10) } else { half(0) }"), 1 + 2 + 1 + 2 + 5);
+    let (d, text) = (probe(half, 64, "if a.is_empty() { half(11) } else { 0 }").unwrap_err(), format!("{half} probe p(a: Str max 64) -> Int {{ if a.is_empty() {{ half(11) }} else {{ 0 }} }}"));
+    assert_eq!(d.msg, "公理 `half` 要求参数 `n` 是 0 到 10 之间的数，这里给的可能是 11");
+    assert!(d.hint.as_deref().unwrap().contains("改公理上的 requires"), "{:?}", d.hint);
+    assert_eq!((d.span.start as usize, d.via), (text.find("11)").unwrap(), None));
+    // 给的文字可能比它收得了的长。
+    let d = probe(&port.replace("max 4K", "max 16"), 64, "port(a)").unwrap_err();
+    assert_eq!(d.msg, "公理 `port` 的参数 `t` 最长 16 字节，这里给的文字可能有 64 字节");
+    assert!(probe(&port.replace("max 4K", "max 16"), 16, "port(a)").is_ok());
+
+    // 契约里的关系：要求的那一条靠理由核对（n 和 n + 1 各自的范围是搭着的），保证的那两条在后面当已知用——
+    // m 夹在 n 和 n + 1 中间，所以 m - n 不会溢出。一共带着 3 条理由。
+    // 头一句：语句 1、模式 1、match 1、调用 1、变量 1、三个模式节点 3、条件 7、最贵的那一支 1，一共 16 步，外加 parse_int 扫的 63 + 64 粒；
+    // 第二句：语句 1、模式 1、调用 1、参数 1 + 3、公理 5，一共 12 步；最后的减法 3 步。
+    let between = "axiom fn between(lo: Int, hi: Int) -> Int requires lo <= hi ensures result >= lo && result <= hi budget steps 5;";
+    let narrowed = "let n = match a.parse_int() { Some(n) if n >= 0 && n <= 9 => n, _ => 0 };";
+    let (m, proofs, _) = probe(between, 64, &format!("{narrowed} let m = between(n, n + 1); m - n")).unwrap();
+    assert_eq!((m.steps, proofs), (from_grains((16 + 12 + 3) * 64 + 63 + 64), 3));
+    // 反着给，要求就不成立。
+    let d = probe(between, 64, &format!("{narrowed} let m = between(n + 1, n); m - n")).unwrap_err();
+    assert_eq!(d.msg, "公理 `between` 要求 lo <= hi，这里给的参数看不出满足这一条");
+    assert!(d.hint.as_deref().unwrap().contains("改公理上的 requires"), "{:?}", d.hint);
+    // 去掉保证，后面的减法就没有依据了。
+    assert!(probe(&between.replace(" ensures result >= lo && result <= hi", ""), 64, &format!("{narrowed} let m = between(n, n + 1); m - n")).is_err());
+}
+
 /// 探针的参数按它的 `max` 算，和一段读进来那么长的文字一样。
 #[test]
 fn a_probe_pays_for_the_longest_input() {

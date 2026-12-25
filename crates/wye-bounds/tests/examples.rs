@@ -29,8 +29,8 @@ fn sample_policy() -> Policy {
 /// 每个样例最坏要多少步、读进多少字节。价目表或者算法一变，这张表就会对不上：
 /// 那时要回头看的是 `wye_core::cost` 和 README 4.3，不是把新数字抄进来了事。
 /// 01、07、10 这三个数是对着价目表用手算过的（算式在 `rules.rs` 里同样写法的测试旁边）；其余的是钉在这里防止悄悄变化。
-const WORST: [(&str, u64, u64); 17] = [
-    // 最后一个用了数组：64K 的文件，加上数组的 224 字节（变量 parts 一份，collect 交出来的那个值一份，各 7 × 16）。
+const WORST: [(&str, u64, u64); 18] = [
+    // 第 17 个用了数组：64K 的文件，加上数组的 224 字节（变量 parts 一份，collect 交出来的那个值一份，各 7 × 16）。
     ("01_file_exists.wye", 69, 0),
     ("02_file_contains.wye", 8_280, 256 << 10),
     ("03_file_lacks.wye", 8_285, 256 << 10),
@@ -48,12 +48,13 @@ const WORST: [(&str, u64, u64); 17] = [
     ("15_password_warn_age.wye", 8_274_707, 32 << 10),
     ("16_local_port_range.wye", 2_792_670, 64 << 10),
     ("17_system_account_shell.wye", 7_180_478, (64 << 10) + 224),
+    ("18_password_hash_and_min_days.wye", 4_245_746, 32 << 10),
 ];
 
 #[test]
 fn every_example_has_a_worst_case_and_a_budget_that_covers_it() {
     let all = examples();
-    assert_eq!(all.len(), 17);
+    assert_eq!(all.len(), 18);
     let policy = sample_policy();
     for ((name, text), (want_name, steps, bytes)) in all.iter().zip(WORST) {
         assert_eq!(name, want_name);
@@ -104,6 +105,120 @@ fn the_published_sample_has_this_card() {
 ";
     assert_eq!(wye_bounds::card(&card, &bounds), want);
     assert_eq!(wye_bounds::line(&card, &bounds), "读 /etc/ssh/sshd_config；3 种结论；最坏 5,615,718 步（预算 6,000,000）；读进 256 KB（预算 256 KB）；一定终止");
+}
+
+/// 用了公理的探针 `examples/probes/allow_line.wye`：公理在卡片上、一行话里、可信基清单里都看得到。
+///
+/// 最坏步数是对着价目表用手算的，一共 248 步外加扫文字的 20804 粒：
+///
+/// - 头一句 `let … else`：语句 1、两个调用 2、变量 1、文字 1、模式 2、else 里 3（语句、return、None），共 10 步；
+///   `trim` 扫 63 + 4096 粒，`strip_prefix` 扫 63 + 4096 + 6 粒（两段文字都算）。
+/// - 第二句：语句 1、调用 1、变量 1、文字 1、模式 4、else 里 3，共 11 步；`split_once` 扫 63 + 4096 粒。
+/// - `let net`：语句 1、模式 1、调用 1、变量 1，共 4 步；扫 63 + 4096 粒。
+/// - `if net == "all"`：语句 1、if 1、比较 3、里面那句 4，共 9 步；比的时候扫 63 + 4096 + 3 粒。
+/// - `let bits`：语句 1、模式 1、调用 1、参数 1，**加上公理自己说的 200 步**，共 204 步——给它的文字多长都是这个数。
+/// - `if bits < 0`：语句 1、if 1、比较 3、里面那句 3，共 8 步；最后的 `Some(bits)` 2 步。
+#[test]
+fn a_probe_that_trusts_an_axiom_says_so_everywhere() {
+    let text = std::fs::read_to_string(dir().join("probes").join("allow_line.wye")).unwrap();
+    let (program, card, bounds) = check_source(&text, None).unwrap_or_else(|d| panic!("{}", d.msg));
+    let steps = (248 * 64 + 5 * 63 + 5 * 4096 + 6 + 3u64).div_ceil(64);
+    assert_eq!((steps, bounds.steps(), bounds.bytes(), bounds.budget_steps()), (574, 574, 0, 600));
+    assert_eq!(measure(&program), Ok(Measured { steps, bytes: 0 }));
+    assert_eq!(program.axioms().count(), 1);
+    assert_eq!(card.axioms().len(), 1);
+    let axiom = "host_bits(net: Str max 4K) -> Int，保证 result >= -1 && result <= 128，每次调用记 200 步";
+    assert_eq!(card.axioms()[0].line(), axiom);
+    let want = format!(
+        "\
+探针 allow_line
+
+给它
+  一段文字，最长 4 KB
+
+还你
+  Option<Int>（里面的文字都是从给它的文字里切出来的，或者写在程序里的）
+
+信着的东西（没有核对：这几个函数是程序外面的代码；它们保证什么、一次花多少步，是程序里写的，没有谁查过）
+  {axiom}
+
+碰不了的东西
+  探针自己什么都不碰：不看文件、端口、进程，不能写、不能联网、不能执行命令。上面那几个外面的函数做什么，这里管不了
+
+上限（已核对：最坏情况也不会超过）
+  步数：最坏 574 步，预算 600 步
+  内存：不读文件
+  一定终止：循环都有上界；不会除以零，算术不会溢出
+  公理不在里面：它们的步数是照程序里写的数记的；外面的代码实际花多少、会不会停，这里核对不了
+"
+    );
+    assert_eq!(wye_bounds::card(&card, &bounds), want);
+    assert_eq!(wye_bounds::line(&card, &bounds), "探针，输入最长 4 KB，给出 Option<Int>；自己什么都不碰，信着 1 条公理（host_bits）；最坏 574 步（预算 600）；不读文件；一定终止（公理照写的数记）");
+    let want = format!(
+        "\
+可信基清单：探针 allow_line
+
+核对过的（写程序的一侧查一遍；几丁照自己的那份规则从头再查一遍，两边都过了才算）
+  类型对得上；调用的只有标准库里有的函数，和下面列出的公理
+  探针自己什么都不碰：不看文件、端口、进程，不能写、不能联网、不能执行命令
+  每一处调用公理，给的参数都满足它写的要求（文字不超过 max，数在 requires 的范围里）
+  每个循环都有上界；不会除以零，算术不会溢出
+  最坏 574 步，不超过预算 600 步；不读文件
+    （这个步数里，公理是照程序里写的数记的，见下面）
+
+信着的：检查器和执行的一方
+  几丁：核对程序的那份代码。它有错，上面“核对过的”就不作数
+  价目表和标准库表：一步是什么、每个函数记多少步、标准库里有哪些函数
+  把探针翻成 Rust 的代码，和它带的那一小段运行时：探针是编进别的程序里执行的，翻错了没有第二道拦着
+
+信着的：这个程序自己带来的
+  公理 1 条：程序外面的代码，函数体不在这里，没有谁核对过。下面每一行都是程序里写的，照着信的：
+    {axiom}
+  执行时看得住的：它交出来的值是不是说好的那种、在不在保证的范围里。不是的话，这一次调用没有结果
+  看不住的：它实际花多少步、会不会停、碰了什么。这几样只能去读那段代码
+
+信着的：别人的
+  编译检查器和执行的一方的 Rust 编译器和标准库；操作系统内核；硬件
+  用这个探针的程序：给它什么文字、拿它的结果做什么，都是那个程序的事
+
+没有人保证的
+  这个探针解析得对不对。检查器只管它不越权、会停、不超预算；逻辑对不对，要读程序
+"
+    );
+    assert_eq!(wye_bounds::trust(&program, &card, &bounds), want);
+
+    // 没有用公理的程序，清单里照样有“这个程序自己带来的”那一段，写明没有；卡片和一行话里一个“公理”都不出现。
+    for (name, text) in examples() {
+        let (program, card, bounds) = check_source(&text, None).unwrap();
+        let listed = wye_bounds::trust(&program, &card, &bounds);
+        assert!(listed.contains("\n信着的：这个程序自己带来的\n  没有。它没有用公理：除了标准库，不调用程序外面的任何代码\n"), "{name}\n{listed}");
+        assert!(listed.contains(&format!("最坏 {} 步，不超过预算", group(bounds.steps()))), "{name}\n{listed}");
+        assert!(!wye_bounds::card(&card, &bounds).contains("公理") && !wye_bounds::line(&card, &bounds).contains("公理"), "{name}");
+        // 碰了系统的，清单里说得出是哪几个函数替它碰的。
+        assert_eq!(listed.contains("替程序碰系统的那一层（这个程序用到 "), !card.grants().is_empty(), "{name}");
+    }
+    // 两条公理：各占一行，先后照程序里写的。
+    let two = "axiom fn first(t: Str max 64) -> Bool budget steps 3; axiom fn second(n: Int) -> Int requires n >= 0 && n <= 9 ensures result >= n budget steps 4;
+        probe p(line: Str max 64) -> Int budget steps 100 total { if first(line) { second(3) } else { 0 } }";
+    let (program, card, bounds) = check_source(two, None).unwrap_or_else(|d| panic!("{}", d.msg));
+    let lines: Vec<String> = card.axioms().iter().map(|a| a.line()).collect();
+    assert_eq!(lines, ["first(t: Str max 64) -> Bool，每次调用记 3 步", "second(n: Int) -> Int，要求 n >= 0 && n <= 9，保证 n <= result，每次调用记 4 步"]);
+    assert!(wye_bounds::line(&card, &bounds).contains("信着 2 条公理（first、second）"));
+    let listed = wye_bounds::trust(&program, &card, &bounds);
+    assert!(listed.contains(&format!("  公理 2 条：程序外面的代码，函数体不在这里，没有谁核对过。下面每一行都是程序里写的，照着信的：\n    {}\n    {}\n", lines[0], lines[1])), "{listed}");
+}
+
+/// 数字每三位一个逗号，和卡片上印的一样。
+fn group(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// `examples/fixes/` 里的两项修复。最坏步数是对着价目表用手算的：

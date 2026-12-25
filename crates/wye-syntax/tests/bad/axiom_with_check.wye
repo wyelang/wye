@@ -1,0 +1,3 @@
+// 期望 2:10 公理只能给探针用，这个文件里是一项检查
+axiom fn port(t: Str max 64) -> Int budget steps 5;
+check t() -> Finding budget steps 100 total { if port("ssh") > 0 { } Finding::pass() }

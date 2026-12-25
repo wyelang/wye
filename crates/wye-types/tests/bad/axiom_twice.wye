@@ -1,0 +1,4 @@
+// 期望 3:10 定义了两次
+axiom fn port(t: Str max 64) -> Int budget steps 5;
+axiom fn port(t: Str max 32) -> Int budget steps 6;
+probe p(line: Str max 64) -> Int budget steps 1000 total { port(line) }

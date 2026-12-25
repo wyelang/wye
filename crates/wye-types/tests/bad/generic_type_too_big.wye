@@ -1,0 +1,3 @@
+// 期望 3:47 类型太大了
+fn dup<T>(x: T) -> (T, T) { let y = x; (y, y) }
+check t() -> Finding total { let (_, _) = dup(dup(dup(dup(dup(dup(dup(dup(dup(1))))))))); Finding::pass() }

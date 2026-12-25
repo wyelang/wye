@@ -41,13 +41,25 @@ pub struct Use {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FnDef {
     pub name: Ident,
+    /// `fn or<T>(…)` 里尖括号中的类型参数，每个是一个大写字母。没有写就是空的。
+    pub generics: Vec<Ident>,
     pub params: Vec<FnParam>,
     pub ret: Type,
     /// `requires 条件`：对参数的要求。
     pub requires: Option<Expr>,
     /// `ensures 条件`：对交出来的值的承诺，条件里用 `result` 指它。
     pub ensures: Option<Expr>,
+    /// `axiom fn …;`：这是一条公理，函数体在程序外面。这时 `body` 是空的。
+    pub axiom: Option<Axiom>,
     pub body: Block,
+    pub span: Span,
+}
+
+/// 公理后面的 `budget steps N`：调用一次记多少步。这个数是信着的，没有谁核对。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Axiom {
+    pub steps: u64,
+    /// `steps N` 那一段。
     pub span: Span,
 }
 

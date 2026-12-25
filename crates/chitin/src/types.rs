@@ -12,7 +12,7 @@
 use wye_core::cost::{MAX_INPUT, MAX_PARAMS};
 use wye_core::expand;
 use wye_core::ir::{BinOp, Block, Expr, ExprKind, FnContract, Iter, LocalId, Need, Pat, Program, Rel, Stmt, UnOp};
-use wye_core::rules::{MAX_ARRAY, MAX_FUNCS, MAX_RELS};
+use wye_core::rules::{MAX_ARRAY, MAX_AXIOMS, MAX_AXIOM_STEPS, MAX_FUNCS, MAX_RELS};
 use wye_core::stdlib::{self, Func};
 use wye_core::ty::{Ty, MAX_TUPLE};
 
@@ -103,6 +103,8 @@ fn well_formed(t: &Ty) -> R<()> {
             Ty::Array(item, _) => parts(item),
             Ty::Result(t, e) => parts(t).and_then(|()| parts(e)),
             Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc => Ok(()),
+            // 泛型是写程序那一侧的事，到这里每个函数的类型都该是定了的。
+            Ty::Param(_) => Err(format!("类型里还留着类型参数 {t}")),
         }
     }
     if t.fits() {
@@ -156,12 +158,51 @@ impl Cx<'_> {
         if let Some(c) = &f.contract {
             self.contract(k, c)?;
         }
+        if f.outside.is_some() {
+            self.outside(k)?;
+            self.leave(0);
+            return Ok(());
+        }
         self.block(&f.body)?;
         if f.body.ty != Ty::Never {
             want(&f.body.ty, &f.ret, "函数最后")?;
         }
         // 参数也到头了：这个函数的变量，别处一个都用不了。
         self.leave(0);
+        Ok(())
+    }
+
+    /// 第 `k` 个函数是一条公理：函数体在程序外面，这里只有契约。
+    ///
+    /// 它只能在探针里（节点上没有外面的代码）；一定带着契约，调用的地方照契约来；没有自己的变量、没有函数体；
+    /// 交出来的值里不能有文字（文字是从哪里来的、最长多少，后面几层说不出来）；名字只有一种写法，也不能重名——
+    /// 执行的一方是照名字去找外面那段代码的。
+    fn outside(&self, k: usize) -> R<()> {
+        let p = self.program;
+        let f = &p.funcs[k];
+        let Some(outside) = f.outside else { return Ok(()) };
+        if !p.is_probe() {
+            return Err("公理只能用在探针里".into());
+        }
+        if p.axioms().count() > MAX_AXIOMS {
+            return Err(format!("公理超过了 {MAX_AXIOMS} 条"));
+        }
+        if f.contract.is_none() {
+            return Err(format!("第 {k} 个函数是公理，却没有契约"));
+        }
+        if f.locals != f.params || !f.body.stmts.is_empty() || f.body.tail.is_some() || f.body.ty != Ty::Unit {
+            return Err(format!("第 {k} 个函数是公理，却带着函数体"));
+        }
+        if f.ret.has_text() || f.ret.has_array() {
+            return Err(format!("第 {k} 个函数是公理，交出来的 {} 里有文字或者数组", f.ret));
+        }
+        if outside.steps == 0 || outside.steps > MAX_AXIOM_STEPS {
+            return Err(format!("第 {k} 个函数是公理，调用一次记的步数不对"));
+        }
+        wye_core::rules::axiom_name(&f.name).map_err(|e| e.msg)?;
+        if p.funcs[..k].iter().any(|g| g.outside.is_some() && g.name == f.name) {
+            return Err(format!("有两条公理都叫 {}", f.name));
+        }
         Ok(())
     }
 
@@ -205,7 +246,8 @@ impl Cx<'_> {
         }
         match c.ensures {
             Some(p) if f.ret != Ty::Int || p.lo > p.hi || whole(p.lo, p.hi) => Err(format!("第 {k} 个函数的契约里，对结果的保证不成样子")),
-            _ if !said => Err(format!("第 {k} 个函数的契约什么都没有说")),
+            // 公理一定带着契约，哪怕什么都没说。
+            _ if !said && f.outside.is_none() => Err(format!("第 {k} 个函数的契约什么都没有说")),
             _ => Ok(()),
         }
     }

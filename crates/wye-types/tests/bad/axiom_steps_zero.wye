@@ -1,0 +1,3 @@
+// 期望 2:44 公理调用一次记的步数要在 1 到 1000000 之间
+axiom fn port(t: Str max 64) -> Int budget steps 0;
+probe p(line: Str max 64) -> Int budget steps 1000 total { port(line) }

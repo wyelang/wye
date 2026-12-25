@@ -1,0 +1,3 @@
+// 期望 2:45 requires 要写在 budget 的前面
+axiom fn half(n: Int) -> Int budget steps 5 requires n >= 0;
+probe p(line: Str max 64) -> Int budget steps 1000 total { half(1) }

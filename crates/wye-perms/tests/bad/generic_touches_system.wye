@@ -1,0 +1,5 @@
+// 期望 3:9 函数里不能碰系统
+fn there<T>(x: T) -> (T, Bool) {
+    (x, fs::exists("/etc/passwd"))
+}
+check t() -> Finding stats "/etc/passwd" total { match there(1) { (_, true) => {} _ => {} } Finding::pass() }

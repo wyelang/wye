@@ -1,0 +1,3 @@
+// 期望 2:37 公理上不写 `reads`
+axiom fn port(t: Str max 64) -> Int reads "/etc/services" budget steps 5;
+probe p(line: Str max 64) -> Int budget steps 1000 total { port(line) }

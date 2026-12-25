@@ -30,6 +30,10 @@ pub const MAX_RELS: usize = 16;
 pub const MAX_PROOFS: usize = 4096;
 /// 一个数组最多这么多个成员。
 pub const MAX_ARRAY: u32 = 256;
+/// 一个探针最多用这么多条公理。
+pub const MAX_AXIOMS: usize = 8;
+/// 公理调用一次最多记这么多步。
+pub const MAX_AXIOM_STEPS: u64 = 1_000_000;
 
 /// 哪里不合规矩，怎么改。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +44,18 @@ pub struct Problem {
 
 fn problem(msg: impl Into<String>, hint: impl Into<String>) -> Problem {
     Problem { msg: msg.into(), hint: hint.into() }
+}
+
+/// 公理的名字：外面的代码就是照着它找的，所以只有一种写法——小写字母开头，只有小写字母、数字和下划线。
+pub fn axiom_name(name: &str) -> Result<(), Problem> {
+    let plain = name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if name.len() > MAX_NAME {
+        return Err(problem(format!("公理的名字太长：{} 字节，最多 {MAX_NAME}", name.len()), "换一个短一点的名字"));
+    }
+    if !plain || !name.starts_with(|c: char| c.is_ascii_lowercase()) {
+        return Err(problem(format!("公理的名字 `{name}` 里只能有小写字母、数字和下划线，用小写字母开头"), "外面的代码是照着这个名字找的，所以名字只有一种写法。比如 parse_ip、crc32"));
+    }
+    Ok(())
 }
 
 /// 给人看的字符名：看不见的字符印成 U+XXXX。

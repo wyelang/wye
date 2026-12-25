@@ -1,0 +1,10 @@
+// 期望 3:19 除数可能是 0
+fn share<T>(tag: T, total: Int, parts: Int) -> (T, Int) {
+    (tag, total / parts)
+}
+check t() -> Finding reads "/etc/x" budget steps 1_000_000, bytes 4K total {
+    let Ok(text) = fs::read("/etc/x", max: 4K) else { return Finding::skipped("读不了"); };
+    let Some(n) = text.trim().parse_int() else { return Finding::skipped("不是数字"); };
+    let (_, each) = share("x", 100, n);
+    if each > 10 { Finding::hit("太多") } else { Finding::pass() }
+}

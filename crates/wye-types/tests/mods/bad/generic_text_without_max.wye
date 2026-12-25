@@ -1,0 +1,3 @@
+// 期望 pick.wye:5:11 这一次调用里它是 Str
+use pick::{nth};
+check t() -> Finding total { if nth("a", "b", 1) == "b" { } Finding::pass() }

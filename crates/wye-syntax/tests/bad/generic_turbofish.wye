@@ -1,0 +1,3 @@
+// 期望 3:39 调用的时候不写类型参数
+fn keep<T>(x: T) -> T { x }
+check t() -> Finding total { if keep::<Int>(1) > 0 { } Finding::pass() }

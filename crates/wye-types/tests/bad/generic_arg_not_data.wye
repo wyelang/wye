@@ -1,0 +1,3 @@
+// 期望 3:35 类型参数 T 要的是数据，这里给的是 Finding
+fn keep<T>(x: T) -> T { x }
+check t() -> Finding total { keep(Finding::pass()) }

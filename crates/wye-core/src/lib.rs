@@ -10,6 +10,7 @@
 pub mod cost;
 pub mod expand;
 pub mod ir;
+pub mod outside;
 pub mod pack;
 pub mod print;
 pub mod rules;

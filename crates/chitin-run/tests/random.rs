@@ -9,12 +9,15 @@
 //! - 造出来的程序八个里有一个是修复（S15）：它在一套摆出来的环境里真的动手。只有给出“改了”才留下改动，
 //!   留下的每一处都是契约里写的文件、只少了“其他用户可写”那一位，拿着凭据改得回去；给出别的结论，环境和动手之前一模一样。
 //!
+//! - 探针可以调用公理（S16）：程序外面的代码，检查的两边都只照它的契约来。外面的代码不守保证、交出来的不是说好的那种值、
+//!   根本没有给，执行的一方都要看得出来，停下，不是拿着那个值接着算；花的步数照样不许超。
+//!
 //! 程序是照着语法造的源文本，走完整的一条路：解析、类型、权限、预算、打包、几丁、执行。
 //! 想多跑一些：`WYE_RANDOM=200000 cargo test --release -p chitin-run --test random`。
 
 use chitin::Layer;
 use chitin::Admitted;
-use chitin_run::{fix_on_this_stack, run_on_this_stack, undo, Finding, Listener, Outcome, Proc, Sandbox, Stop, OTHERS_WRITE};
+use chitin_run::{call_on_this_stack, call_with_on_this_stack, fix_on_this_stack, run_on_this_stack, undo, Datum, Finding, Listener, Outcome, Proc, Sandbox, Stop, OTHERS_WRITE};
 use wye_core::ir::{Limit, Program, Proof, What};
 use wye_core::pack;
 
@@ -407,6 +410,214 @@ fn moved(seed: u64, tally: &mut [u32; 4]) {
         assert_eq!(a, b, "{}\n{system:?}", shown());
         tally[3] += 1;
     }
+}
+
+/// 同一个程序，泛型函数写成泛型的，和照着用到的每种类型各手写一个普通函数：两种写法是一回事。
+/// 不光是同样放行或者同样被拒、同样的上界：打出来的包一个字节不差，节点分不出哪个是用泛型写的。
+fn by_hand(seed: u64, tally: &mut [u32; 4]) {
+    let marked = Gen::marked(seed);
+    if !marked.any() {
+        return;
+    }
+    tally[0] += 1;
+    let (generic, plain) = (marked.generic(), marked.by_hand());
+    let shown = || format!("{generic}\n── 手写 ──\n{plain}");
+    let at = Default::default();
+    // 一路走到打成包、几丁放行；走不到的，说出是停在哪一层。
+    let compile = |text: &str| -> Result<(Vec<u8>, chitin::Admitted), &'static str> {
+        let mut program = match wye_types::check_source(text) {
+            Ok(program) => program,
+            Err(d) if d.msg.contains("永远走不到") => return Err("类型"),
+            Err(d) => panic!("造出来的程序类型就不对（{}）：\n{text}", d.msg),
+        };
+        wye_perms::check_on_this_stack(&program).map_err(|_| "权限")?;
+        wye_bounds::prove_on_this_stack(&mut program);
+        let worst = wye_bounds::measure_on_this_stack(&program).map_err(|_| "预算")?;
+        program.contract.steps = Some(Limit { value: worst.steps, at });
+        program.contract.bytes = Some(Limit { value: worst.bytes, at });
+        let package = pack::encode(&program).unwrap();
+        let admitted = chitin::admit_on_this_stack(&package).unwrap_or_else(|e| panic!("前端放行了，几丁没有：{e}\n{}", shown()));
+        assert_eq!((admitted.steps(), admitted.bytes()), (worst.steps, worst.bytes));
+        Ok((package, admitted))
+    };
+    let ((package, generic_one), (package_by_hand, plain_one)) = match (compile(&generic), compile(&plain)) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(a), Err(b)) if a == b => return,
+        (a, b) => panic!("两种写法不一样：{:?} 和 {:?}\n{}", a.map(|p| p.1.steps()), b.map(|p| p.1.steps()), shown()),
+    };
+    assert_eq!((generic_one.steps(), generic_one.bytes()), (plain_one.steps(), plain_one.bytes()), "{}", shown());
+    assert!(package == package_by_hand, "两个包不一样\n{}", shown());
+    tally[1] += 1;
+    tally[2] += u32::from(generic_one.program().funcs.iter().any(|f| f.contract.is_some()));
+    if generic_one.steps() > MOST_STEPS {
+        return;
+    }
+    // 包都一样了，跑出来自然一样；跑一次是看照着类型出的那几份真的跑得起来。
+    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let system = sandbox(&mut rng);
+    let (mut one, mut two, mut unused) = (Rng(rng.0), Rng(rng.0), Tally::default());
+    let (a, b) = (go(&generic_one, &system, &mut one, &mut unused, &shown), go(&plain_one, &system, &mut two, &mut unused, &shown));
+    assert_eq!(a, b, "{}\n{system:?}", shown());
+    tally[3] += 1;
+}
+
+/// 一个探针，多半用了公理。前端和几丁各算各的，说的要一样；再拿几种“外面的代码”各跑几次。
+///
+/// 记数：造了几个、用了公理的放行几个、被拒几个、跑了几次、外面的代码不守保证被看出来几次、没有给出外面的代码几次、
+/// 交出来的不是说好的那种值几次、公理贵一步最坏的步数跟着多了的几个。
+fn trusting(seed: u64, tally: &mut [u32; 8]) {
+    let (text, max) = Gen::probe(seed, "t");
+    let mut program = match wye_types::check_source(&text) {
+        Ok(program) => program,
+        Err(d) if d.msg.contains("永远走不到") => return,
+        Err(d) => panic!("造出来的探针类型就不对（{}）：\n{text}", d.msg),
+    };
+    tally[0] += 1;
+    wye_perms::check_on_this_stack(&program).unwrap_or_else(|d| panic!("造出来的探针权限就不对（{}）：\n{text}", d.msg));
+    let uses = program.axioms().count();
+    assert_eq!(uses > 0, text.contains("axiom fn"), "{text}");
+    let at = Default::default();
+    // 用了数组的探针要写内存预算，别的不许写。
+    let arrays = program.uses_arrays();
+    wye_bounds::prove_on_this_stack(&mut program);
+    let Ok(worst) = wye_bounds::measure_on_this_stack(&program) else {
+        program.contract.steps = Some(Limit { value: u64::MAX, at });
+        program.contract.bytes = arrays.then_some(Limit { value: u64::MAX, at });
+        let refusal = chitin::check_on_this_stack(program).expect_err(&text);
+        assert_eq!(refusal.layer, Layer::Bounds, "{refusal}\n{text}");
+        tally[2] += u32::from(uses > 0);
+        return;
+    };
+    program.contract.steps = Some(Limit { value: worst.steps, at });
+    program.contract.bytes = arrays.then_some(Limit { value: worst.bytes, at });
+    wye_bounds::check_on_this_stack(&program).unwrap();
+    // 探针打不成包，用了公理的更不行：外面的代码到不了节点上。
+    assert!(pack::encode(&program).is_none(), "{text}");
+    let admitted = chitin::check_on_this_stack(program.clone()).unwrap_or_else(|e| panic!("前端放行了，几丁没有：{e}\n{text}"));
+    assert_eq!((admitted.steps(), admitted.bytes()), (worst.steps, worst.bytes), "{text}");
+    program.contract.steps = Some(Limit { value: worst.steps - 1, at });
+    assert!(chitin::check_on_this_stack(program.clone()).is_err(), "{text}");
+    // 公理说的步数多一步，最坏的步数不会变少（调用不在最坏的那条路上、在一圈也不转的循环里的，不变）：它是照写的数记进去的。
+    if uses > 0 {
+        tally[1] += 1;
+        let mut dearer = program.clone();
+        dearer.funcs.iter_mut().filter_map(|f| f.outside.as_mut()).for_each(|o| o.steps += 1);
+        dearer.contract.steps = Some(Limit { value: u64::MAX, at });
+        let again = chitin::check_on_this_stack(dearer).unwrap_or_else(|e| panic!("公理贵了一步就不放行了：{e}\n{text}"));
+        assert!(again.steps() >= worst.steps, "{text}");
+        tally[7] += u32::from(again.steps() > worst.steps);
+    }
+    if worst.steps > MOST_STEPS {
+        return;
+    }
+    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    // 交出来的不是说好的那种值。
+    let wrong = |name: &str, _: &[Datum]| Some(if name == "x_odd" { Datum::Int(1) } else { Datum::Bool(true) });
+    for _ in 0..4 {
+        let texts: Vec<String> = max.iter().map(|max| input(&mut rng, *max)).collect();
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        tally[3] += 1;
+        let (outcome, steps) = call_with_on_this_stack(&admitted, &refs, &gen::outside);
+        assert!(steps <= worst.steps, "{text}\n{texts:?}");
+        let asked = match &outcome {
+            Ok(_) | Err(Stop::InputTooLong) => false,
+            Err(Stop::Unavailable(why)) if why.contains("x_liar") && why.contains("不守它的保证") => {
+                tally[4] += 1;
+                true
+            }
+            Err(stop) => panic!("不该停：{stop:?}\n{text}\n{texts:?}"),
+        };
+        // 没有给出外面的代码：没走到公理的，结果和步数一点不变；走到了的，停在头一条公理上。
+        let (bare, bare_steps) = call_on_this_stack(&admitted, &refs);
+        assert!(bare_steps <= worst.steps, "{text}\n{texts:?}");
+        match &bare {
+            Err(Stop::Unavailable(why)) if why.contains("这里没有提供公理") => {
+                assert!(uses > 0, "{text}");
+                tally[5] += 1;
+            }
+            _ => assert!(!asked && bare == outcome && bare_steps == steps, "{text}\n{texts:?}"),
+        }
+        let (odd, odd_steps) = call_with_on_this_stack(&admitted, &refs, &wrong);
+        assert!(odd_steps <= worst.steps, "{text}\n{texts:?}");
+        match &odd {
+            Err(Stop::Unavailable(why)) if why.contains("交出来的不是它说的") => {
+                assert!(matches!(&bare, Err(Stop::Unavailable(_))), "{text}\n{texts:?}");
+                tally[6] += 1;
+            }
+            _ => assert!(odd == bare && odd_steps == bare_steps, "{text}\n{texts:?}"),
+        }
+    }
+}
+
+/// 给探针的一段文字：不超过 `max` 字节，偶尔多一点点。
+fn input(rng: &mut Rng, max: usize) -> String {
+    const PARTS: [&str; 20] = ["", "a", ",", ":", " ", "\n", "=", "0", "7", "17", "-3", "9223372036854775807", "-9223372036854775808", "yes", "一", "PermitRootLogin", "x:y:z", "a a a", "1000000001", "12"];
+    let mut out = String::new();
+    let want = [0, 1, 2, max / 2, max, max, max + 3][rng.below(7)];
+    while out.len() < want {
+        out += PARTS[rng.below(PARTS.len())];
+        if rng.chance(15) {
+            break;
+        }
+    }
+    if rng.chance(95) {
+        while out.len() > max {
+            out.pop();
+        }
+    }
+    out
+}
+
+#[test]
+fn probes_that_trust_outside_code_agree_too() {
+    let count: u64 = std::env::var("WYE_RANDOM").ok().and_then(|n| n.parse().ok()).unwrap_or(3_000);
+    let first: u64 = std::env::var("WYE_SEED").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get() as u64);
+    let tallies: Vec<[u32; 8]> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|t| {
+                s.spawn(move || {
+                    let mut tally = [0; 8];
+                    let work = || {
+                        (0..count).filter(|i| i % threads == t).for_each(|i| trusting((first + i).wrapping_mul(0x2545_f491_4f6c_dd1d), &mut tally));
+                        Ok(())
+                    };
+                    wye_syntax::stack::on_own_stack(work).unwrap();
+                    tally
+                })
+            })
+            .collect();
+        workers.into_iter().map(|w| w.join().unwrap()).collect()
+    });
+    let sum = |i: usize| tallies.iter().map(|t| t[i]).sum::<u32>();
+    println!("探针 {} 个：用了公理的放行 {} 个（{} 个的最坏步数里真的有公理的那一笔）、拒绝 {} 个；调用 {} 次：外面的代码不守保证被看出来 {} 次，没有给出外面的代码停下 {} 次，交出来的不是说好的那种值停下 {} 次", sum(0), sum(1), sum(7), sum(2), sum(3), sum(4), sum(5), sum(6));
+    assert!(sum(1) as u64 * 20 > count && sum(7) as u64 * 30 > count && sum(2) as u64 * 30 > count && sum(4) > 0 && sum(5) > 0 && sum(6) > 0, "{} {} {} {} {}", sum(1), sum(2), sum(4), sum(5), sum(6));
+}
+
+#[test]
+fn written_generically_or_by_hand_is_the_same() {
+    let count: u64 = std::env::var("WYE_RANDOM").ok().and_then(|n| n.parse().ok()).unwrap_or(3_000);
+    let first: u64 = std::env::var("WYE_SEED").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get() as u64);
+    let tallies: Vec<[u32; 4]> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|t| {
+                s.spawn(move || {
+                    let mut tally = [0; 4];
+                    let work = || {
+                        (0..count).filter(|i| i % threads == t).for_each(|i| by_hand((first + i).wrapping_mul(0x2545_f491_4f6c_dd1d), &mut tally));
+                        Ok(())
+                    };
+                    wye_syntax::stack::on_own_stack(work).unwrap();
+                    tally
+                })
+            })
+            .collect();
+        workers.into_iter().map(|w| w.join().unwrap()).collect()
+    });
+    let sum = |i: usize| tallies.iter().map(|t| t[i]).sum::<u32>();
+    println!("用了泛型函数的 {} 个：泛型的和手写的都放行 {} 个（{} 个里有带契约的），两个包一个字节不差；各跑一次 {} 个，结论和步数都一样", sum(0), sum(1), sum(2), sum(3));
+    assert!(sum(0) as u64 * 5 > count && sum(1) as u64 * 12 > count && sum(2) as u64 * 100 > count && sum(3) > 0, "{} {} {} {}", sum(0), sum(1), sum(2), sum(3));
 }
 
 #[test]

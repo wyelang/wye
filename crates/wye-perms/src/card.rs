@@ -9,6 +9,7 @@
 //! 上限由下一层（`wye-bounds`）核对；核对过的整张卡片是它拿 [`Card::head`] 接上自己那一段拼出来的。
 
 use wye_core::ir::Program;
+use wye_core::outside::{self, Written};
 
 /// 结论的种类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -50,6 +51,8 @@ pub struct Card {
     outcomes: Vec<Outcome>,
     /// 探针的参数各最长多少字节，和它交出来的类型。检查没有。
     probe: Option<(Vec<u64>, String)>,
+    /// 程序用到的公理：外面的代码，没有核对。只有探针可能有。
+    axioms: Vec<Written>,
 }
 
 impl Card {
@@ -71,6 +74,7 @@ impl Card {
             total: c.total,
             outcomes,
             probe: program.is_probe().then(|| (program.params.clone(), program.ret.to_string())),
+            axioms: outside::written(program),
         }
     }
 
@@ -94,6 +98,11 @@ impl Card {
             out.push("看进程表".to_string());
         }
         out
+    }
+
+    /// 信着的东西：程序用到的公理，一条一行。没有核对过。
+    pub fn axioms(&self) -> &[Written] {
+        &self.axioms
     }
 
     /// 会做的动作，一样一行。检查没有。
@@ -134,7 +143,17 @@ impl Card {
     pub fn head(&self) -> String {
         if let Some((params, ret)) = &self.probe {
             let params: Vec<String> = params.iter().map(|max| format!("一段文字，最长 {}", size(*max))).collect();
-            return format!("探针 {}\n\n给它\n  {}\n\n还你\n  {ret}（里面的文字都是从给它的文字里切出来的，或者写在程序里的）\n\n碰不了的东西\n  什么都不碰：不看文件、端口、进程，不能写、不能联网、不能执行命令\n", self.name, params.join("\n  "));
+            let mut out = format!("探针 {}\n\n给它\n  {}\n\n还你\n  {ret}（里面的文字都是从给它的文字里切出来的，或者写在程序里的）\n", self.name, params.join("\n  "));
+            if self.axioms.is_empty() {
+                out += "\n碰不了的东西\n  什么都不碰：不看文件、端口、进程，不能写、不能联网、不能执行命令\n";
+            } else {
+                out += "\n信着的东西（没有核对：这几个函数是程序外面的代码；它们保证什么、一次花多少步，是程序里写的，没有谁查过）\n";
+                for axiom in &self.axioms {
+                    out += &format!("  {}\n", axiom.line());
+                }
+                out += "\n碰不了的东西\n  探针自己什么都不碰：不看文件、端口、进程，不能写、不能联网、不能执行命令。上面那几个外面的函数做什么，这里管不了\n";
+            }
+            return out;
         }
         let grants = self.grants();
         let mut out = String::new();
@@ -189,7 +208,12 @@ impl Card {
     pub fn summary(&self) -> String {
         if let Some((params, ret)) = &self.probe {
             let params: Vec<String> = params.iter().map(|max| size(*max)).collect();
-            return format!("探针，输入最长 {}，给出 {ret}；什么都不碰", params.join("、"));
+            let touches = if self.axioms.is_empty() {
+                "什么都不碰".to_string()
+            } else {
+                format!("自己什么都不碰，信着 {} 条公理（{}）", self.axioms.len(), self.axioms.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join("、"))
+            };
+            return format!("探针，输入最长 {}，给出 {ret}；{touches}", params.join("、"));
         }
         let mut parts = Vec::new();
         if !self.tightens.is_empty() {

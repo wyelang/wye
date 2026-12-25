@@ -122,6 +122,15 @@ fn once(p: &Program, notes: &Notes) -> R<Vec<Option<Once>>> {
             done.push(None);
             continue;
         };
+        // 公理：没有函数体可走。账是它自己说的那个数；交出来的值只知道类型，和它保证的范围。这两样都是信着的。
+        if let Some(outside) = &f.outside {
+            let mut out = Run::new(p, 0, Vec::new(), true, &done, notes).any(&f.ret);
+            if let (Some(promise), Val::Int(_)) = (&c.ensures, &out) {
+                out = Val::Int(Span(promise.lo, promise.hi));
+            }
+            done.push(Some(Once { flat: u128::from(outside.steps).saturating_mul(STEP), by_param: vec![0; f.params as usize], out }));
+            continue;
+        }
         // 函数里的文字只能来自参数和写在函数里的字面量，而且只能切短：不会比这更长。
         // （函数碰不了系统，读不进别的文字：第二层在这之前核对过。）
         let longest = c.needs.iter().fold(most, |m, need| if let Need::Max(max) = need { m.max(*max) } else { m });
@@ -694,7 +703,7 @@ impl<'a> Run<'a> {
                 Val::Seq(Box::new(self.any(item)), max, text)
             }
             Ty::Array(item, max) => Val::Arr(Box::new(self.any(item)), Span(0, i64::from(*max))),
-            Ty::Bool | Ty::Unit | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc => Val::Any,
+            Ty::Bool | Ty::Unit | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => Val::Any,
         }
     }
 

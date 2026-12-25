@@ -3,13 +3,14 @@
 use std::rc::Rc;
 
 use wye_core::cost::{self, GRAIN, MAX_FILES, MAX_FILE_NAME, MAX_LISTENERS, MAX_NAME, MAX_PID, MAX_PROCS, SYSTEM};
-use wye_core::ir::{BinOp, Block, Expr, ExprKind, Iter, LocalId, Pat, Program, Stmt, UnOp};
+use wye_core::ir::{BinOp, Block, Expr, ExprKind, FnContract, Function, Iter, LocalId, Pat, Program, Stmt, UnOp};
 use wye_core::rules::MAX_ARRAY;
 use wye_core::stdlib::{Field, Func, Variant};
+use wye_core::ty::Ty;
 
 use crate::system::{Change, FsFail, Hands, Listener, Proc, System};
 use crate::value::{Seq, Text, Value};
-use crate::{Datum, Finding, Fixed, Outcome, Ran, Stop};
+use crate::{Axioms, Datum, Finding, Fixed, Outcome, Ran, Stop};
 
 /// 不往下走了：离开循环、给出结论，或者停下。
 enum Exit<'p> {
@@ -65,6 +66,8 @@ struct Vm<'p, 's> {
     journal: Vec<Change>,
     /// 契约里的第几个动作已经做过了。每个最多做一次：几丁核对过，这里再看一眼。
     acted: Vec<bool>,
+    /// 程序外面的代码，探针用到的公理照名字在这里找。没有给就是 `None`：走到公理就停。
+    axioms: Option<&'s dyn Axioms>,
 }
 
 pub fn run<'p>(program: &'p Program, system: &dyn System) -> Ran<'p> {
@@ -108,8 +111,9 @@ pub fn undo(hands: &mut dyn Hands, changes: &[Change]) -> Vec<(Change, String)> 
 }
 
 /// 拿这几段文字调用一个探针。
-pub fn call(program: &Program, inputs: &[&str], system: &dyn System) -> (Result<Datum, Stop>, u64) {
+pub fn call(program: &Program, inputs: &[&str], system: &dyn System, axioms: Option<&dyn Axioms>) -> (Result<Datum, Stop>, u64) {
     let mut vm = Vm::new(program, Sys::Look(system));
+    vm.axioms = axioms;
     if !program.is_probe() || inputs.len() != program.params.len() {
         return (Err(Stop::Broken("不是探针，或者给的文字的段数不对")), 0);
     }
@@ -155,6 +159,7 @@ impl<'p, 's> Vm<'p, 's> {
             unit: program.funcs.len(),
             journal: Vec::new(),
             acted: vec![false; c.tightens.len()],
+            axioms: None,
         }
     }
 
@@ -170,6 +175,39 @@ impl<'p, 's> Vm<'p, 's> {
             Err(Exit::Break | Exit::Continue) => Err(Stop::Broken("离开了不存在的循环")),
         }
     }
+}
+
+/// 外面的代码交出来的一份数据，照 `ty` 这种类型读成值。不是这种类型的就是 `None`。
+/// 文字不收：公理交出来的值里不许有文字（几丁核对过），所以这里也读不出来。
+fn typed<'p>(d: &Datum, ty: &Ty) -> Option<Value<'p>> {
+    Some(match (d, ty) {
+        (Datum::Int(n), Ty::Int) => Value::Int(*n),
+        (Datum::Bool(b), Ty::Bool) => Value::Bool(*b),
+        (Datum::None, Ty::Option(_)) => Value::Option(None),
+        (Datum::Some(x), Ty::Option(t)) => Value::Option(Some(Rc::new(typed(x, t)?))),
+        (Datum::Ok(x), Ty::Result(t, _)) => Value::Result(Ok(Rc::new(typed(x, t)?))),
+        (Datum::Err(x), Ty::Result(_, e)) => Value::Result(Err(Rc::new(typed(x, e)?))),
+        (Datum::Tuple(items), Ty::Tuple(tys)) if items.len() == tys.len() => Value::Tuple(items.iter().zip(tys).map(|(d, t)| typed(d, t)).collect::<Option<Vec<_>>>()?.into()),
+        _ => return None,
+    })
+}
+
+/// 公理保证的事，在它这一次交出来的值上成不成立：结果的范围，和结果同参数之间的每一条关系。
+/// 算的时候用宽的整数；宽的也装不下就当作不成立。
+fn kept(contract: Option<&FnContract>, args: &[Datum], out: &Datum) -> bool {
+    let Some(c) = contract else { return false };
+    let Datum::Int(result) = out else { return c.ensures.is_none() && c.promises.is_empty() };
+    if c.ensures.is_some_and(|p| *result < p.lo || *result > p.hi) {
+        return false;
+    }
+    c.promises.iter().all(|rel| {
+        let mut sum = i128::from(rel.constant).checked_add(i128::from(rel.result) * i128::from(*result));
+        for (i, coef) in &rel.terms {
+            let Some(Datum::Int(arg)) = args.get(*i as usize) else { return false };
+            sum = sum.and_then(|s| s.checked_add(i128::from(*coef) * i128::from(*arg)));
+        }
+        sum.is_some_and(|s| s <= 0)
+    })
 }
 
 /// 名字太长就截短，截在字符的边界上。
@@ -209,6 +247,23 @@ impl<'p> Vm<'p, '_> {
             return Err(Exit::Stop(Stop::OutOfSteps));
         }
         Ok(())
+    }
+
+    /// 调用一条公理：函数体在程序外面。
+    ///
+    /// 步数照公理上写的数记，先付再调用。外面的代码是信着的，可它交出来的值要照契约再看一眼——
+    /// 几丁后面的核对（算术不溢出、下标不越界……）都是照着“它守契约”算的，它不守的话这一次就到此为止。
+    fn outside(&mut self, f: &'p Function, steps: u64, vals: &[Value<'p>]) -> R<'p, Value<'p>> {
+        self.pay(steps)?;
+        let stop = |why: String| Err(Exit::Stop(Stop::Unavailable(why)));
+        let Some(axioms) = self.axioms else { return stop(format!("这里没有提供公理 `{}`", f.name)) };
+        let Some(args) = vals.iter().map(datum).collect::<Option<Vec<Datum>>>() else { return broken("给公理的参数不是数据") };
+        let Some(out) = axioms.call(&f.name, &args) else { return stop(format!("公理 `{}` 没有给出结果", f.name)) };
+        let Some(value) = typed(&out, &f.ret) else { return stop(format!("公理 `{}` 交出来的不是它说的 {}", f.name, f.ret)) };
+        if !kept(f.contract.as_ref(), &args, &out) {
+            return stop(format!("公理 `{}` 交出来的值不守它的保证", f.name));
+        }
+        Ok(value)
     }
 
     /// 扫这么多字节的文字。先付钱，再扫。
@@ -394,6 +449,9 @@ impl<'p> Vm<'p, '_> {
                 let (Some(f), Some(start)) = (program.funcs.get(k), self.starts.get(k).copied()) else { return broken("没有这个函数") };
                 if k >= self.unit || vals.len() != f.params as usize {
                     return broken("这个函数不能这样调用");
+                }
+                if let Some(outside) = &f.outside {
+                    return self.outside(f, outside.steps, &vals);
                 }
                 // 没有递归，一个函数同一时刻只在跑一次：参数直接放进它自己的那几个变量里。
                 for (id, v) in (start..).zip(vals) {

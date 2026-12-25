@@ -1,0 +1,2 @@
+// 期望 2:8 check 不带类型参数
+check t<T>() -> Finding total { Finding::pass() }

@@ -1,0 +1,3 @@
+// 期望 3:41 最坏要 502 步，契约只给了 400 步
+axiom fn port(t: Str max 64) -> Int budget steps 500;
+probe p(line: Str max 64) -> Int budget steps 400 total { port(line) }

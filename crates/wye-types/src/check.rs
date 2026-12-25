@@ -8,7 +8,7 @@
 use wye_core::cost::MAX_PARAMS;
 use wye_core::expand;
 use wye_core::ir::{self, At, LocalId};
-use wye_core::rules::{MAX_ARRAY, MAX_FUNCS, MAX_RELS};
+use wye_core::rules::{self, MAX_ARRAY, MAX_AXIOMS, MAX_AXIOM_STEPS, MAX_FUNCS, MAX_RELS};
 use wye_core::stdlib::{self, Func, Variant};
 use wye_core::ty::{Ty, MAX_TUPLE, MAX_TY_DEPTH, MAX_TY_NODES};
 use wye_syntax::ast::{self, AssignOp, BinOp, ClauseKind, ExprKind, PatKind, StmtKind, TypeKind, UnOp};
@@ -34,6 +34,67 @@ const OUTCOMES: &str = "修复的结论用 Outcome::done(\"说明\")（改了）
 
 /// 数组的成员只能是什么。
 const ITEMS: &str = "数组的成员只能是数据：Int、Bool、Str，和由它们拼成的 Option、Result、元组";
+
+/// 泛型函数照着用到的类型各出一份。所有泛型函数加起来最多出这么多份。
+pub const MAX_INSTANCES: usize = 256;
+
+/// 类型是类型参数的值能做什么。
+const OPAQUE: &str = "类型参数代表哪一种数据，要到调用的地方才知道。这样的值只能原样传来传去：用变量接住、交出去、放进 Option 或元组里；不能运算、不能比较，也拆不开";
+
+/// 同 `Ty::is_data`，只是把类型参数也算作数据：查泛型函数的定义时，`T` 代表的就是“某一种数据”。
+fn data(t: &Ty) -> bool {
+    match t {
+        Ty::Param(_) => true,
+        Ty::Option(t) => data(t),
+        Ty::Result(t, e) => data(t) && data(e),
+        Ty::Tuple(items) => items.iter().all(data),
+        other => other.is_data(),
+    }
+}
+
+/// 类型里有没有提到这个类型参数。
+fn mentions(t: &Ty, letter: u8) -> bool {
+    match t {
+        Ty::Param(c) => *c == letter,
+        Ty::Option(t) | Ty::Seq(t) | Ty::Array(t, _) => mentions(t, letter),
+        Ty::Result(t, e) => mentions(t, letter) || mentions(e, letter),
+        Ty::Tuple(items) => items.iter().any(|i| mentions(i, letter)),
+        _ => false,
+    }
+}
+
+/// 把类型里的类型参数（`letters` 里的第几个）换成 `bound` 里同一个位置上的类型。有哪个还没定下来，就没有结果。
+/// 只换一遍：换进来的类型里就算也有类型参数（调用的一方自己的），不再动它。
+fn subst(t: &Ty, letters: &[u8], bound: &[Option<Ty>]) -> Option<Ty> {
+    Some(match t {
+        Ty::Param(c) => bound.get(letters.iter().position(|l| l == c)?)?.clone()?,
+        Ty::Option(t) => Ty::option(subst(t, letters, bound)?),
+        Ty::Seq(t) => Ty::seq(subst(t, letters, bound)?),
+        Ty::Array(t, max) => Ty::array(subst(t, letters, bound)?, *max),
+        Ty::Result(t, e) => Ty::result(subst(t, letters, bound)?, subst(e, letters, bound)?),
+        Ty::Tuple(items) => Ty::Tuple(items.iter().map(|i| subst(i, letters, bound)).collect::<Option<_>>()?),
+        other => other.clone(),
+    })
+}
+
+/// 照着实际给的值的类型，把参数类型里还没定的类型参数定下来。
+/// 只朝一个方向：从给的值看出类型参数，不反过来猜。对不上的地方这里不管，后面比类型的时候会报。
+fn bind(want: &Ty, got: &Ty, letters: &[u8], bound: &mut [Option<Ty>]) {
+    match (want, got) {
+        (Ty::Param(c), _) => {
+            if let Some(slot) = letters.iter().position(|l| l == c).and_then(|i| bound.get_mut(i)) {
+                slot.get_or_insert_with(|| got.clone());
+            }
+        }
+        (Ty::Option(w), Ty::Option(g)) => bind(w, g, letters, bound),
+        (Ty::Result(w, we), Ty::Result(g, ge)) => {
+            bind(w, g, letters, bound);
+            bind(we, ge, letters, bound);
+        }
+        (Ty::Tuple(w), Ty::Tuple(g)) if w.len() == g.len() => w.iter().zip(g).for_each(|(w, g)| bind(w, g, letters, bound)),
+        _ => {}
+    }
+}
 
 /// 类型检查，没有模块可用：程序里写了 `use` 就报错。在自己开的栈上跑（见 `wye_syntax::stack`），调用方的栈有多大都不会崩。
 pub fn check(file: &ast::File) -> R<ir::Program> {
@@ -81,6 +142,16 @@ pub fn module_program_on_this_stack(module: &ast::Module, others: &[ast::Module]
         units[j] = Some(cx.function(f, j)?);
     }
     cx.unused_imports()?;
+    acyclic(&units, &cx.sigs)?;
+    instances(&mut cx, &mut units)?;
+    // 这个模块自己的泛型函数，模块里没有谁用到的：照着 Int 出一份，后面几层才看得到它的函数体。
+    for j in 0..module.funcs.len() {
+        if !cx.sigs[j].generics.is_empty() && !cx.sigs.iter().any(|s| s.of.as_ref().is_some_and(|(def, _)| *def == j)) {
+            let ints = vec![Ty::Int; cx.sigs[j].generics.len()];
+            cx.instance(j, ints, cx.sigs[j].span)?;
+        }
+    }
+    instances(&mut cx, &mut units)?;
     // 没有程序体：一个空壳，只为了把函数照平常的办法排好、量一遍大小。
     let shell = ir::Program { name: module.name.clone(), at: At::default(), params: Vec::new(), ret: Ty::Finding, contract: ir::Contract::default(), locals: Vec::new(), funcs: Vec::new(), body: ir::Block { stmts: Vec::new(), tail: None, ty: Ty::Unit }, proofs: Vec::new() };
     link(shell, units.into_iter().flatten().collect(), Vec::new(), &cx.sigs, module.funcs.len(), false)
@@ -112,42 +183,91 @@ fn program(file: &ast::File, modules: &[ast::Module], available: bool) -> R<ir::
         units[k] = Some(cx.function(f, k)?);
     }
     cx.unused_imports()?;
+    all_called(&units, &calls, &cx.sigs, file.funcs.len())?;
+    acyclic(&units, &cx.sigs)?;
+    instances(&mut cx, &mut units)?;
     link(program, units.into_iter().flatten().collect(), calls, &cx.sigs, file.funcs.len(), true)
+}
+
+/// 程序自己定义的函数都要被调用到。泛型函数照着某几种类型出的那一份被调用了，就算它被调用了。
+fn all_called(units: &[Option<Unit>], calls: &[(usize, Span)], sigs: &[Sig], own: usize) -> R<()> {
+    let mut called = vec![false; sigs.len()];
+    for (k, _) in units.iter().flatten().flat_map(|u| &u.calls).chain(calls) {
+        called[*k] = true;
+        if let Some((def, _)) = &sigs[*k].of {
+            called[*def] = true;
+        }
+    }
+    match (0..own).find(|k| !called[*k]) {
+        Some(k) if sigs[k].axiom.is_some() => Err(Diag::new(sigs[k].span, format!("公理 `{}` 没有被调用过", sigs[k].name)).hint("用不上就把它删掉：写着却用不到的公理，读的人会以为这个探针真的信了它")),
+        Some(k) => Err(Diag::new(sigs[k].span, format!("函数 `{}` 没有被调用过", sigs[k].name)).hint("用不上就把它删掉")),
+        None => Ok(()),
+    }
+}
+
+/// 写出来的函数之间有没有绕圈调用。泛型函数照着类型出的各份都算在它的定义头上。
+///
+/// 要在出各份之前查：绕着圈的泛型函数每绕一圈类型可以大一层，一份一份出不完。
+fn acyclic(units: &[Option<Unit>], sigs: &[Sig]) -> R<()> {
+    let edges: Vec<Vec<(usize, Span)>> = units.iter().map(|u| u.iter().flat_map(|u| &u.calls).map(|(k, span)| (sigs[*k].of.as_ref().map_or(*k, |(def, _)| *def), *span)).collect()).collect();
+    let mut state = vec![State::New; edges.len()];
+    let mut order = Vec::new();
+    (0..edges.len()).try_for_each(|k| visit(k, &edges, sigs, &mut state, &mut order))
+}
+
+/// 泛型函数照着用到的类型各出的那一份，把函数体查出来：就是把 `T` 当成那一种类型，照平常的办法再查一遍。
+/// 查的过程里可能又用到新的一份，一直做到没有新的为止。`units` 和总表一一对应，后面空着的就是还没查的。
+fn instances(cx: &mut Cx, units: &mut Vec<Option<Unit>>) -> R<()> {
+    while units.len() < cx.sigs.len() {
+        let i = units.len();
+        let sig = &cx.sigs[i];
+        let (Some(def), asked) = (sig.of.as_ref().map(|(def, _)| *def), sig.asked) else {
+            units.push(None);
+            continue;
+        };
+        let (f, file) = cx.defs[def];
+        // 它是在哪个文件里定义的，就照那个文件里看得见的函数来查。
+        let outer = std::mem::replace(&mut cx.file, file);
+        let unit = cx.function(f, i);
+        cx.file = outer;
+        units.push(Some(unit.map_err(|d| match asked {
+            Some(call) => d.via(call),
+            None => d,
+        })?));
+    }
+    Ok(())
 }
 
 /// 各个文件里的函数叫什么、收什么、交什么，和每个文件里看得见哪些函数。函数体还没看。
 /// 第 0 个文件是要查的那个（程序，或者单独查的模块），它的函数排在总表的最前面。
 /// 给出的 `Cx` 里，看得见的是第 0 个文件的那些。
-fn prepare(files: &[Source], check: Option<&ast::Check>, available: bool) -> R<(Cx, Vec<usize>)> {
-    let mut cx = Cx { locals: Vec::new(), vars: Vec::new(), scopes: Vec::new(), loops: 0, fuel: exhaust::FUEL, ret: Ty::Finding, fix: check.is_some_and(|c| c.fix), sigs: Vec::new(), calls: Vec::new(), params: 0, visible: Vec::new(), waiting: Vec::new(), modules: files.iter().filter_map(|f| f.module.map(str::to_string)).collect() };
+fn prepare<'a>(files: &[Source<'a>], check: Option<&ast::Check>, available: bool) -> R<(Cx<'a>, Vec<usize>)> {
+    let mut cx = Cx { locals: Vec::new(), vars: Vec::new(), scopes: Vec::new(), loops: 0, fuel: exhaust::FUEL, ret: Ty::Finding, fix: check.is_some_and(|c| c.fix), sigs: Vec::new(), defs: Vec::new(), bound: Vec::new(), open: false, calls: Vec::new(), params: 0, files: Vec::new(), file: 0, modules: files.iter().filter_map(|f| f.module.map(str::to_string)).collect() };
     let mut first = Vec::new();
     for (i, file) in files.iter().enumerate() {
         first.push(cx.sigs.len());
-        let sigs = signatures(&cx, file, check.filter(|_| i == 0))?;
+        let sigs = signatures(&mut cx, file, check.filter(|_| i == 0))?;
         cx.sigs.extend(sigs);
+        cx.defs.extend(file.funcs.iter().map(|f| (f, i)));
     }
-    let mut scopes = Vec::new();
     for i in 0..files.len() {
-        scopes.push(imports(files, &first, i, check.filter(|_| i == 0), available)?);
+        let scope = imports(files, &first, i, check.filter(|_| i == 0), available)?;
+        cx.files.push(scope);
     }
-    cx.visible = scopes.remove(0);
-    cx.waiting = scopes;
     Ok((cx, first))
 }
 
 /// 查各个模块里的函数。给出的表按总表的编号排，第 0 个文件的位置先空着。
 fn helpers(cx: &mut Cx, files: &[Source], first: &[usize]) -> R<Vec<Option<Unit>>> {
     let mut units: Vec<Option<Unit>> = cx.sigs.iter().map(|_| None).collect();
-    let mine = std::mem::take(&mut cx.visible);
-    let waiting = std::mem::take(&mut cx.waiting);
-    for ((file, first), scope) in files.iter().zip(first).skip(1).zip(waiting) {
-        cx.visible = scope;
+    for (i, (file, first)) in files.iter().zip(first).enumerate().skip(1) {
+        cx.file = i;
         for (j, f) in file.funcs.iter().enumerate() {
             units[first + j] = Some(cx.function(f, first + j)?);
         }
         cx.unused_imports()?;
     }
-    cx.visible = mine;
+    cx.file = 0;
     Ok(units)
 }
 
@@ -254,9 +374,12 @@ fn main(cx: &mut Cx, c: &ast::Check) -> R<ir::Program> {
 const DATA: &str = "只能是数据：Int、Bool、Str，和由它们拼成的 Option、Result、元组";
 
 /// 一个文件里每个函数的名字、参数和交出来的类型。函数体还没看。
-fn signatures(cx: &Cx, file: &Source, check: Option<&ast::Check>) -> R<Vec<Sig>> {
+fn signatures(cx: &mut Cx, file: &Source, check: Option<&ast::Check>) -> R<Vec<Sig>> {
     if let Some(extra) = file.funcs.get(MAX_FUNCS) {
         return Err(Diag::new(extra.name.span, format!("一个文件最多 {MAX_FUNCS} 个函数")).hint("只用了一次的函数，把它的内容直接写到调用的地方"));
+    }
+    if let Some(extra) = file.funcs.iter().filter(|f| f.axiom.is_some()).nth(MAX_AXIOMS) {
+        return Err(Diag::new(extra.name.span, format!("一个探针最多用 {MAX_AXIOMS} 条公理")).hint("每一条公理都是没有核对、先信着的东西，读的人要一条一条看。能自己写的函数就自己写"));
     }
     let mut out: Vec<Sig> = Vec::new();
     for f in file.funcs {
@@ -270,18 +393,39 @@ fn signatures(cx: &Cx, file: &Source, check: Option<&ast::Check>) -> R<Vec<Sig>>
         if let Some(extra) = f.params.get(MAX_PARAMS) {
             return Err(Diag::new(extra.name.span, format!("函数最多 {MAX_PARAMS} 个参数")));
         }
+        // 查泛型函数的定义：类型参数就是它自己，不知道是哪一种。
+        cx.bound = f.generics.iter().filter_map(|g| g.name.bytes().next()).map(|c| (c, Ty::Param(c))).collect();
+        let sig = signature(cx, file.module, f, None);
+        cx.bound.clear();
+        out.push(sig?);
+    }
+    Ok(out)
+}
+
+/// 一个函数的参数和交出来的类型。类型参数是什么，照 `cx.bound` 里现在记着的。
+///
+/// `open` 是泛型函数照定义查出来的那一份签名：给了它，就是在照着某几种类型出一份，
+/// `cx.bound` 里记着的是那几种类型，出来的签名里已经没有类型参数。
+fn signature(cx: &Cx, module: Option<&str>, f: &ast::FnDef, open: Option<&Sig>) -> R<Sig> {
+    let name = &f.name.name;
+    {
         let mut params: Vec<(String, Ty)> = Vec::new();
         let mut needs: Vec<ir::Need> = Vec::new();
-        for p in &f.params {
+        for (i, p) in f.params.iter().enumerate() {
             if params.iter().any(|(n, _)| *n == p.name.name) {
                 return Err(Diag::new(p.name.span, format!("参数 `{}` 写了两次", p.name.name)));
             }
             let ty = cx.resolve(&p.ty)?;
-            if let Some(max) = p.max.filter(|_| !ty.has_text()) {
+            // 写的类型里有类型参数的，有没有文字要看是哪一种：max 可以先写着，用到的那一种没有文字就不算它。
+            let generic = ty.has_param() || open.is_some_and(|o| o.params.get(i).is_some_and(|(_, written)| written.has_param()));
+            if let Some(max) = p.max.filter(|_| !ty.has_text() && !generic) {
                 return Err(Diag::new(max.span, format!("参数 `{}` 是 {ty}，里面没有文字，不写 max", p.name.name)).hint(format!("max 说的是文字最长多少字节。Int 参数的范围写在 requires 里：requires {0} >= 0 && {0} <= 64", p.name.name)));
             }
-            needs.push(p.max.map_or(ir::Need::Any, |max| ir::Need::Max(max.value)));
-            if !ty.is_data() {
+            needs.push(match p.max {
+                Some(max) if ty.has_text() || ty.has_param() => ir::Need::Max(max.value),
+                _ => ir::Need::Any,
+            });
+            if !data(&ty) {
                 return Err(Diag::new(p.ty.span, format!("函数的参数不能是 {ty}")).hint(match ty {
                     Ty::Seq(_) => "一串值传不进函数。把那段文字（Str）传进去，在函数里面再 .lines() 或 .split(\"…\")".to_string(),
                     _ if ty.has_array() => "数组传不进函数。把要用的那几个成员取出来再传：f(parts[0], parts[1])".to_string(),
@@ -292,7 +436,7 @@ fn signatures(cx: &Cx, file: &Source, check: Option<&ast::Check>) -> R<Vec<Sig>>
             params.push((p.name.name.clone(), ty));
         }
         let ret = cx.resolve(&f.ret)?;
-        if !ret.is_data() {
+        if !data(&ret) {
             return Err(Diag::new(f.ret.span, format!("函数交不出 {ret}")).hint(match ret {
                 Ty::Finding => "结论只能由 check 自己下。让函数交出 Bool 或 Option<…>，由 check 决定写哪一个 Finding".to_string(),
                 Ty::Outcome => "结论只能由 fix 自己下。让函数交出 Bool 或 Option<…>，由 fix 决定写哪一个 Outcome".to_string(),
@@ -301,10 +445,28 @@ fn signatures(cx: &Cx, file: &Source, check: Option<&ast::Check>) -> R<Vec<Sig>>
                 _ => format!("交出来的{DATA}"),
             }));
         }
-        let contract = fn_contract(f, &params, &ret, needs)?;
-        out.push(Sig { name: name.clone(), module: file.module.map(str::to_string), span: f.name.span, params, ret, contract });
+        // 每个类型参数都要在参数的类型里出现：调用的地方是从给的参数看出它是哪一种的。
+        let mut generics = Vec::new();
+        for g in f.generics.iter().filter(|_| open.is_none()) {
+            let Some(letter) = g.name.bytes().next() else { continue };
+            if !params.iter().any(|(_, t)| mentions(t, letter)) {
+                return Err(Diag::new(g.span, format!("类型参数 `{}` 没有出现在参数的类型里", g.name)).hint(format!("调用的时候不写类型参数，{0} 是哪一种是从给的参数看出来的，所以至少要有一个参数的类型里有它，比如 x: {0} 或 x: Option<{0}>。用不上就去掉", g.name)));
+            }
+            generics.push(letter);
+        }
+        // 公理：函数体在程序外面。它交出来的值、花的步数都是信着的，所以能写的比函数窄。
+        if let Some(axiom) = &f.axiom {
+            rules::axiom_name(name).map_err(|p| Diag::new(f.name.span, p.msg).hint(p.hint))?;
+            if axiom.steps == 0 || axiom.steps > MAX_AXIOM_STEPS {
+                return Err(Diag::new(axiom.span, format!("公理调用一次记的步数要在 1 到 {MAX_AXIOM_STEPS} 之间")).hint("这个数是信着的：算探针最坏多少步的时候，每调用一次就记这么多。照外面那段代码最坏的情况估一个数"));
+            }
+            if ret.has_text() {
+                return Err(Diag::new(f.ret.span, format!("公理交不出 {ret}：交出来的值里不能有文字")).hint("探针里的每一段文字，核对的一方都说得出它是从哪里来的、最长多少；外面的代码交出来的文字说不清。让它交出 Int、Bool，或者由它们拼成的 Option、元组"));
+            }
+        }
+        let contract = fn_contract(f, &params, &ret, needs, open)?;
+        Ok(Sig { name: name.clone(), module: module.map(str::to_string), span: f.name.span, params, ret, contract, generics, of: None, asked: None, axiom: f.axiom.map(|a| a.steps) })
     }
-    Ok(out)
 }
 
 /// 函数自己的契约：参数上的 `max`、`requires`、`ensures`，写了任何一样就是带契约的。
@@ -312,15 +474,23 @@ fn signatures(cx: &Cx, file: &Source, check: Option<&ast::Check>) -> R<Vec<Sig>>
 /// 这里只把写的东西变成范围和关系，核对它写得成样子；守不守得住是预算那一层的事。
 /// 条件不当普通的表达式查：里面的名字是参数和 `result`，能写的只有名字、数字拼成的一次式子之间比大小。
 /// 只提到一个名字的一条变成那个名字的范围；提到两个以上的是一条关系。
-fn fn_contract(f: &ast::FnDef, params: &[(String, Ty)], ret: &Ty, mut needs: Vec<ir::Need>) -> R<Option<ir::FnContract>> {
+fn fn_contract(f: &ast::FnDef, params: &[(String, Ty)], ret: &Ty, mut needs: Vec<ir::Need>, open: Option<&Sig>) -> R<Option<ir::FnContract>> {
     const FULL: (i64, i64) = (i64::MIN, i64::MAX);
-    if f.requires.is_none() && f.ensures.is_none() && f.params.iter().all(|p| p.max.is_none()) {
+    // 泛型函数照着没有文字的类型出的那一份，参数上的 max 不算数：别的什么都没写的话，它就不是带契约的函数。
+    // 公理一定带契约（哪怕什么都没说）：调用的地方没有函数体可走，只能照契约来。
+    if f.axiom.is_none() && f.requires.is_none() && f.ensures.is_none() && needs.iter().all(|n| *n == ir::Need::Any) {
         return Ok(None);
     }
     let (mut relations, mut promises) = (Vec::new(), Vec::new());
     // 带契约的函数单独核对，看不到调用的地方给了什么：收多长的文字要自己写明。
-    if let Some((p, (name, ty))) = f.params.iter().zip(params).find(|(p, (_, ty))| p.max.is_none() && ty.has_text()) {
-        return Err(Diag::new(p.name.span, format!("参数 `{name}` 没有写最长多少字节")).hint(format!("写成 {name}: {ty} max 4K。带契约的函数（参数上写了 max，或者写了 requires、ensures）只核对一次，不看调用的地方，所以每个有文字的参数都要写明最长多少")));
+    if let Some((i, (p, (name, ty)))) = f.params.iter().zip(params).enumerate().find(|(_, (p, (_, ty)))| p.max.is_none() && ty.has_text()) {
+        const WHY: &str = "带契约的函数（参数上写了 max，或者写了 requires、ensures）只核对一次，不看调用的地方，所以每个有文字的参数都要写明最长多少";
+        let hint = match open.and_then(|o| o.params.get(i)) {
+            _ if f.axiom.is_some() => format!("写成 {name}: {ty} max 4K。公理的函数体不在这里，核对的一方只看得到契约，所以每个有文字的参数都要写明最长多少：给它的文字比这长的调用过不了"),
+            Some((_, written)) if written.has_param() => format!("写成 {name}: {written} max 4K。这一次调用里它是 {ty}，里面有文字。{WHY}；用到的类型里没有文字的时候，这个 max 不算数"),
+            _ => format!("写成 {name}: {ty} max 4K。{WHY}"),
+        };
+        return Err(Diag::new(p.name.span, format!("参数 `{name}` 没有写最长多少字节")).hint(hint));
     }
     if let Some(e) = &f.requires {
         let mut found = Vec::new();
@@ -584,30 +754,34 @@ fn link(mut program: ir::Program, units: Vec<Unit>, calls: Vec<(usize, Span)>, s
         return Ok(program);
     }
     let n = units.len();
-    if whole {
-        let mut called = vec![false; n];
-        units.iter().flat_map(|u| &u.calls).chain(&calls).for_each(|(k, _)| called[*k] = true);
-        if let Some(k) = (0..own).find(|k| !called[*k]) {
-            return Err(Diag::new(sigs[k].span, format!("函数 `{}` 没有被调用过", sigs[k].name)).hint("用不上就把它删掉"));
-        }
-    }
-    // 读进来的函数都看一遍有没有绕圈，用不用得到都看。
+    // 排先后：被调用的在前。有没有绕圈在这之前已经查过了（`acyclic`），这里不会再报。
+    let edges: Vec<Vec<(usize, Span)>> = units.iter().map(|u| u.calls.clone()).collect();
+    // 从写出来的函数挨个排下去。泛型函数照着类型出的各份，排在它的定义所在的位置上：
+    // 和把那几份手写在那里排出来的一样。
     let mut state = vec![State::New; n];
     let mut order = Vec::new();
-    for k in 0..n {
-        visit(k, &units, sigs, &mut state, &mut order)?;
+    for k in (0..n).filter(|k| sigs[*k].of.is_none()) {
+        if sigs[k].generics.is_empty() {
+            visit(k, &edges, sigs, &mut state, &mut order)?;
+            continue;
+        }
+        for copy in (0..n).filter(|i| sigs[*i].of.as_ref().is_some_and(|(def, _)| *def == k)) {
+            visit(copy, &edges, sigs, &mut state, &mut order)?;
+        }
     }
     // 用得到的：这个文件自己定义的、程序体调用的，和它们一路调用下去的。
+    // 泛型函数的定义不带：带的是照着用到的类型出的那几份。
+    let mine = |k: &usize| sigs[*k].of.as_ref().map_or(*k, |(def, _)| *def) < own;
     let mut needed = vec![false; n];
-    let mut todo: Vec<usize> = (0..own).chain(calls.iter().map(|(k, _)| *k)).collect();
+    let mut todo: Vec<usize> = (0..n).filter(mine).chain(calls.iter().map(|(k, _)| *k)).collect();
     while let Some(k) = todo.pop() {
-        if !std::mem::replace(&mut needed[k], true) {
+        if sigs[k].generics.is_empty() && !std::mem::replace(&mut needed[k], true) {
             todo.extend(units[k].calls.iter().map(|(callee, _)| *callee));
         }
     }
     order.retain(|k| needed[*k]);
     if whole && order.len() > MAX_FUNCS {
-        return Err(Diag::new(Span { start: program.at.start, end: program.at.end }, format!("这个程序连同引入的一共用到 {} 个函数，最多 {MAX_FUNCS} 个", order.len())).hint("引入一个函数，它一路调用下去的那些也都算。少引入几个，或者把只用一次的函数的内容直接写到调用的地方"));
+        return Err(Diag::new(Span { start: program.at.start, end: program.at.end }, format!("这个程序连同引入的一共用到 {} 个函数，最多 {MAX_FUNCS} 个", order.len())).hint("引入一个函数，它一路调用下去的那些也都算；泛型函数每用到一种类型算一个。少引入几个，或者把只用一次的函数的内容直接写到调用的地方"));
     }
     // 总表里的第几个，排好以后是第几个。
     let mut index = vec![0u32; n];
@@ -619,7 +793,8 @@ fn link(mut program: ir::Program, units: Vec<Unit>, calls: Vec<(usize, Span)>, s
         let sig = &sigs[k];
         let mut body = unit.body;
         renumber_block(&mut body, program.locals.len() as LocalId, &index);
-        program.funcs.push(ir::Function { name: sig.title(), at: at(sig.span), locals: unit.locals.len() as u32, params: sig.params.len() as u32, ret: sig.ret.clone(), contract: sig.contract.clone(), body });
+        let outside = sig.axiom.map(|steps| ir::Outside { steps });
+        program.funcs.push(ir::Function { name: sig.title(), at: at(sig.span), locals: unit.locals.len() as u32, params: sig.params.len() as u32, ret: sig.ret.clone(), contract: sig.contract.clone(), outside, body });
         program.locals.extend(unit.locals);
     }
     match expand::check(&program) {
@@ -641,17 +816,17 @@ enum State {
 
 /// 先排它调用的，再排它自己。走回到一个还没排完的函数，就是递归。
 /// 最多走到读进来的函数个数那么深：十七个文件、每个 [`MAX_FUNCS`] 个，每层只占几十个字节。
-fn visit(k: usize, units: &[Unit], sigs: &[Sig], state: &mut [State], order: &mut Vec<usize>) -> R<()> {
+fn visit(k: usize, edges: &[Vec<(usize, Span)>], sigs: &[Sig], state: &mut [State], order: &mut Vec<usize>) -> R<()> {
     if state[k] != State::New {
         return Ok(());
     }
     state[k] = State::Open;
-    for (callee, span) in &units[k].calls {
+    for (callee, span) in &edges[k] {
         if state[*callee] == State::Open {
             let msg = if *callee == k { format!("函数 `{}` 调用了自己", sigs[k].title()) } else { format!("函数 `{}` 绕了一圈又调用了自己（经过 `{}`）", sigs[*callee].title(), sigs[k].title()) };
             return Err(Diag::new(*span, msg).hint("Wye 没有递归：要递归几层事先说不出来，就算不出它一定会停、最多花多少步。改成 for 循环，圈数写明上界"));
         }
-        visit(*callee, units, sigs, state, order)?;
+        visit(*callee, edges, sigs, state, order)?;
     }
     state[k] = State::Done;
     order.push(k);
@@ -802,7 +977,7 @@ struct Var {
     uses: u32,
 }
 
-struct Cx {
+struct Cx<'a> {
     locals: Vec<ir::Local>,
     vars: Vec<Var>,
     /// 一层花括号一层；后声明的同名变量盖住先声明的。
@@ -816,11 +991,20 @@ struct Cx {
     /// 要查的是一项修复：只有它里面能动手、能给出修复的结论。
     fix: bool,
     /// 总表：程序自己定义的函数排在最前面，后面是读进来的各个模块里的。
+    ///
+    /// 再后面是泛型函数照着用到的类型出的各份（`Sig::of`），用到一种添一个。
     sigs: Vec<Sig>,
-    /// 现在查的这个文件里看得见的函数：它自己定义的，加上引入的。
-    visible: Vec<Visible>,
-    /// 还没轮到的那些模块各自看得见的函数。
-    waiting: Vec<Vec<Visible>>,
+    /// 写出来的每个函数（总表最前面的那些，一一对应）：它的语法树，和它是第几个文件里的。
+    defs: Vec<(&'a ast::FnDef, usize)>,
+    /// 现在查的这个函数的类型参数各是什么。查泛型函数的定义时是它自己（`Ty::Param`），
+    /// 照着某几种类型出一份时是那几种类型，别的时候是空的。
+    bound: Vec<(u8, Ty)>,
+    /// 现在查的是泛型函数的定义：里面调用别的泛型函数时只记下调用了谁，不出新的一份。
+    open: bool,
+    /// 每个文件里看得见的函数：它自己定义的，加上引入的。
+    files: Vec<Vec<Visible>>,
+    /// 现在查的是第几个文件。
+    file: usize,
     /// 读进来的模块的名字。只用来把报错说清楚。
     modules: Vec<String>,
     /// 现在查的这一段调用了哪些函数（总表里的第几个），各是在哪里调用的。
@@ -840,14 +1024,26 @@ struct Sig {
     ret: Ty,
     /// 它自己的契约，写了才有。
     contract: Option<ir::FnContract>,
+    /// 泛型函数的类型参数，每个是一个大写字母。不是泛型函数就是空的。
+    generics: Vec<u8>,
+    /// 这是泛型函数照着某几种类型出的一份：它的定义是总表里的第几个，类型参数各是什么。
+    of: Option<(usize, Vec<Ty>)>,
+    /// 最先用到这一份的那一处调用。
+    asked: Option<Span>,
+    /// 这是一条公理：调用一次记多少步。
+    axiom: Option<u64>,
 }
 
 impl Sig {
-    /// 核心表示和报错里的叫法：模块里的带着模块名。
+    /// 核心表示和报错里的叫法：模块里的带着模块名；泛型函数照着类型出的那一份带着是哪几种类型。
     fn title(&self) -> String {
-        match &self.module {
+        let base = match &self.module {
             Some(module) => format!("{module}::{}", self.name),
             None => self.name.clone(),
+        };
+        match &self.of {
+            Some((_, types)) => format!("{base}<{}>", types.iter().map(Ty::to_string).collect::<Vec<_>>().join(", ")),
+            None => base,
         }
     }
 
@@ -916,6 +1112,8 @@ fn same(got: &Ty, want: &Ty, span: Span, what: &str) -> R<()> {
         (_, Ty::Option(inner)) if **inner == *want => d.hint("这个值可能没有，先拆开：let Some(x) = … else { … };"),
         (_, Ty::Result(ok, _)) if **ok == *want => d.hint("这一步可能失败，先拆开：let Ok(x) = … else { … };"),
         (Ty::Array(a, _), Ty::Array(b, _)) if a == b => d.hint("最多几个成员是数组类型的一部分。直接写出来的数组，有几个成员 max 就是几；收来的数组，max 就是 .collect(max: N) 里的 N"),
+        (Ty::Param(_), _) => d.hint(format!("{want} 是哪一种数据要到调用的地方才知道，函数里造不出这样一个值：只能把收到的那个交出去")),
+        (_, Ty::Param(_)) => d.hint(OPAQUE),
         _ => d,
     })
 }
@@ -962,11 +1160,12 @@ fn pat_mismatch(span: Span, ty: &Ty, what: &str) -> Diag {
         Ty::Tuple(items) => d.hint(format!("元组的模式要把 {} 个成员都写出来，用不上的写 `_`", items.len())),
         Ty::Array(..) => d.hint("数组不能用模式拆开。用变量名接住，再按下标取：parts[0]"),
         Ty::Finding | Ty::Outcome | Ty::Listener | Ty::Proc | Ty::Seq(_) => d.hint("这种值拆不开，只能用变量名或 `_` 接住"),
+        Ty::Param(_) => d.hint(format!("{OPAQUE}。只能用变量名或 `_` 接住")),
         _ => d,
     }
 }
 
-impl Cx {
+impl<'a> Cx<'a> {
     // ── 名字 ────────────────────────────────────────────────
 
     fn lookup(&self, name: &str) -> Option<LocalId> {
@@ -1050,8 +1249,22 @@ impl Cx {
     }
 
     /// 一个函数：参数是最前面的几个变量，最后给出一份数据。
+    ///
+    /// 泛型函数查两回：查定义的时候类型参数就是它自己，什么都不能对它做；
+    /// 照着某几种类型出一份的时候（`Sig::of`），类型参数就是那几种类型，函数体照平常的办法再查一遍。
     fn function(&mut self, f: &ast::FnDef, k: usize) -> R<Unit> {
-        let (params, ret) = (self.sigs[k].params.clone(), self.sigs[k].ret.clone());
+        let sig = &self.sigs[k];
+        let (params, ret) = (sig.params.clone(), sig.ret.clone());
+        // 公理没有函数体可查：它的变量就是那几个参数。
+        if sig.axiom.is_some() {
+            let locals = params.into_iter().map(|(name, ty)| ir::Local { name, ty, mutable: false }).collect();
+            return Ok(Unit { locals, body: ir::Block { stmts: Vec::new(), tail: None, ty: Ty::Unit }, calls: Vec::new() });
+        }
+        self.bound = match &sig.of {
+            Some((def, types)) => self.sigs[*def].generics.iter().copied().zip(types.iter().cloned()).collect(),
+            None => sig.generics.iter().map(|c| (*c, Ty::Param(*c))).collect(),
+        };
+        self.open = sig.of.is_none() && !sig.generics.is_empty();
         self.scopes.push(Vec::new());
         for (p, (_, ty)) in f.params.iter().zip(&params) {
             self.declare(&p.name, ty, false);
@@ -1063,15 +1276,39 @@ impl Cx {
             let end = f.body.span.end;
             let span = f.body.tail.as_ref().map_or(Span { start: end.saturating_sub(1), end }, |e| value_span(e));
             let got = if body.ty == Ty::Unit { "什么都没有".to_string() } else { format!("是 {}", body.ty) };
-            return Err(Diag::new(span, format!("函数 `{}` 最后要给出一个 {ret}，这里{got}", f.name.name)).hint("最后一行写上要交出去的值，不带分号"));
+            let hint = if matches!(ret, Ty::Param(_)) && body.ty != Ty::Unit { format!("{ret} 是哪一种数据要到调用的地方才知道，函数里造不出这样一个值：只能把收到的那个交出去") } else { "最后一行写上要交出去的值，不带分号".to_string() };
+            return Err(Diag::new(span, format!("函数 `{}` 最后要给出一个 {ret}，这里{got}", f.name.name)).hint(hint));
         }
         let locals = self.finish()?;
+        self.bound.clear();
+        self.open = false;
         Ok(Unit { locals, body, calls: std::mem::take(&mut self.calls) })
+    }
+
+    /// 泛型函数照着这几种类型出的那一份是总表里的第几个。还没有就添上：先只有签名，函数体等 `instances` 来查。
+    fn instance(&mut self, def: usize, types: Vec<Ty>, asked: Span) -> R<usize> {
+        if let Some(i) = self.sigs.iter().position(|s| s.of.as_ref().is_some_and(|(d, t)| *d == def && *t == types)) {
+            return Ok(i);
+        }
+        if self.sigs.len() - self.defs.len() >= MAX_INSTANCES {
+            return Err(Diag::new(asked, format!("泛型函数照着不同的类型一共出了 {MAX_INSTANCES} 份，不能再多了")).hint("泛型函数每用到一种类型就出一份。少用几种类型"));
+        }
+        let (f, _) = self.defs[def];
+        let module = self.sigs[def].module.clone();
+        let bound = self.sigs[def].generics.iter().copied().zip(types.iter().cloned()).collect();
+        let outer = std::mem::replace(&mut self.bound, bound);
+        let made = signature(self, module.as_deref(), f, Some(&self.sigs[def]));
+        self.bound = outer;
+        let mut sig = made.map_err(|d| d.via(asked))?;
+        sig.of = Some((def, types));
+        sig.asked = Some(asked);
+        self.sigs.push(sig);
+        Ok(self.sigs.len() - 1)
     }
 
     /// 查完一个文件以后：引入了却没有用到的函数。
     fn unused_imports(&self) -> R<()> {
-        match self.visible.iter().find_map(|v| v.imported.filter(|_| !v.used).map(|span| (span, &v.name))) {
+        match self.files[self.file].iter().find_map(|v| v.imported.filter(|_| !v.used).map(|span| (span, &v.name))) {
             Some((span, name)) => Err(Diag::new(span, format!("引入了 `{name}`，却没有用到")).hint("从 use 里去掉它。写了用不到的，读的人会以为程序真的要用")),
             None => Ok(()),
         }
@@ -1079,24 +1316,55 @@ impl Cx {
 
     /// 调用这个文件里看得见的第 `seen` 个函数：自己定义的，或者引入的。
     fn invoke(&mut self, seen: usize, args: &[ast::Arg], call: Span, name: Span) -> R<(Ty, ir::ExprKind)> {
-        self.visible[seen].used = true;
-        let (k, imported) = (self.visible[seen].k, self.visible[seen].imported.is_some());
+        self.files[self.file][seen].used = true;
+        let (k, imported) = (self.files[self.file][seen].k, self.files[self.file][seen].imported.is_some());
         let (title, usage) = (self.sigs[k].name.clone(), self.sigs[k].usage(imported));
-        let (params, ret) = (self.sigs[k].params.clone(), self.sigs[k].ret.clone());
+        let (params, ret, letters) = (self.sigs[k].params.clone(), self.sigs[k].ret.clone(), self.sigs[k].generics.clone());
         if let Some(named) = args.iter().find_map(|a| a.name.as_ref()) {
             return Err(Diag::new(named.span, format!("调用 `{title}` 时参数直接写值，不写名字")).hint(usage));
         }
         if args.len() != params.len() {
             return Err(Diag::new(call, format!("`{title}` 要 {} 个参数，这里给了 {} 个", params.len(), args.len())).hint(usage));
         }
+        // 泛型函数的类型参数各是哪一种：从左到右，照着给的参数一个个定下来。不是泛型函数的话这张表是空的。
+        let mut bound: Vec<Option<Ty>> = vec![None; letters.len()];
         let mut out = Vec::new();
         for (arg, (param, ty)) in args.iter().zip(&params) {
-            let value = self.value(&arg.value, Some(ty))?;
-            same(&value.ty, ty, value_span(&arg.value), &format!("`{title}` 的参数 `{param}` "))?;
+            // 这个参数的类型已经都定了，才拿它去提示里面的 `None`、`Ok(…)` 是哪一种。
+            let known = subst(ty, &letters, &bound);
+            let value = self.value(&arg.value, known.as_ref())?;
+            let (at, what) = (value_span(&arg.value), format!("`{title}` 的参数 `{param}` "));
+            let want = match known {
+                Some(want) => want,
+                None => {
+                    bind(ty, &value.ty, &letters, &mut bound);
+                    if let Some((letter, given)) = letters.iter().zip(&bound).find_map(|(c, t)| t.as_ref().filter(|t| !data(t)).map(|t| (*c as char, t))) {
+                        return Err(Diag::new(at, format!("`{title}` 的类型参数 {letter} 要的是数据，这里给的是 {given}")).hint(format!("类型参数{DATA}")));
+                    }
+                    let Some(want) = subst(ty, &letters, &bound) else {
+                        return Err(Diag::new(at, format!("{what}要的是 {ty}，这里是 {}", value.ty)).hint(usage));
+                    };
+                    want
+                }
+            };
+            same(&value.ty, &want, at, &what)?;
             out.push(value);
         }
-        self.calls.push((k, name));
-        Ok((ret, ir::ExprKind::Invoke(k as u32, out)))
+        if letters.is_empty() {
+            self.calls.push((k, name));
+            return Ok((ret, ir::ExprKind::Invoke(k as u32, out)));
+        }
+        let (Some(ret), Some(types)) = (subst(&ret, &letters, &bound), bound.into_iter().collect::<Option<Vec<Ty>>>()) else {
+            return Err(Diag::new(call, format!("看不出 `{title}` 的类型参数是哪一种")).hint(usage));
+        };
+        if !ret.fits() {
+            return Err(too_big(call));
+        }
+        // 查泛型函数的定义时，类型里可能还带着它自己的类型参数：只记下调用了谁。
+        // 别的时候类型都定了：调用的是照着这几种类型出的那一份。
+        let target = if self.open { k } else { self.instance(k, types, name)? };
+        self.calls.push((target, name));
+        Ok((ret, ir::ExprKind::Invoke(target as u32, out)))
     }
 
     /// 一段查完了：没有没用过的变量的话，把它的变量交出来，腾出地方查下一段。
@@ -1142,7 +1410,7 @@ impl Cx {
             },
             TypeKind::Array { item, max } => {
                 let inner = self.resolve(item)?;
-                if !inner.is_data() {
+                if !data(&inner) {
                     return Err(Diag::new(item.span, format!("数组里放不了 {inner}")).hint(ITEMS));
                 }
                 if max.value == 0 || max.value > u64::from(MAX_ARRAY) {
@@ -1151,6 +1419,12 @@ impl Cx {
                 Ok(Ty::array(inner, max.value as u32))
             }
             TypeKind::Named { name, args } => {
+                if let Some((_, ty)) = self.bound.iter().find(|(c, _)| name.name.as_bytes() == [*c]) {
+                    if !args.is_empty() {
+                        return Err(Diag::new(t.span, format!("类型参数 `{}` 后面不带尖括号", name.name)).hint("类型参数代表一种数据，它自己不再带参数"));
+                    }
+                    return Ok(ty.clone());
+                }
                 let (ty, arity): (fn(Vec<Ty>) -> Ty, usize) = match name.name.as_str() {
                     "Int" => (|_| Ty::Int, 0),
                     "Bool" => (|_| Ty::Bool, 0),
@@ -1171,6 +1445,7 @@ impl Cx {
                             "Iter" => d.hint("一串值的类型叫 Seq<T>"),
                             "I64" | "I32" | "U64" | "U32" | "Usize" | "Integer" | "Number" => d.hint("整数只有一种，叫 Int"),
                             "Boolean" => d.hint("布尔值的类型叫 Bool"),
+                            _ if other.len() == 1 => d.hint(format!("单个大写字母是泛型函数的类型参数，要先写在函数名后面：fn 名字<{other}>(x: {other}) -> {other} {{ … }}。check、probe、fix 自己不带类型参数")),
                             _ => d.hint(TYPES),
                         });
                     }
@@ -1349,7 +1624,7 @@ impl Cx {
                     let name = join(callee);
                     let Some(v) = Variant::lookup(&name) else { return Err(no_such_variant(&name, span_of(callee, e.span))) };
                     self.make(v, args, e.span, want)?
-                } else if let Some(seen) = self.visible.iter().position(|v| callee.len() == 1 && v.name == last.name) {
+                } else if let Some(seen) = self.files[self.file].iter().position(|v| callee.len() == 1 && v.name == last.name) {
                     self.invoke(seen, args, e.span, span_of(callee, e.span))?
                 } else {
                     let Some(f) = stdlib::function(&join(callee)) else { return Err(self.no_such_fn(callee, span_of(callee, e.span))) };
@@ -1382,7 +1657,7 @@ impl Cx {
                     let x = self.value(item, first.as_ref().or(hint.as_ref()))?;
                     match &first {
                         Some(first) => same(&x.ty, first, value_span(item), "数组的成员要是同一种值：前面的成员")?,
-                        None if !x.ty.is_data() => return Err(Diag::new(value_span(item), format!("数组里放不了 {}", x.ty)).hint(ITEMS)),
+                        None if !data(&x.ty) => return Err(Diag::new(value_span(item), format!("数组里放不了 {}", x.ty)).hint(ITEMS)),
                         None => {}
                     }
                     out.push(x);
@@ -1535,7 +1810,7 @@ impl Cx {
         let Some(last) = segs.last() else { return Err(Diag::new(span, "这里少了一个名字")) };
         if let ([only], false) = (segs, upper(&last.name)) {
             let Some(id) = self.lookup(&only.name) else {
-                return Err(match self.visible.iter().find(|v| v.name == only.name) {
+                return Err(match self.files[self.file].iter().find(|v| v.name == only.name) {
                     Some(v) => Diag::new(span, format!("`{}` 是函数，要带括号调用", only.name)).hint(self.sigs[v.k].usage(v.imported.is_some())),
                     None => self.no_such_var(only),
                 });
@@ -1681,6 +1956,7 @@ impl Cx {
                         (_, Ty::Str) => d.hint("文字要先变成数字：.parse_int() 给出 Option<Int>"),
                         (_, Ty::Option(_)) => d.hint("这个值可能没有，先拆开：let Some(x) = … else { … };"),
                         (_, Ty::Result(..)) => d.hint("这一步可能失败，先拆开：let Ok(x) = … else { … };"),
+                        (_, Ty::Param(_)) => d.hint(OPAQUE),
                         _ => d,
                     });
                 }
@@ -1695,7 +1971,8 @@ impl Cx {
                     });
                 }
                 if !matches!(l.ty, Ty::Int | Ty::Str | Ty::Bool) {
-                    return Err(Diag::new(span, format!("`{symbol}` 只能比 Int、Str、Bool，这里是 {}", l.ty)).hint("Option、Result、FsError 这些用 match 或 let … else 来分情况"));
+                    let hint = if l.ty.has_param() { OPAQUE } else { "Option、Result、FsError 这些用 match 或 let … else 来分情况" };
+                    return Err(Diag::new(span, format!("`{symbol}` 只能比 Int、Str、Bool，这里是 {}", l.ty)).hint(hint));
                 }
             }
         }
@@ -1799,6 +2076,7 @@ fn no_such_method(ty: &Ty, name: &ast::Ident) -> Diag {
     let methods = stdlib::methods_of(ty);
     match ty {
         Ty::Array(..) => d.hint("数组只有 .len()。取成员用下标：parts[0]；一个一个走用 for x in parts { … }"),
+        Ty::Param(_) => d.hint(OPAQUE),
         _ if !methods.is_empty() => d.hint(format!("{} 能用的方法：{}", ty.head(), methods.join("、"))),
         Ty::Option(_) | Ty::Result(..) => d.hint("Option 和 Result 没有方法。用 match 或 let … else 把它拆开，再用里面的值"),
         Ty::Int => d.hint("Int 没有方法，只能做运算和比较"),
@@ -1813,7 +2091,9 @@ fn no_such_field(ty: &Ty, name: &ast::Ident) -> Diag {
     }
     let d = Diag::new(name.span, format!("{ty} 没有 `.{field}` 这个字段"));
     let fields = stdlib::fields_of(ty);
-    if fields.is_empty() {
+    if matches!(ty, Ty::Param(_)) {
+        d.hint(OPAQUE)
+    } else if fields.is_empty() {
         d.hint("只有 host::listeners() 和 host::procs() 给出的每一项才有字段")
     } else {
         d.hint(format!("{} 的字段：{}", ty.head(), fields.join("、")))

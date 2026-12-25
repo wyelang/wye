@@ -1,0 +1,3 @@
+// 期望 3:33 没有 `or` 这个函数
+use pick::{first_or};
+check t() -> Finding total { if or(Some(first_or(None, Some(1), 0)), 2) > 0 { } Finding::pass() }

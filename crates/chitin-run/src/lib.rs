@@ -120,16 +120,42 @@ pub enum Datum {
     Tuple(Vec<Datum>),
 }
 
+/// 探针用到的公理由谁来给：照名字找到程序外面的那段代码，拿参数去调用它。
+///
+/// 这段代码是信着的，几丁没有看过它。解释器拿到它交出来的值，会照公理的契约再看一眼：
+/// 不是说好的那种值、不在保证的范围里，这一次调用就以“查不了”结束。
+pub trait Axioms {
+    /// 没有这个名字的函数，或者它给不出结果，就是 `None`。
+    fn call(&self, name: &str, args: &[Datum]) -> Option<Datum>;
+}
+
+impl<F: Fn(&str, &[Datum]) -> Option<Datum>> Axioms for F {
+    fn call(&self, name: &str, args: &[Datum]) -> Option<Datum> {
+        self(name, args)
+    }
+}
+
 /// 调用一个探针：给它文字，拿回数据和花掉的步数。
 ///
 /// 正式用的探针是生成 Rust 编进程序里的（`wye-rust`），不走这里。这里是它的参照：两边的结果必须一样。
+/// 这里没有外面的代码：探针用了公理的话，走到那里就停（用 [`call_with`]）。
 pub fn call(program: &Admitted, inputs: &[&str]) -> (Result<Datum, Stop>, u64) {
-    chitin::stack::on_own_stack(|| eval::call(program.program(), inputs, &Sandbox::default())).unwrap_or_else(|e| (Err(Stop::Env(e)), 0))
+    chitin::stack::on_own_stack(|| eval::call(program.program(), inputs, &Sandbox::default(), None)).unwrap_or_else(|e| (Err(Stop::Env(e)), 0))
 }
 
 /// 就在当前线程的栈上调用。
 pub fn call_on_this_stack(program: &Admitted, inputs: &[&str]) -> (Result<Datum, Stop>, u64) {
-    eval::call(program.program(), inputs, &Sandbox::default())
+    eval::call(program.program(), inputs, &Sandbox::default(), None)
+}
+
+/// 调用一个用了公理的探针：`axioms` 给出外面的那几个函数。
+pub fn call_with(program: &Admitted, inputs: &[&str], axioms: &(dyn Axioms + Sync)) -> (Result<Datum, Stop>, u64) {
+    chitin::stack::on_own_stack(|| eval::call(program.program(), inputs, &Sandbox::default(), Some(axioms))).unwrap_or_else(|e| (Err(Stop::Env(e)), 0))
+}
+
+/// 同上，就在当前线程的栈上调用。
+pub fn call_with_on_this_stack(program: &Admitted, inputs: &[&str], axioms: &dyn Axioms) -> (Result<Datum, Stop>, u64) {
+    eval::call(program.program(), inputs, &Sandbox::default(), Some(axioms))
 }
 
 /// 执行一项修复：会真的改 `hands` 那一侧的东西。在自己开的栈上跑。

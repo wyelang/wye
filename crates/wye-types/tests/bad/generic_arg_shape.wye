@@ -1,0 +1,3 @@
+// 期望 3:36 `or` 的参数 `x` 要的是 Option<T>，这里是 Int
+fn or<T>(x: Option<T>, d: T) -> T { match x { Some(v) => v, None => d } }
+check t() -> Finding total { if or(5, 5) > 0 { } Finding::pass() }

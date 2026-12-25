@@ -1,0 +1,4 @@
+// 期望 3:4 定义了两次
+axiom fn port(t: Str max 64) -> Int budget steps 5;
+fn port(t: Str) -> Int { if t.is_empty() { 0 } else { 1 } }
+probe p(line: Str max 64) -> Int budget steps 1000 total { port(line) }

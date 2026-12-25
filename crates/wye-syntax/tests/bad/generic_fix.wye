@@ -1,0 +1,2 @@
+// 期望 2:6 fix 不带类型参数
+fix f<T>() -> Outcome tightens "/etc/a" budget steps 100 total { Outcome::nothing("n") }

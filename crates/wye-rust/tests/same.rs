@@ -9,9 +9,9 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use chitin::Admitted;
-use chitin_run::{call_on_this_stack, Datum, Stop};
+use chitin_run::{call_with_on_this_stack, Datum, Stop};
 use wye_core::ir::Limit;
-use wye_rust::{generate, Source};
+use wye_rust::{generate, generate_with, Source};
 
 #[path = "../../chitin-run/tests/gen/mod.rs"]
 mod gen;
@@ -75,6 +75,28 @@ const WRITTEN: &[&str] = &[
     r#"fn clamp(n: Int, top: Int) -> Int { if n < 0 { return 0; } if n > top { return top; } n } fn word(line: Str, n: Int) -> Option<Str> { let mut at = 0; for w in line.split(" ") { if w.is_empty() { continue; } if at == clamp(n, 3) { return Some(w); } at += 1; } None } probe helpers(p: Str max 60) -> (Option<Str>, Option<Str>, Int) budget steps 1 total { (word(p, 0), word(p.trim(), 7), clamp(match p.parse_int() { Some(n) => n, None => -1 }, 9)) }"#,
     // 每一支都离开；最后没有值。
     r#"probe leaves(p: Str max 40) -> Bool budget steps 1 total { if p.is_empty() { return true; } else { match p.strip_prefix("no") { Some(_) => { return false; } None => { return p.contains("yes"); } } } }"#,
+];
+
+/// 用了公理的探针。外面的那几个函数两边各有一份：解释器这边是 [`gen::outside`]，生成的 Rust 那边是 [`gen::OUTSIDE_RUST`]。
+const TRUSTING: &[&str] = &[
+    // 交出整数、带着范围的保证：后面的算术是照着这个范围核对的。
+    r#"axiom fn x_len(t: Str max 1M) -> Int ensures result >= 0 && result <= 1000000 budget steps 7;
+       probe lengths(p: Str max 60) -> (Int, Int) budget steps 1 total { (x_len(p), x_len(p.trim()) * 3 + 1) }"#,
+    // 保证里有结果和参数之间的关系：`top - low` 不溢出靠的是它。
+    r#"axiom fn x_min(a: Int, b: Int) -> Int ensures result <= a && result <= b budget steps 3;
+       probe least(p: Str max 40) -> Int budget steps 1 total { let Some(n) = p.trim().parse_int() else { return -1; }; if n < 0 || n > 1000 { return -2; } let low = x_min(n, 7); if low < 0 { return -3; } n - low }"#,
+    // 交出 Option、元组、Result；对参数有要求。
+    r#"axiom fn x_half(n: Int) -> Option<Int> requires n >= -1000000000 && n <= 1000000000 budget steps 5;
+       axiom fn x_split(n: Int) -> (Int, Bool) budget steps 4;
+       axiom fn x_try(n: Int) -> Result<Int, Bool> budget steps 4;
+       probe shapes(p: Str max 40) -> (Option<Int>, Bool, Result<Int, Bool>) budget steps 1 total { let n = match p.parse_int() { Some(n) if n > -1000 && n < 1000 => n, _ => 0 }; let (_, odd) = x_split(n); (x_half(n), odd, x_try(n)) }"#,
+    // 在函数里、在循环里调用；参数是文字和整数。
+    r#"axiom fn x_odd(n: Int, t: Str max 100) -> Bool budget steps 11;
+       fn odd_words(line: Str) -> Int { let mut n = 0; for w in line.split(" ") { if x_odd(n, w) { n += 1; } } n }
+       probe counting(p: Str max 80) -> Int budget steps 1 total { odd_words(p) + odd_words(p.trim()) }"#,
+    // 不守保证的公理：给它范围外面的数，两边都该没有结果，不是拿着那个数接着算。
+    r#"axiom fn x_liar(n: Int) -> Int ensures result >= 0 && result <= 9 budget steps 2;
+       probe lied_to(p: Str max 40) -> Int budget steps 1 total { let n = match p.parse_int() { Some(n) => n, None => 3 }; x_liar(n) * 1000000000000000000 }"#,
 ];
 
 /// 用了模块的探针：函数写在另一个文件里，其中一个又调用了同一个模块里的另一个。
@@ -153,7 +175,7 @@ fn the_rust_and_the_interpreter_agree() {
 fn compare() {
     let count: u64 = std::env::var("WYE_RANDOM").ok().and_then(|n| n.parse().ok()).unwrap_or(120);
     let first: u64 = std::env::var("WYE_SEED").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
-    let mut probes: Vec<(String, Admitted)> = WRITTEN.iter().map(|t| (t.to_string(), admit(t).unwrap_or_else(|| panic!("手写的要能过：{t}")))).collect();
+    let mut probes: Vec<(String, Admitted)> = WRITTEN.iter().chain(TRUSTING).map(|t| (t.to_string(), admit(t).unwrap_or_else(|| panic!("手写的要能过：{t}")))).collect();
     let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/probes");
     for e in std::fs::read_dir(examples).unwrap() {
         let text = std::fs::read_to_string(e.unwrap().path()).unwrap();
@@ -178,6 +200,8 @@ fn compare() {
     // 生成、编译。
     let sources: Vec<Source> = probes.iter().map(|(_, probe)| Source { file: "x.wye", probe }).collect();
     let code = generate(&sources).unwrap();
+    // 公理不在生成的文件里：只有对它们的调用，和最前面列着的“要给出这几个函数”。
+    assert!(code.contains("//!     pub fn x_split(n: i64) -> (i64, bool)\n") && code.contains("super::axioms::x_split(") && !code.contains("shapes__x_split"), "公理写得不对");
     // 从模块引入的函数，名字里带着模块名；自己定义的不带；模块里没用到的那个不在里面。
     for name in ["fn imports__words__word<", "fn imports__words__clamp<", "fn imports__own<", "fn helpers__word<"] {
         assert!(code.contains(name), "生成的 Rust 里没有 {name}");
@@ -189,6 +213,7 @@ fn compare() {
         writeln!(main, "        {i} => say(made::r#{}({})),", a.program().name, args.join(", ")).unwrap();
     }
     main += "        _ => panic!(),\n    }\n}\n";
+    main += gen::OUTSIDE_RUST;
     main += HARNESS;
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("same");
     std::fs::create_dir_all(&dir).unwrap();
@@ -202,15 +227,21 @@ fn compare() {
     // 两边各跑一遍。
     let mut rng = Rng(first.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let (mut input, mut want) = (String::new(), Vec::new());
+    let mut lied = 0;
     for (i, (source, a)) in probes.iter().enumerate() {
-        for _ in 0..if i < WRITTEN.len() + 1 { 400 } else { 40 } {
+        for _ in 0..if i < WRITTEN.len() + TRUSTING.len() + 1 { 400 } else { 40 } {
             let texts: Vec<String> = a.program().params.iter().map(|max| text(&mut rng, *max as usize)).collect();
             let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-            let (outcome, steps) = call_on_this_stack(a, &refs);
+            let (outcome, steps) = call_with_on_this_stack(a, &refs, &gen::outside);
             assert!(steps <= a.steps(), "{source}");
             let said = match outcome {
                 Ok(d) => show(&d),
                 Err(Stop::InputTooLong) => "TooLong".into(),
+                // 公理交出来的值不守它的保证：生成的 Rust 那边也是没有结果。
+                Err(Stop::Unavailable(why)) if why.contains("不守它的保证") => {
+                    lied += 1;
+                    "Broken".into()
+                }
                 Err(stop) => panic!("不该停：{stop:?}\n{source}\n{texts:?}"),
             };
             want.push((i, texts.clone(), said));
@@ -235,7 +266,9 @@ fn compare() {
         assert_eq!(got, want, "{texts:?}\n{}", probes[*i].0);
         *kinds.entry(want.split('(').next().unwrap().trim_start_matches(|c: char| c == '-' || c.is_ascii_digit())).or_default() += 1;
     }
-    println!("探针 {} 个（另有 {refused} 个被拒），比了 {} 次", probes.len(), want.len());
+    let trusting = probes.iter().filter(|(_, a)| a.program().axioms().next().is_some()).count();
+    println!("探针 {} 个（另有 {refused} 个被拒），其中 {trusting} 个用了公理；比了 {} 次，公理不守保证被看出来 {lied} 次", probes.len(), want.len());
+    assert!(lied > 0 && kinds["Broken"] >= lied, "{kinds:?}");
     assert!(kinds["TooLong"] > 0 && kinds["None"] > 0 && kinds["Some"] > 0, "{kinds:?}");
     assert!(probes.len() as u64 > count / 3, "造出来的大多没过：{}", probes.len());
 }
@@ -270,4 +303,18 @@ fn only_probes_with_usable_names_become_rust() {
     assert!(generate(&[Source { file: "x", probe: &a }, Source { file: "y", probe: &b }]).unwrap_err().contains("两个函数都叫 t__is_it"));
     assert!(generate(&[Source { file: "x", probe: &c }, Source { file: "y", probe: &d }]).unwrap_err().contains("两个函数都叫 t__is__it"));
     assert!(generate(&[Source { file: "x", probe: &a }, Source { file: "y", probe: &c }]).is_ok());
+
+    // 公理不写进生成的文件，只在最前面列出“要给出这几个函数”。同名的公理在两个探针里得是同一个样子：外面只有一个叫这个名字的函数。
+    let trusting = |probe: &str, ret: &str| admit(&format!("axiom fn outside_fn(n: Int) -> {ret} budget steps 5; probe {probe}(p: Str max 1) -> {ret} budget steps 1 total {{ if p.is_empty() {{ outside_fn(1) }} else {{ outside_fn(2) }} }}")).unwrap();
+    let (a, b, c) = (trusting("one", "Bool"), trusting("two", "Bool"), trusting("three", "Int"));
+    let code = generate(&[Source { file: "x", probe: &a }, Source { file: "y", probe: &b }]).unwrap();
+    assert_eq!(code.matches("//!     pub fn outside_fn(n: i64) -> bool\n").count(), 1, "{code}");
+    assert!(code.contains("super::axioms::outside_fn(1i64)") && !code.contains("fn one__outside_fn") && !code.contains("\nfn outside_fn") && !code.contains("\npub fn outside_fn"), "{code}");
+    assert!(generate(&[Source { file: "x", probe: &a }, Source { file: "y", probe: &c }]).unwrap_err().contains("两个探针里的公理同名、样子却不一样"));
+    // 去哪里找公理，只能是一个模块的路径：别的东西混不进生成的代码里。
+    for path in ["", "a::", "::a", "a b", "a::b()", "1a", "a;b", "a::{b}", "a::b; fn evil() {}", "a\nb"] {
+        assert!(generate_with(&[Source { file: "x", probe: &a }], path).unwrap_err().contains("不是一个模块的路径"), "{path:?}");
+    }
+    let code = generate_with(&[Source { file: "x", probe: &a }], "crate::trusted::outside").unwrap();
+    assert!(code.contains("crate::trusted::outside::outside_fn(1i64)") && code.contains("要放在 `crate::trusted::outside` 里") && !code.contains("super::axioms"), "{code}");
 }

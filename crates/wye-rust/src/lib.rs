@@ -3,6 +3,10 @@
 //! 只收几丁放行的程序（[`chitin::Admitted`]）。出来的是一个自己就能编译的 `.rs` 文件：没有依赖，没有 `unsafe`，
 //! 除了标准库里几个处理文字的方法，什么都不调用。
 //!
+//! 只有一种例外：探针里写了公理（`axiom fn …;`）的话，生成的代码会去调用程序外面同名的函数。
+//! 那些函数要由用这个文件的程序自己给（默认在 `super::axioms` 里找，见 [`generate_with`]），文件最前面列着各该是什么样。
+//! 它们是信着的，没有核对过；交出来的值每次都照公理的契约再看一眼，不守就没有结果。
+//!
 //! 翻译是逐句的，不做优化：核心表示里的一个块就是 Rust 的一个块，一个 `for` 就是一个 `for`。
 //! 核心表示里的每个类型在 Rust 里都是 `Copy` 的（文字是 `&str`，一串值是还没切的那段文字），所以不会有“值被移走了”这种事。
 //!
@@ -26,16 +30,45 @@ pub struct Source<'a> {
     pub probe: &'a Admitted,
 }
 
+/// 生成的代码默认去哪里找公理。
+pub const AXIOMS: &str = "super::axioms";
+
 /// 把这几个探针写成一个 Rust 文件，一个探针一个函数。写不了就说为什么。
 pub fn generate(probes: &[Source]) -> Result<String, String> {
-    chitin::stack::on_own_stack(|| on_this_stack(probes))?
+    generate_with(probes, AXIOMS)
 }
 
-fn on_this_stack(probes: &[Source]) -> Result<String, String> {
-    let mut out = String::from(
-        "//! 由 `wye rust` 从 .wye 源文件生成。不要改这个文件：改源文件，再生成一遍。\n\n\
-         #![allow(warnings, clippy::all)]\n#![forbid(unsafe_code)]\n\npub use rt::Refused;\n",
-    );
+/// 同 [`generate`]。`axioms` 是生成的代码里去哪里找公理：一个模块的路径，比如 `super::axioms`、`crate::host`。
+/// 探针都没有用公理的话，它用不上。
+pub fn generate_with(probes: &[Source], axioms: &str) -> Result<String, String> {
+    let segment = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !s.starts_with(|c: char| c.is_ascii_digit());
+    if !axioms.split("::").all(segment) {
+        return Err(format!("找公理的地方 {axioms:?} 不是一个模块的路径：写成 super::axioms 这样"));
+    }
+    chitin::stack::on_own_stack(|| on_this_stack(probes, axioms))?
+}
+
+fn on_this_stack(probes: &[Source], axioms: &str) -> Result<String, String> {
+    let mut out = String::from("//! 由 `wye rust` 从 .wye 源文件生成。不要改这个文件：改源文件，再生成一遍。\n");
+    // 用到的公理列在最前面：用这个文件的程序要给出这几个函数。同名的公理在不同的探针里得是同一个样子。
+    let mut wanted: Vec<String> = Vec::new();
+    for s in probes {
+        for line in emit::axioms(s.probe.program())? {
+            let name = |l: &str| l.split('(').next().unwrap_or_default().to_string();
+            match wanted.iter().find(|w| name(w) == name(&line)) {
+                Some(w) if *w != line => return Err(format!("两个探针里的公理同名、样子却不一样：{w} 和 {line}")),
+                Some(_) => {}
+                None => wanted.push(line),
+            }
+        }
+    }
+    if !wanted.is_empty() {
+        out += &format!("//!\n//! 这个文件里的探针用了公理：程序外面的代码，没有核对过。下面这几个函数要放在 `{axioms}` 里：\n//!\n");
+        for line in &wanted {
+            out += &format!("//!     {line}\n");
+        }
+    }
+    out += "\n#![allow(warnings, clippy::all)]\n#![forbid(unsafe_code)]\n\npub use rt::Refused;\n";
     let mut taken: Vec<String> = Vec::new();
     for (i, s) in probes.iter().enumerate() {
         let p = s.probe.program();
@@ -56,7 +89,7 @@ fn on_this_stack(probes: &[Source]) -> Result<String, String> {
             taken.push(name);
         }
         out += "\n";
-        out += &emit::probe(s.file, s.probe)?;
+        out += &emit::probe(s.file, s.probe, axioms)?;
     }
     out += "\nmod rt {\n";
     for line in RUNTIME.lines() {

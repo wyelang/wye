@@ -217,6 +217,15 @@ fn summaries(program: &Program, notes: &Notes) -> R<Vec<Option<Summary>>> {
     let mut done: Vec<Option<Summary>> = Vec::with_capacity(program.funcs.len());
     for (k, func) in program.funcs.iter().enumerate() {
         let summary = match &func.contract {
+            // 公理：没有函数体可走。账是它自己说的那个数；交出来的值只知道类型，和它保证的范围。这两样都是信着的。
+            Some(contract) if func.outside.is_some() => {
+                let steps = func.outside.map_or(0, |o| o.steps);
+                let mut value = Cx::new(program, 0, Vec::new(), true, &done, notes).top(&func.ret);
+                if let (Some(promise), Abs::Int(_)) = (&contract.ensures, &value) {
+                    value = Abs::Int(Range { lo: promise.lo, hi: promise.hi });
+                }
+                Some(Summary { fixed: u128::from(steps).saturating_mul(u128::from(GRAIN)), per: vec![0; func.params as usize], value })
+            }
             Some(contract) => {
                 // 这个函数里任何一段文字都不会比这更长：文字只能来自参数和写在函数里的字面量，而且只能切短
                 // （函数碰不了系统，读不进别的文字——权限那一层在这之前核对过）。
@@ -608,6 +617,12 @@ impl<'a> Cx<'a> {
 
     /// 调用带契约的函数：核对这一次给的参数满足契约，再把它核对时得到的那笔账套到这一次的参数上。函数体不再走。
     fn by_contract(&mut self, func: &Function, start: LocalId, contract: &FnContract, summary: &Summary, vals: &[Abs], (e, args): (&Expr, &[Expr])) -> R<(Abs, Cost)> {
+        // 公理的契约不是想改就改的：它说的是外面那段代码，改它要对着那段代码。
+        let (kind, wider, looser) = if func.outside.is_some() {
+            ("公理", "外面那段代码真的收得了更宽的范围的话，改公理上的 requires", "外面那段代码本来就没有这个要求的话，改公理上的 requires")
+        } else {
+            ("函数", "本来就该收更宽的范围的话，改函数上的 requires", "本来就不该有这个要求的话，改函数上的 requires")
+        };
         for (i, ((abs, need), arg)) in vals.iter().zip(&contract.needs).zip(args).enumerate() {
             let param = self.program.locals.get(start as usize + i).map_or("", |l| l.name.as_str());
             match (need, abs) {
@@ -619,11 +634,12 @@ impl<'a> Cx<'a> {
                         continue;
                     }
                     let fits = condition("x", want).unwrap_or_default();
-                    self.fail(arg.at, &format!("函数 `{}` 要求参数 `{param}` 是{}，这里给的可能是{}", func.name, describe(want), describe(got)), &format!("调用之前先把要传的数限制住：if {fits} {{ … }}（x 是要传进去的那个数）。本来就该收更宽的范围的话，改函数上的 requires"), ())?;
+                    self.fail(arg.at, &format!("{kind} `{}` 要求参数 `{param}` 是{}，这里给的可能是{}", func.name, describe(want), describe(got)), &format!("调用之前先把要传的数限制住：if {fits} {{ … }}（x 是要传进去的那个数）。{wider}"), ())?;
                 }
                 (Need::Max(max), abs) => {
                     if let Some(got) = widest(abs).filter(|got| got > max) {
-                        self.fail(arg.at, &format!("函数 `{}` 的参数 `{param}` 最长 {}，这里给的文字可能有 {}", func.name, size(*max), size(got)), "把函数参数上的 max 调大，或者把读取的 max: 调小。带契约的函数只核对一次，它的账是按参数上写的最长长度算的", ())?;
+                        let hint = if func.outside.is_some() { "把给它的文字先切短，或者把探针参数上的 max 调小。外面那段代码真的收得了这么长的话，改公理参数上的 max" } else { "把函数参数上的 max 调大，或者把读取的 max: 调小。带契约的函数只核对一次，它的账是按参数上写的最长长度算的" };
+                        self.fail(arg.at, &format!("{kind} `{}` 的参数 `{param}` 最长 {}，这里给的文字可能有 {}", func.name, size(*max), size(got)), hint, ())?;
                     }
                 }
                 _ => {}
@@ -643,8 +659,8 @@ impl<'a> Cx<'a> {
                     Some(_) => "这一次给的数不满足这一条".to_string(),
                     None => "把要传的数先放进 let 变量里，调用之前用 if 判断它们之间的关系".to_string(),
                 };
-                let msg = format!("函数 `{}` 要求 {}，这里给的参数看不出满足这一条", func.name, show(&names, i128::from(rel.constant)));
-                self.fail(e.at, &msg, &format!("{hint}。本来就不该有这个要求的话，改函数上的 requires"), ())?;
+                let msg = format!("{kind} `{}` 要求 {}，这里给的参数看不出满足这一条", func.name, show(&names, i128::from(rel.constant)));
+                self.fail(e.at, &msg, &format!("{hint}。{looser}"), ())?;
             }
         }
         let mut cost = Cost::fixed(summary.fixed);
@@ -721,7 +737,7 @@ impl<'a> Cx<'a> {
             }
             Ty::Array(item, max) => Abs::Arr(Box::new(self.top(item)), Range { lo: 0, hi: i64::from(*max) }),
             Ty::Never => Abs::Nothing,
-            Ty::Bool | Ty::Unit | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc => Abs::Plain,
+            Ty::Bool | Ty::Unit | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => Abs::Plain,
         }
     }
 

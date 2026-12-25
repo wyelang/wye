@@ -1,0 +1,5 @@
+// 泛型函数：不管装的是哪一种数据。
+fn or<T>(x: Option<T>, fallback: T) -> T { match x { Some(v) => v, None => fallback } }
+fn first<T>(a: Option<T>, b: Option<T>) -> Option<T> { match a { Some(v) => Some(v), None => b } }
+fn first_or<T>(a: Option<T>, b: Option<T>, fallback: T) -> T { or(first(a, b), fallback) }
+fn nth<T>(a: T, b: T, n: Int) -> T requires n >= 0 && n <= 1 { if n == 0 { a } else { b } }

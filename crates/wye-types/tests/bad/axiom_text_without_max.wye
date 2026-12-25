@@ -1,0 +1,3 @@
+// 期望 2:15 公理的函数体不在这里
+axiom fn port(t: Str) -> Int budget steps 5;
+probe p(line: Str max 64) -> Int budget steps 1000 total { port(line) }

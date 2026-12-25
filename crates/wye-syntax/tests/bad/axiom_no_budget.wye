@@ -1,0 +1,3 @@
+// 期望 2:36 公理没有写调用一次记多少步
+axiom fn port(t: Str max 64) -> Int;
+probe p(line: Str max 64) -> Int budget steps 1000 total { port(line) }

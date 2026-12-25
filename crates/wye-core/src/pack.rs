@@ -65,6 +65,14 @@ pub fn encode(p: &Program) -> Option<Vec<u8>> {
     if p.funcs.iter().any(|f| f.contract.as_ref().is_some_and(|c| c.needs.len() as u64 != u64::from(f.params))) {
         return None;
     }
+    // 公理是程序外面的代码，节点上没有：格式里没有地方写它。
+    if p.funcs.iter().any(|f| f.outside.is_some()) {
+        return None;
+    }
+    // 类型参数写不进程序包：泛型函数在写程序的一侧就按用到的类型各出了一份，到这里不该还有。
+    if p.ret.has_param() || p.locals.iter().any(|l| l.ty.has_param()) || p.funcs.iter().any(|f| f.ret.has_param()) {
+        return None;
+    }
     // 用了数组的（版本 4）格式和版本 3 一样，只是多认几样东西：数组的类型、造数组、取下标、说下标的理由。
     // 修复（版本 5）是版本 4 的样子，契约里多一张表。不是修复的程序，契约里不许有动作。
     let acts = p.is_fix();
@@ -146,6 +154,8 @@ impl Writer {
             Ty::FsError => self.byte(6),
             Ty::Listener => self.byte(7),
             Ty::Proc => self.byte(8),
+            // 程序包里写不出类型参数：写成一个读的时候不认的标签，这个包谁都读不进去。
+            Ty::Param(_) => self.byte(0xff),
             Ty::Option(t) => {
                 self.byte(9);
                 self.ty(t);
@@ -624,7 +634,7 @@ impl<'a> Reader<'a> {
     fn function(&mut self) -> R<Function> {
         let (locals, params, ret) = (self.id()?, self.id()?, self.ty(1)?);
         let contract = if self.contracts { self.fn_contract(params)? } else { None };
-        Ok(Function { name: String::new(), at: At::default(), locals, params, ret, contract, body: self.block()? })
+        Ok(Function { name: String::new(), at: At::default(), locals, params, ret, contract, outside: None, body: self.block()? })
     }
 
     /// 每个参数一项。参数个数写得再大，读到包的结尾也就停了；不按声称的个数预留内存。
@@ -849,7 +859,7 @@ mod tests {
         let at = At::default();
         let int = |kind| Expr { ty: Ty::Int, kind, at };
         let mut p = tiny();
-        p.funcs.push(Function { name: String::new(), at, locals: 0, params: 0, ret: Ty::Int, contract: None, body: Block { stmts: Vec::new(), tail: Some(Box::new(int(ExprKind::Int(1)))), ty: Ty::Int } });
+        p.funcs.push(Function { name: String::new(), at, locals: 0, params: 0, ret: Ty::Int, contract: None, outside: None, body: Block { stmts: Vec::new(), tail: Some(Box::new(int(ExprKind::Int(1)))), ty: Ty::Int } });
         let cond = Expr { ty: Ty::Bool, kind: ExprKind::Binary(BinOp::Eq, Box::new(int(ExprKind::Invoke(0, Vec::new()))), Box::new(int(ExprKind::Int(1)))), at };
         p.body.stmts.push(Stmt::Expr(Expr { ty: Ty::Unit, kind: ExprKind::If(Box::new(cond), Block { stmts: Vec::new(), tail: None, ty: Ty::Unit }, None), at }));
         p
@@ -950,7 +960,7 @@ mod tests {
         assert!(decode(&none).unwrap_err().msg.contains("至少要有一个带契约的函数"), "{:?}", decode(&none));
         // 两个函数、只有一个带契约：另一个照样写那个 0。
         let mut two = with_contract();
-        two.funcs.push(Function { name: String::new(), at: At::default(), locals: 0, params: 0, ret: Ty::Int, contract: None, body: two.funcs[0].body.clone() });
+        two.funcs.push(Function { name: String::new(), at: At::default(), locals: 0, params: 0, ret: Ty::Int, contract: None, outside: None, body: two.funcs[0].body.clone() });
         assert_eq!(decode(&encode(&two).unwrap()), Ok(two));
         // 不认识的要求。
         let mut odd = bytes.clone();

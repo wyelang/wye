@@ -1,0 +1,31 @@
+// 读懂 nginx 配置里的一行 `allow 地址;`：这一行放行的网段有多宽——主机位有几位。
+// 0 是单独一个地址，32 是整个 IPv4，128 是所有地址；不是 allow 这一行、地址写得不对，都是 None。
+//
+// 网段有多宽要把地址拆开来算，这里不自己写，交给外面已有的代码：这是一条公理。
+// 公理是信着的、没有谁核对过：它收什么、保证什么、调用一次记多少步，都是下面这一行写的。
+// 卡片和可信基清单（wye trust）上会把它原样印出来；执行的时候，它交出来的数不在保证的范围里，这一次调用就没有结果。
+axiom fn host_bits(net: Str max 4K) -> Int
+    ensures result >= -1 && result <= 128
+    budget steps 200;
+
+probe allow_line(line: Str max 4K) -> Option<Int>
+    budget steps 600
+    total
+{
+    let Some(rest) = line.trim().strip_prefix("allow ") else {
+        return None;
+    };
+    let Some((net, _)) = rest.split_once(";") else {
+        return None;
+    };
+    let net = net.trim();
+    if net == "all" {
+        return Some(128);
+    }
+    // 外面的代码认不出这个地址的时候交出 -1。
+    let bits = host_bits(net);
+    if bits < 0 {
+        return None;
+    }
+    Some(bits)
+}

@@ -1,0 +1,3 @@
+// 期望 3:97 `port` 的参数 `t` 要的是 Str，这里是 Int
+axiom fn port(t: Str max 64) -> Int budget steps 5;
+probe p(line: Str max 64) -> Int budget steps 1000 total { if line.is_empty() { 0 } else { port(7) } }

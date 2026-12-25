@@ -4,7 +4,7 @@ use std::path::Path;
 
 use chitin::{admit, check, Layer};
 use wye_core::cost::MAX_INPUT;
-use wye_core::ir::{Block, Expr, ExprKind, FnContract, Grant, Iter, Need, Pat, Program, Promise, Proof, Rel, Stmt, What};
+use wye_core::ir::{Block, Expr, ExprKind, FnContract, Grant, Iter, Need, Outside, Pat, Program, Promise, Proof, Rel, Stmt, What};
 use wye_core::pack;
 use wye_core::stdlib::Func;
 use wye_core::ty::Ty;
@@ -290,7 +290,7 @@ fn damaging_a_fix_is_refused() {
 /// 把程序里写着的每一个类型，挨个换成别的每一种：一个都不放行。
 #[test]
 fn changing_any_type_is_refused() {
-    let others = [Ty::Int, Ty::Bool, Ty::Str, Ty::Unit, Ty::Never, Ty::Finding, Ty::FsError, Ty::Listener, Ty::Proc, Ty::option(Ty::Int), Ty::option(Ty::Str), Ty::result(Ty::Str, Ty::FsError), Ty::result(Ty::Int, Ty::FsError), Ty::seq(Ty::Str), Ty::seq(Ty::Listener), Ty::seq(Ty::Tuple(vec![Ty::Str, Ty::result(Ty::Str, Ty::FsError)])), Ty::Tuple(vec![Ty::Str, Ty::result(Ty::Str, Ty::FsError)]), Ty::Tuple(vec![Ty::Str, Ty::Str]), Ty::array(Ty::Str, 7), Ty::array(Ty::Str, 8), Ty::array(Ty::Int, 7), Ty::option(Ty::array(Ty::Str, 7)), Ty::option(Ty::array(Ty::Str, 8))];
+    let others = [Ty::Int, Ty::Bool, Ty::Str, Ty::Unit, Ty::Never, Ty::Finding, Ty::FsError, Ty::Listener, Ty::Proc, Ty::option(Ty::Int), Ty::option(Ty::Str), Ty::result(Ty::Str, Ty::FsError), Ty::result(Ty::Int, Ty::FsError), Ty::seq(Ty::Str), Ty::seq(Ty::Listener), Ty::seq(Ty::Tuple(vec![Ty::Str, Ty::result(Ty::Str, Ty::FsError)])), Ty::Tuple(vec![Ty::Str, Ty::result(Ty::Str, Ty::FsError)]), Ty::Tuple(vec![Ty::Str, Ty::Str]), Ty::array(Ty::Str, 7), Ty::array(Ty::Str, 8), Ty::array(Ty::Int, 7), Ty::option(Ty::array(Ty::Str, 7)), Ty::option(Ty::array(Ty::Str, 8)), Ty::Param(b'T'), Ty::option(Ty::Param(b'T')), Ty::Tuple(vec![Ty::Str, Ty::Param(b'T')])];
     let mut tried = 0;
     for (name, p) in examples() {
         for other in &others {
@@ -308,6 +308,45 @@ fn changing_any_type_is_refused() {
         }
     }
     assert!(tried > 5_000, "{tried}");
+}
+
+/// 泛型只在写程序的一侧：到几丁手里的程序里不该还有类型参数。留着的，写不进程序包，直接交给几丁也被拒。
+#[test]
+fn a_type_parameter_left_in_a_program_is_refused() {
+    let (name, p) = examples().into_iter().find(|(name, _)| name.starts_with("14_")).unwrap();
+    assert!(pack::encode(&p).is_some());
+    // 函数交出来的类型、变量的类型、表达式的类型：哪里留着都不行。
+    let mut tried = 0;
+    for changed in each_change(&p, &|part| match part {
+        Part::Ty(t) if *t == Ty::Str => {
+            *t = Ty::Param(b'T');
+            true
+        }
+        Part::Ty(t) if *t == Ty::option(Ty::Str) => {
+            *t = Ty::option(Ty::Param(b'T'));
+            true
+        }
+        _ => false,
+    }) {
+        tried += 1;
+        let refusal = check(changed).expect_err(&name);
+        assert_eq!(refusal.layer, Layer::Types, "{name}: {refusal}");
+    }
+    assert!(tried > 20, "{tried}");
+    for slot in 0..3 {
+        let mut changed = p.clone();
+        match slot {
+            0 => changed.funcs[0].ret = Ty::option(Ty::Param(b'T')),
+            1 => changed.locals[0].ty = Ty::Param(b'T'),
+            _ => changed.ret = Ty::Param(b'T'),
+        }
+        assert!(pack::encode(&changed).is_none(), "{slot}");
+        assert_eq!(check(changed).expect_err(&name).layer, Layer::Types, "{slot}");
+    }
+    // 变量表里留着类型参数，几丁说得出是怎么回事。
+    let mut changed = p.clone();
+    changed.locals[0].ty = Ty::Param(b'T');
+    assert!(check(changed).unwrap_err().to_string().contains("类型参数"));
 }
 
 /// 契约里的权限去掉、加上、互换，程序里的路径换掉：一个都不放行。
@@ -526,6 +565,98 @@ fn damaging_a_function_contract_is_refused() {
     assert!(pack::encode(&q).unwrap().starts_with(b"WYE\0\x01"));
     let bare = check(q).unwrap();
     assert_eq!((bare.steps(), bare.bytes()), (ok.steps(), ok.bytes()));
+}
+
+/// 公理（S16）：函数体在程序外面的函数。它只有一种样子，哪里不对都拒；它说的步数是照着记的；
+/// 只有探针里能有，也装不进程序包——外面的代码到不了节点上。
+#[test]
+fn damaging_an_axiom_is_refused() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/probes/allow_line.wye");
+    let (p, _, bounds) = wye_bounds::check_source(&std::fs::read_to_string(path).unwrap(), None).unwrap();
+    assert_eq!(p.axioms().map(|(k, f)| (k, f.name.as_str(), f.outside)).collect::<Vec<_>>(), [(0, "host_bits", Some(Outside { steps: 200 }))]);
+    let contract = p.funcs[0].contract.clone().unwrap();
+    assert_eq!((&contract.needs[..], contract.ensures.map(|e| (e.lo, e.hi))), (&[Need::Max(4 << 10)][..], Some((-1, 128))));
+    let admitted = check(p.clone()).unwrap();
+    assert_eq!((admitted.steps(), bounds.steps(), bounds.budget_steps()), (574, 574, 600));
+    assert!(pack::encode(&p).is_none());
+
+    let with = |f: &dyn Fn(&mut Program)| {
+        let mut q = p.clone();
+        f(&mut q);
+        check(q)
+    };
+    let refuse = |what: &str, layer: Layer, why: &str, f: &dyn Fn(&mut Program)| {
+        let refusal = with(f).expect_err(what);
+        assert!(refusal.layer == layer && refusal.msg.contains(why), "{what}: {refusal}");
+    };
+    let at = Default::default();
+    // 样子不对。
+    refuse("没有契约", Layer::Types, "却没有契约", &|p| p.funcs[0].contract = None);
+    refuse("带着函数体", Layer::Types, "却带着函数体", &|p| p.funcs[0].body.tail = Some(Box::new(Expr { ty: Ty::Int, at, kind: ExprKind::Int(0) })));
+    refuse("函数体里有一句话", Layer::Types, "却带着函数体", &|p| p.funcs[0].body.stmts.push(Stmt::Expr(Expr { ty: Ty::Unit, at, kind: ExprKind::Block(Block { stmts: Vec::new(), tail: None, ty: Ty::Unit }) })));
+    refuse("函数体的类型不是空的", Layer::Types, "却带着函数体", &|p| p.funcs[0].body.ty = Ty::Int);
+    refuse("一步都不记", Layer::Types, "步数不对", &|p| p.funcs[0].outside = Some(Outside { steps: 0 }));
+    refuse("记得太多", Layer::Types, "步数不对", &|p| p.funcs[0].outside = Some(Outside { steps: 1_000_001 }));
+    refuse("名字不是小写的", Layer::Types, "只能有小写字母", &|p| p.funcs[0].name = "Host_bits".into());
+    refuse("名字里有路径", Layer::Types, "只能有小写字母", &|p| p.funcs[0].name = "std::process::exit".into());
+    refuse("名字是空的", Layer::Types, "只能有小写字母", &|p| p.funcs[0].name.clear());
+    refuse("名字太长", Layer::Types, "太长", &|p| p.funcs[0].name = "a".repeat(65));
+    refuse("文字参数没有写最长多少", Layer::Types, "没有写最长多少", &|p| p.funcs[0].contract.as_mut().unwrap().needs[0] = Need::Any);
+    refuse("保证的范围是空的", Layer::Types, "对结果的保证不成样子", &|p| p.funcs[0].contract.as_mut().unwrap().ensures = Some(Promise { lo: 1, hi: 0, at }));
+    // 交出来的值里不能有文字：文字从哪里来、最长多少，后面说不出来。
+    for ret in [Ty::Str, Ty::option(Ty::Str), Ty::Tuple(vec![Ty::Int, Ty::Str])] {
+        refuse("交出文字", Layer::Types, "里有文字或者数组", &|p| {
+            p.funcs[0].ret = ret.clone();
+            p.funcs[0].contract.as_mut().unwrap().ensures = None;
+        });
+    }
+    // 改成一个普通的函数：那就得有函数体，而且交出来的得是它说的类型。
+    refuse("不说自己是公理", Layer::Types, "", &|p| p.funcs[0].outside = None);
+
+    // 步数是照着记的：公理贵一步，最坏的步数就多一步；贵到超过预算就拒。
+    let dearer = |steps: u64| with(&|p| p.funcs[0].outside = Some(Outside { steps }));
+    assert_eq!(dearer(201).unwrap().steps(), 575);
+    assert_eq!(dearer(226).unwrap().steps(), 600);
+    assert_eq!(dearer(227).unwrap_err().layer, Layer::Bounds);
+    assert_eq!(dearer(1).unwrap().steps(), 375);
+    refuse("预算少给一步", Layer::Bounds, "", &|p| p.contract.steps.as_mut().unwrap().value = 573);
+    // 给它的文字可能有 4K：它只收得了 4K 少一个字节，就拒。收得更长的、不带保证的，是另一个程序，同样放行。
+    refuse("收的文字短了", Layer::Bounds, "不满足它的要求", &|p| p.funcs[0].contract.as_mut().unwrap().needs[0] = Need::Max((4 << 10) - 1));
+    assert_eq!(with(&|p| p.funcs[0].contract.as_mut().unwrap().needs[0] = Need::Max(8 << 10)).unwrap().steps(), 574);
+    assert_eq!(with(&|p| p.funcs[0].contract.as_mut().unwrap().ensures = None).unwrap().steps(), 574);
+
+    // 两条公理不能同名：执行的一方是照名字去找外面那段代码的。
+    let two = "axiom fn first(n: Int) -> Bool budget steps 3; axiom fn second(n: Int) -> Bool budget steps 4;
+        probe p(line: Str max 8) -> Bool budget steps 100 total { if line.is_empty() { first(1) } else { second(2) } }";
+    let (mut q, ..) = wye_bounds::check_source(two, None).unwrap();
+    assert!(check(q.clone()).is_ok());
+    q.funcs[1].name = "first".into();
+    let refusal = check(q).expect_err("同名");
+    assert!(refusal.layer == Layer::Types && refusal.msg.contains("有两条公理都叫 first"), "{refusal}");
+    // 最多 8 条。第九个本来是个带契约的普通函数，函数体里没有自己的变量：把它改成公理。
+    let axioms: String = (0..8).map(|k| format!("axiom fn a{k}(n: Int) -> Bool budget steps 5; ")).collect();
+    let calls: String = (0..9).map(|k| format!("if a{k}({k}) {{ return {k}; }} ")).collect();
+    let nine = format!("{axioms} fn a8(n: Int) -> Bool requires n >= 0 && n <= 9 {{ n > 3 }} probe p(line: Str max 8) -> Int budget steps 400 total {{ if line.is_empty() {{ return -1; }} {calls} 9 }}");
+    let (mut q, ..) = wye_bounds::check_source(&nine, None).unwrap();
+    assert!(check(q.clone()).is_ok());
+    let last = q.funcs.iter().position(|f| f.name == "a8").unwrap();
+    (q.funcs[last].outside, q.funcs[last].body) = (Some(Outside { steps: 5 }), Block { stmts: Vec::new(), tail: None, ty: Ty::Unit });
+    let refusal = check(q).expect_err("九条");
+    assert!(refusal.layer == Layer::Types && refusal.msg.contains("公理超过了 8 条"), "{refusal}");
+
+    // 检查和修复里不许有公理：把样例里每个带函数的程序的头一个函数说成公理，都拒；也打不成包。
+    let mut seen = 0;
+    for (name, mut q) in examples().into_iter().chain(fixes()) {
+        if q.funcs.is_empty() {
+            continue;
+        }
+        q.funcs[0].outside = Some(Outside { steps: 5 });
+        assert!(pack::encode(&q).is_none(), "{name}");
+        let refusal = check(q).expect_err(&name);
+        assert!(refusal.layer == Layer::Types && refusal.msg.contains("公理只能用在探针里"), "{name}: {refusal}");
+        seen += 1;
+    }
+    assert!(seen >= 3, "{seen}");
 }
 
 /// 程序带着的理由不是可信的：拿掉、改动、挪地方、多带一条，都拒。说的是同一回事的另一种写法照样放行。

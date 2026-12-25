@@ -5,7 +5,7 @@ use std::cell::Cell;
 
 use chitin::Admitted;
 use chitin_run::system::Entry;
-use chitin_run::{call, run_on_this_stack, Datum, Finding, FsFail, Listener, Proc, Sandbox, Stop, System};
+use chitin_run::{call, call_with, run_on_this_stack, Datum, Finding, FsFail, Listener, Proc, Sandbox, Stop, System};
 use wye_core::ir::Limit;
 use wye_core::pack;
 
@@ -422,7 +422,7 @@ fn example(name: &str) -> Admitted {
     chitin::check(program).unwrap_or_else(|e| panic!("{e} {name}"))
 }
 
-/// 十七个样例，各在有问题和没问题的环境里跑一遍；要读文件的，再试一次读不到。
+/// 十八个样例，各在有问题和没问题的环境里跑一遍；要读文件的，再试一次读不到。
 #[test]
 fn the_examples_say_what_they_should() {
     let hit = |m| Ok(Finding::Hit(m));
@@ -538,6 +538,23 @@ fn the_examples_say_what_they_should() {
         ("17_system_account_shell", format!("{passwd} x\\n"), hit("/etc/passwd 里有一行不到七段")),
         ("17_system_account_shell", format!("{passwd} mysql:x:abc:27::/var/lib/mysql:/bin/bash\\n"), hit("/etc/passwd 里有一行的 UID 不是数字")),
         ("17_system_account_shell", "".into(), skipped("读不到 /etc/passwd")),
+        ("18_password_hash_and_min_days", format!("{defs} ENCRYPT_METHOD SHA512\\nPASS_MIN_DAYS 1\\n"), pass.clone()),
+        // 大小写都行；中间是 Tab、是几个空格都行。
+        ("18_password_hash_and_min_days", format!("{defs} ENCRYPT_METHOD\\tyescrypt\\n  PASS_MIN_DAYS   7\\n"), pass.clone()),
+        // 没写的按系统默认：DES、0 天。
+        ("18_password_hash_and_min_days", format!("{defs} PASS_MIN_DAYS 1\\n"), hit("密码的哈希算法不是 SHA512 或 YESCRYPT")),
+        ("18_password_hash_and_min_days", format!("{defs} ENCRYPT_METHOD MD5\\nPASS_MIN_DAYS 1\\n"), hit("密码的哈希算法不是 SHA512 或 YESCRYPT")),
+        ("18_password_hash_and_min_days", format!("{defs} ENCRYPT_METHOD SHA512\\n"), hit("改完密码马上就能再改回去（PASS_MIN_DAYS 小于 1）")),
+        ("18_password_hash_and_min_days", format!("{defs} ENCRYPT_METHOD SHA512\\nPASS_MIN_DAYS 0\\n"), hit("改完密码马上就能再改回去（PASS_MIN_DAYS 小于 1）")),
+        ("18_password_hash_and_min_days", format!("{defs} ENCRYPT_METHOD SHA512\\nPASS_MIN_DAYS -1\\n"), hit("改完密码马上就能再改回去（PASS_MIN_DAYS 小于 1）")),
+        // 写了几遍的算最后一遍；注释掉的不算。
+        ("18_password_hash_and_min_days", format!("{defs} ENCRYPT_METHOD MD5\\nENCRYPT_METHOD SHA512\\nPASS_MIN_DAYS 0\\nPASS_MIN_DAYS 2\\n"), pass.clone()),
+        ("18_password_hash_and_min_days", format!("{defs} #ENCRYPT_METHOD MD5\\nENCRYPT_METHOD SHA512\\nPASS_MIN_DAYS 1\\n# PASS_MIN_DAYS 0\\n"), pass.clone()),
+        // 名字要整个对上；没有写值、值不是数（大得装不下的也是）的那一行当没写，原来的不动。
+        ("18_password_hash_and_min_days", format!("{defs} ENCRYPT_METHOD SHA512\\nPASS_MIN_DAYS 3\\nPASS_MIN_DAYSX 0\\nENCRYPT_METHODS MD5\\n"), pass.clone()),
+        ("18_password_hash_and_min_days", format!("{defs} ENCRYPT_METHOD SHA512\\nPASS_MIN_DAYS 3\\nPASS_MIN_DAYS soon\\nENCRYPT_METHOD\\n"), pass.clone()),
+        ("18_password_hash_and_min_days", format!("{defs} ENCRYPT_METHOD SHA512\\nPASS_MIN_DAYS 99999999999999999999\\n"), hit("改完密码马上就能再改回去（PASS_MIN_DAYS 小于 1）")),
+        ("18_password_hash_and_min_days", "".into(), skipped("读不到 /etc/login.defs")),
     ];
     for (name, facts, want) in &cases {
         let admitted = example(name);
@@ -547,7 +564,7 @@ fn the_examples_say_what_they_should() {
     }
     let mut covered: Vec<_> = cases.iter().map(|c| c.0).collect();
     covered.dedup();
-    assert_eq!(covered.len(), 17);
+    assert_eq!(covered.len(), 18);
 }
 
 /// `examples/modules/` 里的程序：函数是从同一个目录下的模块引入的。走的是完整的一条路，打成包、过几丁、再执行。
@@ -618,6 +635,82 @@ fn the_bound_on_the_website_program_is_not_far_from_the_truth() {
 }
 
 /// 探针不在节点上执行；拿它当检查跑，或者给的文字不对，都停下来，不崩。
+/// 公理（S16）：探针调用程序外面的代码。外面的代码由调用探针的一方给；没给、给不出结果、交出来的不是说好的那种值、
+/// 不守它的保证，这一次调用都没有结果——不是拿着那个值接着算。公理说的步数在问它之前先记上。
+#[test]
+fn an_axiom_is_asked_and_not_believed_blindly() {
+    let text = std::fs::read_to_string(format!("{}/../../examples/probes/allow_line.wye", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let probe = chitin::check(wye_bounds::check_source(&text, None).unwrap().0).unwrap();
+    assert_eq!(probe.steps(), 574);
+    // 外面的代码：只认斜杠后面的数。问到了什么，记下来。
+    let asked = std::sync::Mutex::new(Vec::new());
+    let host = |name: &str, args: &[Datum]| {
+        asked.lock().unwrap().push((name.to_string(), args.to_vec()));
+        match (name, args) {
+            ("host_bits", [Datum::Str(net)]) => Some(Datum::Int(match net.rsplit_once('/') {
+                Some((_, n)) => n.parse::<i64>().map_or(-1, |n| 32 - n),
+                None => 0,
+            })),
+            _ => None,
+        }
+    };
+    let some = |n| Ok(Datum::Some(Box::new(Datum::Int(n))));
+    // 头一句 9 步（5 个节点、扫两次各 1 步、模式 2），第二句 9 步（4 个节点、扫 1 步、模式 4），`let net` 5 步，
+    // `if net == "all"` 6 步，`let bits` 是 语句、模式、调用、参数 4 步外加公理说的 200 步，`if bits < 0` 5 步，最后 2 步。
+    assert_eq!(call_with(&probe, &["  allow 203.0.113.0/24;  # 内网"], &host), (some(8), 9 + 9 + 5 + 6 + 204 + 5 + 2));
+    assert_eq!(asked.lock().unwrap().as_slice(), [("host_bits".to_string(), vec![Datum::Str("203.0.113.0/24".into())])]);
+    assert_eq!(call_with(&probe, &["allow 203.0.113.7;"], &host).0, some(0));
+    assert_eq!(call_with(&probe, &["allow 203.0.113.0/x;"], &host).0, Ok(Datum::None));
+    // 没走到公理的，给不给外面的代码都一样。
+    let before = asked.lock().unwrap().len();
+    for line in ["deny all;", "allow all;", "allow 203.0.113.0/24", ""] {
+        assert_eq!(call_with(&probe, &[line], &host), call(&probe, &[line]), "{line}");
+    }
+    assert_eq!((call(&probe, &["allow all;"]).0, asked.lock().unwrap().len()), (some(128), before));
+
+    // 没有给外面的代码：停在公理上。它说的 200 步已经记上了（后面的模式、判断、结果还没有走到）。
+    let stopped = |why: &str, steps: u64, got: (Result<Datum, Stop>, u64)| match got {
+        (Err(Stop::Unavailable(said)), spent) => assert!(said == why && spent == steps, "{said}（{spent} 步）"),
+        other => panic!("{other:?}"),
+    };
+    let line = "allow 203.0.113.0/24;";
+    let spent = 9 + 9 + 5 + 6 + 203;
+    stopped("这里没有提供公理 `host_bits`", spent, call(&probe, &[line]));
+    stopped("公理 `host_bits` 没有给出结果", spent, call_with(&probe, &[line], &|_: &str, _: &[Datum]| None));
+    // 交出来的不是 Int。
+    stopped("公理 `host_bits` 交出来的不是它说的 Int", spent, call_with(&probe, &[line], &|_: &str, _: &[Datum]| Some(Datum::Bool(true))));
+    stopped("公理 `host_bits` 交出来的不是它说的 Int", spent, call_with(&probe, &[line], &|_: &str, _: &[Datum]| Some(Datum::Some(Box::new(Datum::Int(8))))));
+    // 它保证交出 -1 到 128：两头正好的都收，出了头的不收。
+    for (n, fine) in [(-1, true), (128, true), (-2, false), (129, false), (i64::MAX, false), (i64::MIN, false)] {
+        let got = call_with(&probe, &[line], &move |_: &str, _: &[Datum]| Some(Datum::Int(n)));
+        match fine {
+            true => assert_eq!(got.0, if n < 0 { Ok(Datum::None) } else { some(n) }),
+            false => stopped("公理 `host_bits` 交出来的值不守它的保证", spent, got),
+        }
+    }
+
+    // 保证里说的是结果和参数之间的关系：照这一次给的参数核对。算的时候不会溢出。
+    let least = "axiom fn least(a: Int, b: Int) -> Int ensures result <= a && result <= b budget steps 3;
+        probe p(line: Str max 40) -> Bool budget steps 100 total { let n = match line.parse_int() { Some(n) => n, None => 0 }; least(n, 7) == n }";
+    let probe = chitin::check(wye_bounds::check_source(least, None).unwrap().0).unwrap();
+    let min = |_: &str, args: &[Datum]| match args {
+        [Datum::Int(a), Datum::Int(b)] => Some(Datum::Int(*a.min(b))),
+        _ => None,
+    };
+    let max = |_: &str, args: &[Datum]| match args {
+        [Datum::Int(a), Datum::Int(b)] => Some(Datum::Int(*a.max(b))),
+        _ => None,
+    };
+    assert_eq!(call_with(&probe, &["3"], &min).0, Ok(Datum::Bool(true)));
+    assert_eq!(call_with(&probe, &["9"], &min).0, Ok(Datum::Bool(false)));
+    assert_eq!(call_with(&probe, &["-9223372036854775808"], &min).0, Ok(Datum::Bool(true)));
+    assert_eq!(call_with(&probe, &["7"], &max).0, Ok(Datum::Bool(true)));
+    for line in ["3", "9", "9223372036854775807", "-9223372036854775808"] {
+        assert!(matches!(call_with(&probe, &[line], &max).0, Err(Stop::Unavailable(why)) if why == "公理 `least` 交出来的值不守它的保证"), "{line}");
+    }
+    assert!(matches!(call_with(&probe, &["3"], &|_: &str, _: &[Datum]| Some(Datum::Int(i64::MIN))).0, Ok(Datum::Bool(false))));
+}
+
 #[test]
 fn a_probe_is_called_with_text_and_never_run_as_a_check() {
     let text = "probe p(a: Str max 4, b: Str max 2) -> Option<(Str, Bool)> budget steps 99 total { match a.strip_prefix(b) { Some(rest) => Some((rest, a == b)), None => None } }";

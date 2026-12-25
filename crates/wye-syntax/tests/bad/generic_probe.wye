@@ -1,0 +1,2 @@
+// 期望 2:8 probe 不带类型参数
+probe p<T>(line: Str max 64) -> Bool budget steps 10 total { line.is_empty() }

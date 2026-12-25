@@ -44,6 +44,12 @@ pub enum Ty {
     Array(Box<Ty>, u32),
     /// 两个以上成员的元组。
     Tuple(Vec<Ty>),
+    /// 泛型函数的类型参数，一个大写字母：`fn or<T>(…)` 里的 `T`。
+    ///
+    /// 只在写程序的一侧、查泛型函数的定义时出现：它代表“某一种数据，不知道是哪一种”，所以什么运算都做不了，
+    /// 只能原样传来传去。调用的地方按用到的类型各出一份函数，那里面已经没有它。
+    /// 核心表示、程序包、几丁、解释器里都没有它：程序包写不出它，几丁见到就拒。
+    Param(u8),
 }
 
 impl Ty {
@@ -74,7 +80,7 @@ impl Ty {
                 Ty::Option(t) | Ty::Seq(t) | Ty::Array(t, _) => walk(t, depth + 1, left),
                 Ty::Result(t, e) => walk(t, depth + 1, left) && walk(e, depth + 1, left),
                 Ty::Tuple(items) => items.iter().all(|t| walk(t, depth + 1, left)),
-                Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc => true,
+                Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => true,
             }
         }
         let mut left = MAX_TY_NODES;
@@ -83,13 +89,14 @@ impl Ty {
 
     /// 探针能交出去的值：数字、布尔、文字，和由它们拼成的 Option、Result、元组。
     /// 一串值（`Seq`）、数组、结论、系统里的东西都不行。数组的成员、函数的参数和返回值也只能是这样的值。
+    /// 类型参数不算：它只在查泛型函数的定义时出现，那里另有一套说法（见 `wye-types`）；到了这里还带着它的程序不成样子。
     pub fn is_data(&self) -> bool {
         match self {
             Ty::Int | Ty::Bool | Ty::Str => true,
             Ty::Option(t) => t.is_data(),
             Ty::Result(t, e) => t.is_data() && e.is_data(),
             Ty::Tuple(items) => items.iter().all(Ty::is_data),
-            Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Seq(_) | Ty::Array(..) => false,
+            Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Seq(_) | Ty::Array(..) | Ty::Param(_) => false,
         }
     }
 
@@ -100,6 +107,17 @@ impl Ty {
             Ty::Option(t) | Ty::Seq(t) => t.has_array(),
             Ty::Result(t, e) => t.has_array() || e.has_array(),
             Ty::Tuple(items) => items.iter().any(Ty::has_array),
+            Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => false,
+        }
+    }
+
+    /// 这种值里有没有类型参数。有的话，它只能出现在泛型函数的定义里。
+    pub fn has_param(&self) -> bool {
+        match self {
+            Ty::Param(_) => true,
+            Ty::Option(t) | Ty::Seq(t) | Ty::Array(t, _) => t.has_param(),
+            Ty::Result(t, e) => t.has_param() || e.has_param(),
+            Ty::Tuple(items) => items.iter().any(Ty::has_param),
             Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc => false,
         }
     }
@@ -111,7 +129,7 @@ impl Ty {
             Ty::Option(t) | Ty::Seq(t) | Ty::Array(t, _) => t.has_text(),
             Ty::Result(t, e) => t.has_text() || e.has_text(),
             Ty::Tuple(items) => items.iter().any(Ty::has_text),
-            Ty::Int | Ty::Bool | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc => false,
+            Ty::Int | Ty::Bool | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => false,
         }
     }
 
@@ -133,6 +151,7 @@ impl Ty {
             Ty::Seq(_) => "Seq",
             Ty::Array(..) => "Array",
             Ty::Tuple(_) => "元组",
+            Ty::Param(_) => "类型参数",
         }
     }
 }
@@ -155,6 +174,7 @@ impl fmt::Display for Ty {
                 }
                 f.write_str(")")
             }
+            Ty::Param(letter) => write!(f, "{}", *letter as char),
             plain => f.write_str(plain.head()),
         }
     }
@@ -179,6 +199,15 @@ mod tests {
         assert!(Ty::option(parts.clone()).has_array() && Ty::Tuple(vec![Ty::Int, parts.clone()]).has_array());
         assert!(!Ty::option(Ty::Tuple(vec![Ty::Str, Ty::Int])).has_array());
         assert!(!Ty::array(Ty::Int, 3).has_text() && parts.fits());
+    }
+
+    #[test]
+    fn a_type_parameter_is_not_data_and_prints_as_its_letter() {
+        let t = Ty::Param(b'T');
+        assert_eq!(Ty::option(Ty::Tuple(vec![t.clone(), Ty::Param(b'U')])).to_string(), "Option<(T, U)>");
+        assert!(t.has_param() && Ty::result(Ty::Int, Ty::option(t.clone())).has_param() && !Ty::option(Ty::Str).has_param());
+        // 到了核心表示这一侧，带着类型参数的都不算数据：函数收不了、交不出，数组里放不了。
+        assert!(!t.is_data() && !Ty::option(t.clone()).is_data() && !t.has_text() && !t.has_array() && t.fits());
     }
 
     #[test]

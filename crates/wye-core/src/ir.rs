@@ -66,7 +66,20 @@ pub struct Function {
     pub ret: Ty,
     /// 它自己的契约。有的话，这个函数单独核对一次，调用的地方只看契约；没有的话，每个调用的地方照着给的参数把函数体走一遍。
     pub contract: Option<FnContract>,
+    /// 这是一条公理：函数体在程序外面，这里只有它的契约。`body` 是空的，`locals` 就是参数。
+    pub outside: Option<Outside>,
     pub body: Block,
+}
+
+/// 公理：程序外面的一个函数。它做什么这里看不到，**没有谁核对过**：
+/// 契约里写的（收什么、交什么、保证什么）和这里写的步数都是信着的。
+///
+/// 所以它只能出现在探针里（探针是编进别的程序里的，外面的代码由那个程序给）；
+/// 程序包里装不下它，节点上也就不会有。执行的一方拿到它交出来的值，要照契约再看一眼。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Outside {
+    /// 调用一次记这么多步。
+    pub steps: u64,
 }
 
 /// 函数的契约：对参数的要求，对交出来的数的保证。
@@ -187,6 +200,11 @@ impl Program {
         } else {
             VERSION_WITH_FUNCS
         }
+    }
+
+    /// 程序用到的公理：第几个函数，和它。大多数程序一条也没有。
+    pub fn axioms(&self) -> impl Iterator<Item = (usize, &Function)> {
+        self.funcs.iter().enumerate().filter(|(_, f)| f.outside.is_some())
     }
 
     /// 探针：给它文字，还你数据，什么都不碰。它只用来生成 Rust、编进别的程序里；程序包里装不下它，所以下发不了。
