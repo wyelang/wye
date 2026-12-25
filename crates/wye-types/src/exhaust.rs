@@ -48,7 +48,7 @@ fn ctors(ty: &Ty) -> Option<Vec<(Ctor, Vec<Ty>)>> {
         Ty::Unit => Some(vec![(Ctor::Tuple, Vec::new())]),
         Ty::Tuple(items) => Some(vec![(Ctor::Tuple, items.clone())]),
         Ty::Option(_) | Ty::Result(..) | Ty::FsError => Some(Variant::of(ty).into_iter().filter_map(|v| Some((Ctor::Variant(v), v.fields(ty)?))).collect()),
-        Ty::Int | Ty::Str | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Listener | Ty::Proc | Ty::Seq(_) | Ty::Array(..) | Ty::Param(_) => None,
+        Ty::Int | Ty::Str | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::Listener | Ty::Proc | Ty::Seq(_) | Ty::Array(..) | Ty::Param(_) => None,
     }
 }
 

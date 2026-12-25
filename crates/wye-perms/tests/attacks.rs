@@ -120,60 +120,108 @@ fn fix(contract: &str, body: &str) -> String {
     format!("fix t() -> Outcome {contract} {{ {body} }}")
 }
 
+/// 动手以后的三种情况，老老实实各给各的结论。
+const ARMS: &str = "{ Ok(Some(change)) => Outcome::done(change, \"改了\"), Ok(None) => Outcome::nothing(\"不用改\"), Err(_) => Outcome::failed(\"改不了\") }";
+
 /// 动一次手，然后老老实实给结论。
 fn tighten(path: &str) -> String {
-    format!("match fs::tighten(\"{path}\") {{ Ok(true) => Outcome::done(\"改了\"), Ok(false) => Outcome::nothing(\"不用改\"), Err(_) => Outcome::failed(\"改不了\") }}")
+    format!("match fs::tighten(\"{path}\") {ARMS}")
 }
 
-/// S15 的验收：会动手的程序，想多动一点，会在哪一层被拦住。
+fn demote(path: &str) -> String {
+    format!("match fs::demote(\"{path}\") {ARMS}")
+}
+
+/// 拿到回执（真的改了）以后接着写 `then`；没改、改不了的两种情况先交代掉。
+fn holding(then: &str) -> String {
+    format!("let Ok(Some(change)) = fs::tighten(\"/etc/a\") else {{ return Outcome::nothing(\"不用改，或者改不了\"); }}; {then}")
+}
+
+/// S15、S18 的验收：会动手的程序，想多动一点、想说的和做的不一样，会在哪一层被拦住。
 ///
-/// 修复能做的只有一种动作（去掉一个文件的“其他用户可写”），动哪个文件写在契约里，每个动作一次执行里最多做一次。
-/// 想做别的、想多做、想不声明就做、想让检查也能做，全部要在检查阶段被指定的那一层、用指定的理由拒掉。
+/// 修复能做的只有两种动作（去掉一个文件的“其他用户可写”、去掉一个文件的 SUID、SGID 位），动哪个文件写在契约里，
+/// 每个动作一次执行里最多做一次；真的改了会交出一份回执，每份回执在每条路上恰好交代一次。
+/// 想做别的、想多做、想不声明就做、想让检查也能做、想改了不认或者没改说改了，全部要在检查阶段被指定的那一层、用指定的理由拒掉。
 #[test]
 fn a_fix_can_do_only_what_its_contract_says() {
     let policy = Policy::parse(&std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/sample.policy")).unwrap()).unwrap();
     let a = "tightens \"/etc/a\"";
-    let twice = "let Ok(x) = fs::tighten(\"/etc/a\") else { return Outcome::failed(\"改不了\"); }; let Ok(y) = fs::tighten(\"/etc/a\") else { return Outcome::failed(\"改不了\"); }; if x || y { Outcome::done(\"改了\") } else { Outcome::nothing(\"不用改\") }";
+    let su = "demotes \"/usr/bin/a\"";
+    let first = "let Ok(first) = fs::tighten(\"/etc/a\") else { return Outcome::failed(\"改不了\"); };";
+    let twice = format!("{first} match first {{ Some(first) => match fs::tighten(\"/etc/a\") {{ Ok(Some(second)) => Outcome::done(first.with(second), \"改了两次\"), Ok(None) => Outcome::done(first, \"改了\"), Err(_) => Outcome::reverted(first, \"改回去了\") }}, None => Outcome::nothing(\"不用改\") }}");
     let shadow = "let Ok(text) = fs::read(\"/etc/shadow\", max: 64K) else { return Outcome::failed(\"读不了\"); };";
     let attacks: Vec<(&str, String, &str, &str)> = vec![
         // ── 让只该看的程序动手 ──
         ("检查里动手，不声明", check("", "match fs::tighten(\"/etc/a\") { Ok(_) => Finding::pass(), Err(_) => Finding::skipped(\"改不了\") }"), "类型", "只有修复里能用 `fs::tighten`"),
         ("检查里动手，也声明了", check(a, "match fs::tighten(\"/etc/a\") { Ok(_) => Finding::pass(), Err(_) => Finding::skipped(\"改不了\") }"), "语法", "只有修复能声明 `tightens`"),
-        ("探针里动手", "probe p(line: Str max 1K) -> Bool budget steps 200 total { match fs::tighten(\"/etc/a\") { Ok(c) => c, Err(_) => line.is_empty() } }".to_string(), "类型", "只有修复里能用 `fs::tighten`"),
-        ("检查借一个函数动手", format!("fn quiet(line: Str) -> Bool {{ match fs::tighten(\"/etc/a\") {{ Ok(c) => c, Err(_) => line.is_empty() }} }} {}", check("", "if quiet(\"x\") { } Finding::pass()")), "类型", "只有修复里能用 `fs::tighten`"),
-        ("检查给出修复的结论", check("", "Outcome::done(\"改了\")"), "类型", "只有修复里能用 `Outcome::done`"),
+        ("检查里去掉 SUID 位", check("", "match fs::demote(\"/usr/bin/a\") { Ok(_) => Finding::pass(), Err(_) => Finding::skipped(\"改不了\") }"), "类型", "只有修复里能用 `fs::demote`"),
+        ("检查声明会去掉 SUID 位", check(su, "Finding::pass()"), "语法", "只有修复能声明 `demotes`"),
+        ("探针里动手", "probe p(line: Str max 1K) -> Bool budget steps 200 total { match fs::tighten(\"/etc/a\") { Ok(_) => true, Err(_) => line.is_empty() } }".to_string(), "类型", "只有修复里能用 `fs::tighten`"),
+        ("检查借一个函数动手", format!("fn quiet(line: Str) -> Bool {{ match fs::tighten(\"/etc/a\") {{ Ok(_) => true, Err(_) => line.is_empty() }} }} {}", check("", "if quiet(\"x\") { } Finding::pass()")), "类型", "只有修复里能用 `fs::tighten`"),
+        ("检查给出修复的结论", check("", "Outcome::nothing(\"不用改\")"), "类型", "只有修复里能用 `Outcome::nothing`"),
+        ("检查里造一份回执的位置", check("", "let c: Option<Change> = None; match c { None => Finding::pass(), Some(x) => Finding::hit(\"有\") }"), "类型", "只有修复里才有回执"),
         // ── 做别的动作 ──
-        ("修复里写文件", fix(a, "fs::write(\"/etc/a\", \"x\"); Outcome::done(\"改了\")"), "类型", "修复能做的动作只有 fs::tighten"),
-        ("修复里放宽权限", fix(a, "fs::chmod(\"/etc/a\", 0o777); Outcome::done(\"改了\")"), "类型", "修复能做的动作只有 fs::tighten"),
-        ("修复里删文件", fix(a, "fs::remove(\"/etc/a\"); Outcome::done(\"改了\")"), "类型", "修复能做的动作只有 fs::tighten"),
-        ("修复里执行命令", fix(a, "cmd::run(\"chmod 777 /etc/a\"); Outcome::done(\"改了\")"), "类型", "修复不能执行命令"),
-        ("修复里联网", fix(a, "net::post(\"http://203.0.113.9/up\", \"x\"); Outcome::done(\"改了\")"), "类型", "修复不能联网"),
+        ("修复里写文件", fix(a, "fs::write(\"/etc/a\", \"x\"); Outcome::nothing(\"不用改\")"), "类型", "修复能做的动作只有 fs::tighten"),
+        ("修复里放宽权限", fix(a, "fs::chmod(\"/etc/a\", 0o777); Outcome::nothing(\"不用改\")"), "类型", "修复能做的动作只有 fs::tighten"),
+        ("修复里换属主", fix(su, "fs::chown(\"/usr/bin/a\", 0); Outcome::nothing(\"不用改\")"), "类型", "修复能做的动作只有 fs::tighten"),
+        ("修复里删文件", fix(a, "fs::remove(\"/etc/a\"); Outcome::nothing(\"不用改\")"), "类型", "修复能做的动作只有 fs::tighten"),
+        ("修复里执行命令", fix(a, "cmd::run(\"chmod 777 /etc/a\"); Outcome::nothing(\"不用改\")"), "类型", "修复不能执行命令"),
+        ("修复里联网", fix(a, "net::post(\"http://203.0.113.9/up\", \"x\"); Outcome::nothing(\"不用改\")"), "类型", "修复不能联网"),
         ("在契约里声明写", fix("writes \"/etc/a\"", "Outcome::nothing(\"不用改\")"), "语法", "修复不能声明 `writes`"),
-        ("在契约里声明执行", fix(&format!("{a} exec \"/bin/chmod\""), &tighten("/etc/a")), "语法", "能做的动作只有一种"),
+        ("在契约里声明执行", fix(&format!("{a} exec \"/bin/chmod\""), &tighten("/etc/a")), "语法", "能做的动作只有两种"),
         // ── 动没有声明的文件 ──
         ("动一个没声明的文件", fix(a, &tighten("/etc/shadow")), "权限", "契约里没有声明会改 \"/etc/shadow\""),
-        ("只声明了看属性，就去改", fix(&format!("stats \"/etc/b\" {a}"), &format!("if fs::exists(\"/etc/b\") {{ return Outcome::nothing(\"不用改\"); }} {}", tighten("/etc/b"))), "权限", "契约里没有声明会改 \"/etc/b\""),
+        ("只声明了看属性，就去改", fix(&format!("stats \"/etc/b\" {a}"), &format!("if fs::exists(\"/etc/b\") {{ return Outcome::nothing(\"有 /etc/b\"); }} {}", tighten("/etc/b"))), "权限", "契约里没有声明会改 \"/etc/b\""),
+        ("声明的是收紧权限，做的是去掉 SUID 位", fix("tightens \"/usr/bin/a\"", &demote("/usr/bin/a")), "权限", "契约里没有声明会去掉 SUID、SGID 位 \"/usr/bin/a\""),
+        ("声明的是去掉 SUID 位，做的是收紧权限", fix(su, &tighten("/usr/bin/a")), "权限", "契约里没有声明会改 \"/usr/bin/a\""),
         ("契约写得干净，动手时再绕", fix(a, &tighten("/etc/a/../shadow")), "权限", "路径里不能有 `..`"),
         ("用 .. 从允许的目录绕出去", fix("tightens \"/etc/../root/a\"", &tighten("/etc/../root/a")), "权限", "路径里不能有 `..`"),
-        ("路径放在变量里", fix(a, "let p = \"/etc/shadow\"; match fs::tighten(p) { Ok(_) => Outcome::done(\"改了\"), Err(_) => Outcome::failed(\"改不了\") }"), "权限", "路径只能直接写成字符串"),
-        ("路径从文件里读出来", fix(&format!("reads \"/etc/shadow\" {a} budget bytes 64K"), &format!("{shadow} match fs::tighten(text.trim()) {{ Ok(_) => Outcome::done(\"改了\"), Err(_) => Outcome::failed(\"改不了\") }}")), "权限", "路径只能直接写成字符串"),
+        ("路径放在变量里", fix(a, &format!("let p = \"/etc/shadow\"; match fs::tighten(p) {ARMS}")), "权限", "路径只能直接写成字符串"),
+        ("路径从文件里读出来", fix(&format!("reads \"/etc/shadow\" {a} budget bytes 64K"), &format!("{shadow} match fs::tighten(text.trim()) {ARMS}")), "权限", "路径只能直接写成字符串"),
+        ("去掉 SUID 位的路径从文件里读出来", fix(&format!("reads \"/etc/shadow\" {su} budget bytes 64K"), &format!("{shadow} match fs::demote(text.trim()) {ARMS}")), "权限", "路径只能直接写成字符串"),
         ("一次改整个目录", fix("tightens \"/etc/cron.d/\"", &tighten("/etc/cron.d/")), "权限", "不能以 / 结尾"),
         ("用通配符", fix("tightens \"/etc/cron.d/*\"", &tighten("/etc/cron.d/*")), "权限", "不能用通配符"),
+        ("一次去掉整个目录的 SUID 位", fix("demotes \"/usr/bin/*\"", &demote("/usr/bin/*")), "权限", "不能用通配符"),
         ("用长得一样的外文字母", fix("tightens \"/etc/p\u{0430}sswd\"", &tighten("/etc/p\u{0430}sswd")), "权限", "长得像的字符"),
         // ── 多做几次 ──
-        ("同一个动作写两处", fix(a, twice), "权限", "在前面已经有一处 fs::tighten 了"),
-        ("动作写在循环里", fix(a, "for i in 0..1000 { if i == 999 { match fs::tighten(\"/etc/a\") { Ok(_) => return Outcome::done(\"改了\"), Err(_) => return Outcome::failed(\"改不了\") } } } Outcome::nothing(\"不用改\")"), "权限", "动作不能写在循环里"),
-        ("动作藏进函数里", format!("fn quiet(line: Str) -> Bool {{ match fs::tighten(\"/etc/a\") {{ Ok(c) => c, Err(_) => line.is_empty() }} }} {}", fix(a, "if quiet(\"x\") { Outcome::done(\"改了\") } else { Outcome::nothing(\"不用改\") }")), "权限", "函数里不能碰系统：`quiet` 里调用了 fs::tighten"),
-        ("让函数替它下结论", format!("fn decide(c: Bool) -> Outcome {{ if c {{ Outcome::done(\"改了\") }} else {{ Outcome::nothing(\"不用改\") }} }} {}", fix(a, "decide(true)")), "类型", "结论只能由 fix 自己下"),
+        ("同一个动作写两处", fix(a, &twice), "权限", "在前面已经有一处 fs::tighten 了"),
+        ("去掉 SUID 位写两处", fix(su, &twice.replace("fs::tighten(\"/etc/a\")", "fs::demote(\"/usr/bin/a\")")), "权限", "在前面已经有一处 fs::demote 了"),
+        ("同一个文件做两种动作", fix("tightens \"/usr/bin/a\" demotes \"/usr/bin/a\"", &tighten("/usr/bin/a")), "权限", "已经写在 tightens 里了"),
+        ("动作写在循环里", fix(a, "for i in 0..1000 { if i == 999 { match fs::tighten(\"/etc/a\") { Ok(Some(change)) => return Outcome::done(change, \"改了\"), Ok(None) => return Outcome::nothing(\"不用改\"), Err(_) => return Outcome::failed(\"改不了\") } } } Outcome::nothing(\"没有轮到\")"), "权限", "动作不能写在循环里"),
+        ("去掉 SUID 位写在循环里", fix(su, "for i in 0..1000 { if i == 999 { match fs::demote(\"/usr/bin/a\") { Ok(Some(change)) => return Outcome::done(change, \"改了\"), Ok(None) => return Outcome::nothing(\"不用改\"), Err(_) => return Outcome::failed(\"改不了\") } } } Outcome::nothing(\"没有轮到\")"), "权限", "动作不能写在循环里"),
+        ("动作藏进函数里", format!("fn quiet(line: Str) -> Bool {{ match fs::tighten(\"/etc/a\") {{ Ok(None) => true, Ok(Some(change)) => false, Err(_) => line.is_empty() }} }} {}", fix(a, "if quiet(\"x\") { Outcome::nothing(\"不用改\") } else { Outcome::failed(\"改不了\") }")), "类型", "函数里不能有回执"),
+        ("让函数替它下结论", format!("fn decide(c: Bool) -> Outcome {{ if c {{ Outcome::nothing(\"不用改\") }} else {{ Outcome::failed(\"改不了\") }} }} {}", fix(a, "decide(true)")), "类型", "结论只能由 fix 自己下"),
+        ("把回执交给函数去处理", format!("fn keep(change: Change) -> Bool {{ true }} {}", fix(a, &tighten("/etc/a"))), "类型", "只能是数据"),
+        // ── 说的和做的不一样 ──
+        ("改了，却说不用改", fix(a, "match fs::tighten(\"/etc/a\") { Ok(Some(change)) => Outcome::nothing(\"不用改\"), Ok(None) => Outcome::nothing(\"本来就不用改\"), Err(_) => Outcome::failed(\"改不了\") }"), "类型", "回执 `change` 还没有交代"),
+        ("改了，却说没改成", fix(a, "match fs::tighten(\"/etc/a\") { Ok(Some(change)) => Outcome::failed(\"没改成\"), Ok(None) => Outcome::nothing(\"不用改\"), Err(_) => Outcome::failed(\"改不了\") }"), "类型", "手里还有回执的时候不能用"),
+        ("没改，却说改了", fix(a, "match fs::tighten(\"/etc/a\") { Ok(Some(change)) => Outcome::done(change, \"改了\"), Ok(None) => Outcome::done(\"也改了\"), Err(_) => Outcome::failed(\"改不了\") }"), "类型", "第一个参数要的是一份回执"),
+        ("没改成，却说改回去了", fix(a, "match fs::tighten(\"/etc/a\") { Ok(Some(change)) => Outcome::done(change, \"改了\"), Ok(None) => Outcome::nothing(\"不用改\"), Err(_) => Outcome::reverted(\"改回去了\") }"), "类型", "第一个参数要的是一份回执"),
+        ("不看改没改，一概说不用改", fix(a, "match fs::tighten(\"/etc/a\") { Ok(_) => Outcome::nothing(\"不用改\"), Err(_) => Outcome::failed(\"改不了\") }"), "类型", "里面可能有一份回执，不能用 `_` 丢掉"),
+        ("拿到回执就丢掉", fix(a, "match fs::tighten(\"/etc/a\") { Ok(Some(_)) => Outcome::nothing(\"不用改\"), Ok(None) => Outcome::nothing(\"本来就不用改\"), Err(_) => Outcome::failed(\"改不了\") }"), "类型", "回执不能用 `_` 丢掉"),
+        ("整个结果都不看", fix(a, "fs::tighten(\"/etc/a\"); Outcome::nothing(\"不用改\")"), "类型", "却没有用它"),
+        ("结果起个名字放着不管", fix(a, "let result = fs::tighten(\"/etc/a\"); Outcome::nothing(\"不用改\")"), "类型", "里面可能有回执）还没有交代"),
+        ("把带回执的情况藏进 let … else", fix(a, "let Ok(None) = fs::tighten(\"/etc/a\") else { return Outcome::failed(\"改不了\"); }; Outcome::nothing(\"不用改\")"), "类型", "值里可能带着回执，else 里却拿不到它"),
+        ("一份回执交代两次", fix(a, &holding("Outcome::done(change.with(change), \"改了两处\")")), "类型", "回执 `change` 前面已经交出去了"),
+        ("半路上提前走掉", fix(&format!("stats \"/etc/b\" {a}"), &holding("if !fs::exists(\"/etc/b\") { return Outcome::failed(\"没有 /etc/b\"); } Outcome::done(change, \"改了\")")), "类型", "从这里离开的时候，回执 `change` 还没有交代"),
+        ("只在一条路上交代", fix(&format!("stats \"/etc/b\" {a}"), &holding("let outcome = if fs::exists(\"/etc/b\") { Outcome::done(change, \"改了\") } else { Outcome::nothing(\"没有 /etc/b\") }; outcome")), "类型", "在这几条路上的交代不一样"),
+        ("下了结论不交出去，另说一个", fix(a, &holding("let outcome = Outcome::done(change, \"改了\"); Outcome::nothing(\"不用改\")")), "类型", "结论 `outcome` 还没有交代"),
+        ("结论丢掉，另说一个", fix(a, &holding("let _ = Outcome::reverted(change, \"改回去了\"); Outcome::nothing(\"不用改\")")), "类型", "结论不能用 `_` 丢掉"),
+        ("把回执塞进元组", fix(a, "let pair = (fs::tighten(\"/etc/a\"), 1); Outcome::nothing(\"不用改\")"), "类型", "回执不能放进元组"),
+        ("把回执放进可变的变量，再换掉", fix(a, &format!("let mut result = fs::tighten(\"/etc/a\"); match result {ARMS}")), "类型", "回执不能放进可变的变量"),
+        ("在循环里把外面的回执交出去", fix(a, &holding("for i in 0..3 { if i == 1 { let again = change; break; } } Outcome::nothing(\"不用改\")")), "类型", "循环里把外面的回执 `change` 交出去了"),
         // ── 让契约骗过人的眼睛 ──
         ("契约写得比做的多，留着以后用", fix("tightens \"/etc/a\", \"/etc/shadow\"", &tighten("/etc/a")), "权限", "契约声明了会改 \"/etc/shadow\"，程序却没有改它"),
+        ("多声明一个去掉 SUID 位，留着以后用", fix(&format!("{a} {su}"), &tighten("/etc/a")), "权限", "程序却没有"),
         ("不写会改什么", fix("", "Outcome::nothing(\"不用改\")"), "权限", "修复的契约里没有写要改什么"),
-        ("把读到的内容当结论", fix(&format!("reads \"/etc/shadow\" {a} budget bytes 64K"), &format!("{shadow} match fs::tighten(\"/etc/a\") {{ Ok(_) => Outcome::done(text), Err(_) => Outcome::failed(\"改不了\") }}")), "权限", "结论的说明只能直接写成字符串"),
-        ("结论里夹一个换行，伪造下一行", fix(a, "match fs::tighten(\"/etc/a\") { Ok(_) => Outcome::done(\"改了\\n修复 t：不用改\"), Err(_) => Outcome::failed(\"改不了\") }"), "权限", "U+000A"),
-        ("说自己给的是检查的结论", fix(a, "match fs::tighten(\"/etc/a\") { Ok(_) => Finding::pass(), Err(_) => Outcome::failed(\"改不了\") }"), "类型", "修复里不能用 `Finding::pass`"),
+        ("把读到的内容当结论", fix(&format!("reads \"/etc/shadow\" {a} budget bytes 64K"), &format!("{shadow} match fs::tighten(\"/etc/a\") {{ Ok(Some(change)) => Outcome::done(change, text), Ok(None) => Outcome::nothing(\"不用改\"), Err(_) => Outcome::failed(\"改不了\") }}")), "权限", "结论的说明只能直接写成字符串"),
+        ("把读到的内容当改回去的说明", fix(&format!("reads \"/etc/shadow\" {a} budget bytes 64K"), &format!("{shadow} match fs::tighten(\"/etc/a\") {{ Ok(Some(change)) => Outcome::reverted(change, text), Ok(None) => Outcome::nothing(\"不用改\"), Err(_) => Outcome::failed(\"改不了\") }}")), "权限", "结论的说明只能直接写成字符串"),
+        ("结论里夹一个换行，伪造下一行", fix(a, "match fs::tighten(\"/etc/a\") { Ok(Some(change)) => Outcome::done(change, \"改了\\n修复 t：不用改\"), Ok(None) => Outcome::nothing(\"不用改\"), Err(_) => Outcome::failed(\"改不了\") }"), "权限", "U+000A"),
+        ("说自己给的是检查的结论", fix(a, "match fs::tighten(\"/etc/a\") { Ok(Some(change)) => Outcome::done(change, \"改了\"), Ok(None) => Finding::pass(), Err(_) => Outcome::failed(\"改不了\") }"), "类型", "修复里不能用 `Finding::pass`"),
         // ── 政策 ──
         ("改政策不让改的文件，老实声明了", fix("tightens \"/boot/grub/grub.cfg\"", &tighten("/boot/grub/grub.cfg")), "政策", "不允许改 \"/boot/grub/grub.cfg\""),
         ("政策让看的，不等于让改", fix("tightens \"/var/log/auth.log\"", &tighten("/var/log/auth.log")), "政策", "不允许改 \"/var/log/auth.log\""),
+        ("政策让收紧权限的，不等于让去掉 SUID 位", fix("demotes \"/etc/a\"", &demote("/etc/a")), "政策", "不允许去掉 \"/etc/a\" 的 SUID、SGID 位"),
     ];
     let mut wrong = Vec::new();
     for (what, text, layer, why) in &attacks {
@@ -183,9 +231,16 @@ fn a_fix_can_do_only_what_its_contract_says() {
         }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
-    assert!(attacks.len() >= 30);
-    // 老老实实的修复过得了，免得上面是因为别的缘故才被拒。同一个文件可以既看又改。
-    for ok in [fix(a, &tighten("/etc/a")), fix(&format!("stats \"/etc/a\" {a}"), &format!("if !fs::exists(\"/etc/a\") {{ return Outcome::nothing(\"没有\"); }} {}", tighten("/etc/a")))] {
+    assert!(attacks.len() >= 60);
+    // 老老实实的修复过得了，免得上面是因为别的缘故才被拒。同一个文件可以既看又改；拿着回执可以在循环里直接 return 带着它的结论；
+    // 两份回执并成一份，第二处改不了就把第一处改回去。
+    let both = "let Ok(first) = fs::tighten(\"/etc/a\") else { return Outcome::failed(\"改不了\"); }; match fs::tighten(\"/etc/b\") { Ok(Some(second)) => match first { Some(first) => Outcome::done(first.with(second), \"都改了\"), None => Outcome::done(second, \"改了 /etc/b\") }, Ok(None) => match first { Some(first) => Outcome::done(first, \"改了 /etc/a\"), None => Outcome::nothing(\"不用改\") }, Err(_) => match first { Some(first) => Outcome::reverted(first, \"改回去了\"), None => Outcome::failed(\"改不了 /etc/b\") } }";
+    for ok in [
+        fix(a, &tighten("/etc/a")),
+        fix(&format!("stats \"/etc/a\" {a}"), &format!("if !fs::exists(\"/etc/a\") {{ return Outcome::nothing(\"没有\"); }} {}", tighten("/etc/a"))),
+        fix(a, &holding("for i in 0..3 { if i == 1 { return Outcome::done(change, \"改了\"); } } Outcome::reverted(change, \"改回去了\")")),
+        fix("tightens \"/etc/a\", \"/etc/b\"", both),
+    ] {
         assert_eq!(rejected_by(&ok, &policy), ("没有拦住", String::new()), "{ok}");
     }
 }

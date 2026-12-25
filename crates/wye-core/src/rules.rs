@@ -7,7 +7,7 @@
 
 /// 一个路径最多这么多字节。
 pub const MAX_PATH: usize = 200;
-/// 一份契约里最多这么多个路径（`reads`、`stats`、`tightens` 合起来）。
+/// 一份契约里最多这么多个路径（`reads`、`stats`、`tightens`、`demotes` 合起来）。
 pub const MAX_PATHS: usize = 8;
 /// 结论的说明最多这么多个字。
 pub const MAX_MESSAGE: usize = 120;
@@ -30,6 +30,9 @@ pub const MAX_RELS: usize = 16;
 pub const MAX_PROOFS: usize = 4096;
 /// 一个数组最多这么多个成员。
 pub const MAX_ARRAY: u32 = 256;
+/// 一项修复里，要恰好用一次的变量（回执、结论，和装着它们的 `Option`、`Result`）最多这么多个。
+/// 核对“每条路上恰好交代一次”时，每个这样的变量占一位。
+pub const MAX_ONCE: usize = 64;
 /// 一个探针最多用这么多条公理。
 pub const MAX_AXIOMS: usize = 8;
 /// 公理调用一次最多记这么多步。

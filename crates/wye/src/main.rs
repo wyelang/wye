@@ -32,7 +32,7 @@ Wye（Y 语言）命令行
   在这里就单独核对预算，别的函数花多少步，在用到它的程序里算
 
   文件里写的可以是一项检查（check，只看不改）、一个探针（probe，什么都不碰）或者一项修复（fix，会改东西：
-  能做的动作写在契约的 tightens 里，每一样最多做一次，卡片上列的就是全部）
+  能做的动作写在契约的 tightens、demotes 里，每一样最多做一次，卡片上列的就是全部）
 
 现在做到语法、类型、权限、预算这四层。通过说明：写法合语法、类型对得上、只调用了标准库里有的函数、
 程序碰的文件和事实来源都写在契约里、结论只有卡片上列出的那几种；
@@ -434,6 +434,7 @@ fn summary(file: &File) -> String {
             ClauseKind::Reads(paths) => format!("读 {}", paths.iter().map(|p| p.value.as_str()).collect::<Vec<_>>().join("、")),
             ClauseKind::Stats(paths) => format!("看属性 {}", paths.iter().map(|p| p.value.as_str()).collect::<Vec<_>>().join("、")),
             ClauseKind::Tightens(paths) => format!("会去掉 {} 的“其他用户可写”", paths.iter().map(|p| p.value.as_str()).collect::<Vec<_>>().join("、")),
+            ClauseKind::Demotes(paths) => format!("会去掉 {} 的 SUID、SGID 位", paths.iter().map(|p| p.value.as_str()).collect::<Vec<_>>().join("、")),
             ClauseKind::Sees(facts) => format!("看事实 {}", facts.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join("、")),
             ClauseKind::Budget(items) => items
                 .iter()

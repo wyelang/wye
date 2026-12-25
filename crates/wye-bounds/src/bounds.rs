@@ -740,7 +740,7 @@ impl<'a> Cx<'a> {
             }
             Ty::Array(item, max) => Abs::Arr(Box::new(self.top(item)), Range { lo: 0, hi: i64::from(*max) }),
             Ty::Never => Abs::Nothing,
-            Ty::Bool | Ty::Unit | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => Abs::Plain,
+            Ty::Bool | Ty::Unit | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => Abs::Plain,
         }
     }
 
@@ -749,7 +749,7 @@ impl<'a> Cx<'a> {
         match (abs, ty) {
             (Abs::Nothing, _) => Abs::Nothing,
             (a @ Abs::Int(_), Ty::Int) | (a @ Abs::Str(_), Ty::Str) => a,
-            (Abs::Plain, Ty::Bool | Ty::Unit | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc) => Abs::Plain,
+            (Abs::Plain, Ty::Bool | Ty::Unit | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc) => Abs::Plain,
             (Abs::Opt(x), Ty::Option(t)) => Abs::Opt(Box::new(self.fit(*x, t))),
             (Abs::Res(x, e), Ty::Result(t, f)) => Abs::Res(Box::new(self.fit(*x, t)), Box::new(self.fit(*e, f))),
             (Abs::Tuple(items), Ty::Tuple(tys)) if items.len() == tys.len() => Abs::Tuple(items.into_iter().zip(tys).map(|(x, t)| self.fit(x, t)).collect()),
@@ -1389,9 +1389,9 @@ impl<'a> Cx<'a> {
             Func::FsMode => Abs::Res(Box::new(Abs::Int(Range { lo: 0, hi: MAX_MODE })), Box::new(Abs::Plain)),
             Func::HostListeners => Abs::Seq(Box::new(Abs::Plain), Count { max: MAX_LISTENERS, text: None }),
             Func::HostProcs => Abs::Seq(Box::new(Abs::Plain), Count { max: MAX_PROCS, text: None }),
-            // 改了没有，或者为什么改不了。
-            Func::FsTighten => Abs::Res(Box::new(Abs::Plain), Box::new(Abs::Plain)),
-            Func::FsExists | Func::FindingPass | Func::FindingHit | Func::FindingSkipped | Func::OutcomeDone | Func::OutcomeNothing | Func::OutcomeFailed | Func::StrIsEmpty | Func::ListenerLoopback => Abs::Plain,
+            // 改了的话一份回执，没改的话没有；或者为什么改不了。
+            Func::FsTighten | Func::FsDemote => Abs::Res(Box::new(Abs::Opt(Box::new(Abs::Plain))), Box::new(Abs::Plain)),
+            Func::FsExists | Func::FindingPass | Func::FindingHit | Func::FindingSkipped | Func::OutcomeDone | Func::OutcomeNothing | Func::OutcomeFailed | Func::OutcomeReverted | Func::ChangeWith | Func::StrIsEmpty | Func::ListenerLoopback => Abs::Plain,
             Func::StrStartsWith | Func::StrEndsWith | Func::StrContains | Func::StrEqIgnoreCase => Abs::Plain,
             // 切出来的每一项都是原来那段文字的一部分；最多“长度 + 1”项（全是分隔符的时候）。
             Func::StrLines | Func::StrSplit => Abs::Seq(Box::new(Abs::Str(recv)), Count { max: recv.max.saturating_add(1), text: Some(recv) }),

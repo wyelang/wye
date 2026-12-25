@@ -1,11 +1,12 @@
-// 期望 8:18 Outcome 里有：Outcome::done、Outcome::nothing、Outcome::failed
+// 期望 8:29 Outcome 里有：Outcome::done、Outcome::nothing、Outcome::failed、Outcome::reverted
 fix t() -> Outcome
     tightens "/etc/a"
     budget steps 200
     total
 {
     match fs::tighten("/etc/a") {
-        Ok(_) => Outcome::fixed("改了"),
+        Ok(Some(change)) => Outcome::fixed(change, "改了"),
+        Ok(None) => Outcome::nothing("不用改"),
         Err(_) => Outcome::failed("改不了"),
     }
 }

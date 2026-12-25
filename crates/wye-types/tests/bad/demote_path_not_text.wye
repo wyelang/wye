@@ -1,0 +1,12 @@
+// 期望 7:22 Str
+fix t() -> Outcome
+    demotes "/usr/bin/a"
+    budget steps 200
+    total
+{
+    match fs::demote(4755) {
+        Ok(Some(change)) => Outcome::done(change, "改了"),
+        Ok(None) => Outcome::nothing("不用改"),
+        Err(_) => Outcome::failed("改不了"),
+    }
+}

@@ -1,0 +1,11 @@
+// 期望 6:34 只有修复里才有回执（Option<Change>）
+check t() -> Finding
+    budget steps 200
+    total
+{
+    let change: Option<Change> = None;
+    match change {
+        None => Finding::pass(),
+        Some(c) => Finding::hit("有回执"),
+    }
+}

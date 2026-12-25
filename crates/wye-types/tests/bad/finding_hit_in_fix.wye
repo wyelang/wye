@@ -1,11 +1,12 @@
-// 期望 9:26 Finding 是检查的结论
+// 期望 10:26 Finding 是检查的结论
 fix t() -> Outcome
     tightens "/etc/a"
     budget steps 200
     total
 {
     match fs::tighten("/etc/a") {
-        Ok(_) => Outcome::done("改了"),
+        Ok(Some(change)) => Outcome::done(change, "改了"),
+        Ok(None) => Outcome::nothing("不用改"),
         Err(_) => return Finding::hit("改不了"),
     }
 }

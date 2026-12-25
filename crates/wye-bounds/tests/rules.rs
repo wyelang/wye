@@ -1054,7 +1054,7 @@ fn a_probe_with_arrays_states_its_memory() {
     assert!(plain.hint.unwrap().contains("用了数组的再写 bytes"));
 }
 
-/// 修复（S15）：动一次手和看一次一样，另收 64 步；别的照价目表。修复也必须写预算和 total。
+/// 修复（S15、S18）：动一次手和看一次一样，另收 64 步；别的照价目表，回执不另收。修复也必须写预算和 total。
 #[test]
 fn an_action_costs_a_system_call() {
     let fix = |contract: &str, body: &str| format!("fix t() -> Outcome tightens \"/etc/a\" {contract} {{ {body} }}");
@@ -1064,23 +1064,33 @@ fn an_action_costs_a_system_call() {
         wye_bounds::prove(&mut core).unwrap();
         measure(&core).unwrap_or_else(|d| panic!("{body}\n{}", d.msg))
     };
-    let three = "match fs::tighten(\"/etc/a\") { Ok(true) => Outcome::done(\"d\"), Ok(false) => Outcome::nothing(\"n\"), Err(_) => Outcome::failed(\"f\") }";
-    // match 1、调用 1、路径 1、碰系统 64；三支的模式各 2；最贵的一支 2（调用、说明）。
-    assert_eq!(measured(three), Measured { steps: 67 + 6 + 2, bytes: 0 });
+    let three = "match fs::tighten(\"/etc/a\") { Ok(Some(c)) => Outcome::done(c, \"d\"), Ok(None) => Outcome::nothing(\"n\"), Err(_) => Outcome::failed(\"f\") }";
+    // match 1、调用 1、路径 1、碰系统 64；三支的模式 3、2、2；最贵的一支 3（调用、回执、说明）。
+    assert_eq!(measured(three), Measured { steps: 67 + 7 + 3, bytes: 0 });
     // let … else：语句 1、调用 1、路径 1、碰系统 64、模式 2、else 里 4（语句、return、调用、说明）；
-    // 然后 if 1、变量 1、两支里贵的 3（else 那个块是一个节点，里面调用 1、说明 1）。
-    let two = "let Ok(c) = fs::tighten(\"/etc/a\") else { return Outcome::failed(\"f\"); }; if c { Outcome::done(\"d\") } else { Outcome::nothing(\"n\") }";
-    assert_eq!(measured(two).steps, 73 + 5);
+    // 然后 match 1、变量 1、两支的模式 2、1、贵的那一支 3。
+    let two = "let Ok(c) = fs::tighten(\"/etc/a\") else { return Outcome::failed(\"f\"); }; match c { Some(c) => Outcome::done(c, \"d\"), None => Outcome::nothing(\"n\") }";
+    assert_eq!(measured(two).steps, 73 + 8);
+    // 两份回执并成一份：多一次调用、多一个变量。前一句 73（模式是 Ok(Some(c))，3 个节点，多 1）+ 1；
+    // 后面 match 67、模式 7、最贵的一支 5（done、with、两个变量、说明）。
+    let both = "let Ok(Some(c)) = fs::tighten(\"/etc/a\") else { return Outcome::nothing(\"n\"); }; match fs::tighten(\"/etc/b\") { Ok(Some(d)) => Outcome::done(c.with(d), \"dd\"), Ok(None) => Outcome::done(c, \"d\"), Err(_) => Outcome::reverted(c, \"r\") }";
+    let mut core = wye_types::check_source(&format!("fix t() -> Outcome tightens \"/etc/a\", \"/etc/b\" {{ {both} }}")).unwrap();
+    wye_bounds::prove(&mut core).unwrap();
+    assert_eq!(measure(&core).unwrap().steps, 74 + 67 + 7 + 5);
+    // 第二种动作一个价。
+    let mut core = wye_types::check_source(&format!("fix t() -> Outcome demotes \"/etc/a\" {{ {} }}", three.replace("tighten", "demote"))).unwrap();
+    wye_bounds::prove(&mut core).unwrap();
+    assert_eq!(measure(&core).unwrap(), Measured { steps: 77, bytes: 0 });
     // 先看再改：各收各的 64。if 语句：语句 1、if 1、`!` 1、调用 1、路径 1、碰系统 64、里面那句 4。
-    let look = format!("fix t() -> Outcome stats \"/etc/a\" tightens \"/etc/a\" budget steps 148 total {{ if !fs::exists(\"/etc/a\") {{ return Outcome::nothing(\"没有\"); }} {three} }}");
+    let look = format!("fix t() -> Outcome stats \"/etc/a\" tightens \"/etc/a\" budget steps 150 total {{ if !fs::exists(\"/etc/a\") {{ return Outcome::nothing(\"没有\"); }} {three} }}");
     let (_, _, bounds) = check_source(&look, None).unwrap();
-    assert_eq!((bounds.steps(), bounds.bytes()), (73 + 75, 0));
-    assert!(check_source(&look.replace("steps 148", "steps 147"), None).unwrap_err().msg.contains("契约只给了 147 步"));
+    assert_eq!((bounds.steps(), bounds.bytes()), (73 + 77, 0));
+    assert!(check_source(&look.replace("steps 150", "steps 149"), None).unwrap_err().msg.contains("契约只给了 149 步"));
     // 预算和 total 一样要写；没写时给出该写的数。
     let d = check_source(&fix("total", three), None).unwrap_err();
-    assert!(d.msg.contains("契约里没有写步数预算") && d.hint.unwrap().contains("budget steps 75"));
-    assert!(check_source(&fix("budget steps 75", three), None).unwrap_err().msg.contains("没有写 total"));
-    assert!(check_source(&fix("budget steps 75 total", three), None).is_ok());
+    assert!(d.msg.contains("契约里没有写步数预算") && d.hint.unwrap().contains("budget steps 77"));
+    assert!(check_source(&fix("budget steps 77", three), None).unwrap_err().msg.contains("没有写 total"));
+    assert!(check_source(&fix("budget steps 77 total", three), None).is_ok());
     // 动作不读内容：不用写 bytes。
-    assert_eq!(check_source(&fix("budget steps 75 total", three), None).unwrap().2.budget_bytes(), None);
+    assert_eq!(check_source(&fix("budget steps 77 total", three), None).unwrap().2.budget_bytes(), None);
 }

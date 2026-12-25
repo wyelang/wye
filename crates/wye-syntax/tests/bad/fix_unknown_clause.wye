@@ -1,4 +1,4 @@
-// 期望 3:5 契约只有 tightens、reads、stats、sees、budget、total
+// 期望 3:5 契约只有 tightens、demotes、reads、stats、sees、budget、total
 fix t() -> Outcome
     loosens "/etc/a"
     budget steps 200

@@ -1,4 +1,5 @@
-//! 真的系统（Linux）。只用标准库。看的那六件事是只读的；动手的只有一件（[`Hands`]）：去掉一个普通文件的“其他用户可写”。
+//! 真的系统（Linux）。只用标准库。看的那六件事是只读的；动手的只有两件（[`Hands`]）：
+//! 去掉一个普通文件的“其他用户可写”，去掉一个普通文件的 SUID、SGID 位。
 //!
 //! 契约里写的是哪个路径，读到的就必须是哪个文件。所以分两步：
 //!
@@ -18,7 +19,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-use crate::system::{Change, Entry, FsFail, Hands, Listener, Proc, System, OTHERS_WRITE};
+use crate::system::{Act, Change, Entry, FsFail, Hands, Listener, Proc, System};
 
 /// 内核的常数，不为它们引入一个依赖。`O_NOFOLLOW` 在各种处理器上不一样，只认这两种。
 const O_PATH: c_int = 0o10000000;
@@ -188,14 +189,11 @@ impl Hands for Linux {
     }
 
     fn tighten(&mut self, path: &str) -> Result<Option<Change>, FsFail> {
-        let spot = regular(path)?;
-        let before = spot.meta.mode() & 0o7777;
-        if before & OTHERS_WRITE == 0 {
-            return Ok(None);
-        }
-        let after = before & !OTHERS_WRITE;
-        set_mode(&spot, after).map_err(|e| fail(&e))?;
-        Ok(Some(Change { path: path.to_string(), before, after, dev: spot.meta.dev(), ino: spot.meta.ino() }))
+        drop_bits(path, Act::Tighten)
+    }
+
+    fn demote(&mut self, path: &str) -> Result<Option<Change>, FsFail> {
+        drop_bits(path, Act::Demote)
     }
 
     fn restore(&mut self, change: &Change) -> Result<(), String> {
@@ -209,11 +207,52 @@ impl Hands for Linux {
             return Err(format!("{path} 已经不是修复时的那个文件了，没有动它"));
         }
         match spot.meta.mode() & 0o7777 {
-            now if now == change.before => Ok(()),
-            now if now != change.after => Err(format!("{path} 的权限位在修复之后又被改过（现在是 {now:o}），没有动它")),
-            _ => set_mode(&spot, change.before).map_err(|e| format!("改不回 {path} 的权限位：{e}")),
+            now if now == change.before => return Ok(()),
+            now if now != change.after => return Err(format!("{path} 的权限位在修复之后又被改过（现在是 {now:o}），没有动它")),
+            _ => {}
         }
+        // 要加回去的是特权位：文件得还是去掉它们那一刻的样子。内容、主人、权限位被动过，ctime 就变了。
+        if change.act == Act::Demote && change.stamp != Some(stamp(&spot.meta)) {
+            return Err(format!("{path} 在修复之后被动过（内容、主人或者权限位），不替它把 SUID、SGID 位加回去"));
+        }
+        set_mode(&spot, change.before).map_err(|e| format!("改不回 {path} 的权限位：{e}"))?;
+        // 特权位不一定加得上（不是文件主人那一组的，内核会悄悄丢掉 SGID）：加完再看一眼。
+        if change.act == Act::Demote {
+            let now = spot.handle.metadata().map_err(|e| format!("看不了 {path} 改回去以后的权限位：{e}"))?.mode() & 0o7777;
+            if now != change.before {
+                return Err(format!("{path} 的权限位没能照原样改回去（现在是 {now:o}）"));
+            }
+        }
+        Ok(())
     }
+}
+
+/// 文件的 ctime：秒、纳秒。
+fn stamp(meta: &Metadata) -> (i64, u32) {
+    (meta.ctime(), u32::try_from(meta.ctime_nsec()).unwrap_or(0))
+}
+
+/// 去掉一个普通文件的几位权限位。本来就一位都没有：什么都不动。
+fn drop_bits(path: &str, act: Act) -> Result<Option<Change>, FsFail> {
+    let spot = regular(path)?;
+    let before = spot.meta.mode() & 0o7777;
+    if before & act.bits() == 0 {
+        return Ok(None);
+    }
+    let after = before & !act.bits();
+    set_mode(&spot, after).map_err(|e| fail(&e))?;
+    let stamp = match act {
+        Act::Tighten => None,
+        // 改完那一刻的 ctime，从同一个句柄上看。看不到的话这处改动就没法撤回：不留它，当作没改成。
+        Act::Demote => match spot.handle.metadata() {
+            Ok(meta) => Some(stamp(&meta)),
+            Err(e) => {
+                let _ = set_mode(&spot, before);
+                return Err(fail(&e));
+            }
+        },
+    };
+    Ok(Some(Change { act, path: path.to_string(), before, after, dev: spot.meta.dev(), ino: spot.meta.ino(), stamp }))
 }
 
 #[cfg(test)]
@@ -334,6 +373,96 @@ mod tests {
         symlink(p("real/moved"), p("real/open")).unwrap();
         assert!(s.restore(&change).unwrap_err().contains("不是普通文件"));
         assert_eq!(s.mode(&p("real/moved")), Ok(0o664));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn demoting_drops_the_setid_bits_and_puts_them_back_only_on_a_file_nobody_touched() {
+        let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("chitin-demote-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        let p = |name: &str| dir.join(name).to_str().unwrap().to_string();
+        let chmod = |name: &str, mode: u32| std::fs::set_permissions(p(name), std::fs::Permissions::from_mode(mode)).unwrap();
+        // 文件的 ctime 有粒度（内核的一个滴答）：隔开一点再动它，才一定看得出来。
+        let later = || std::thread::sleep(std::time::Duration::from_millis(60));
+        for (name, mode) in [("real/su", 0o4755), ("real/both", 0o6755), ("real/sg", 0o2755), ("real/plain", 0o755), ("real/open", 0o4757)] {
+            std::fs::write(p(name), "x").unwrap();
+            chmod(name, mode);
+        }
+        symlink(p("real/su"), p("link")).unwrap();
+        symlink(p("real"), p("dir")).unwrap();
+        let mut s = linux();
+
+        // 只去掉 SUID、SGID 两位，别的位不动（“其他用户可写”是另一种动作的事）；回执里记着原样和改完那一刻的 ctime。
+        let su = s.demote(&p("real/su")).unwrap().unwrap();
+        assert_eq!((su.act, su.before, su.after, s.mode(&p("real/su"))), (Act::Demote, 0o4755, 0o755, Ok(0o755)));
+        assert_eq!(su.stamp, Some(stamp(&std::fs::metadata(p("real/su")).unwrap())));
+        let both = s.demote(&p("real/both")).unwrap().unwrap();
+        assert_eq!((both.before, both.after, s.mode(&p("real/both"))), (0o6755, 0o755, Ok(0o755)));
+        let sg = s.demote(&p("real/sg")).unwrap().unwrap();
+        assert_eq!((sg.before, sg.after, s.mode(&p("real/sg"))), (0o2755, 0o755, Ok(0o755)));
+        let open = s.demote(&p("real/open")).unwrap().unwrap();
+        assert_eq!((open.before, open.after, s.mode(&p("real/open"))), (0o4757, 0o757, Ok(0o757)));
+        // 反过来，收紧权限不碰这两位，回执里也没有 ctime。
+        chmod("real/open", 0o4757);
+        let tight = s.tighten(&p("real/open")).unwrap().unwrap();
+        assert_eq!((tight.act, tight.before, tight.after, tight.stamp, s.mode(&p("real/open"))), (Act::Tighten, 0o4757, 0o4755, None, Ok(0o4755)));
+        // 本来就没有：什么都不动。
+        assert_eq!((s.demote(&p("real/plain")), s.demote(&p("real/su"))), (Ok(None), Ok(None)));
+        // 链接（最后一段、中间一段）、目录、不在的、管道：不动，也不跟过去。
+        chmod("real/su", 0o4755);
+        for path in ["link", "dir/su", "real"] {
+            assert_eq!(s.demote(&p(path)), Err(FsFail::NotFile), "{path}");
+        }
+        assert_eq!(s.demote(&p("real/none")), Err(FsFail::NotFound));
+        assert_eq!(s.mode(&p("real/su")), Ok(0o4755));
+        assert!(std::process::Command::new("mkfifo").arg(p("pipe")).status().unwrap().success());
+        chmod("pipe", 0o4755);
+        assert_eq!(s.demote(&p("pipe")), Err(FsFail::NotFile));
+
+        // 改回去：没有人动过，原样回来；再来一次也不出错。凭据写成字再读回来，还是它，中间多一段时间。
+        let su = s.demote(&p("real/su")).unwrap().unwrap();
+        assert_eq!(Change::parse(&su.token()), Some(su.clone()));
+        assert_eq!(su.token().split('|').count(), 7, "{}", su.token());
+        later();
+        assert_eq!((s.restore(&su), s.mode(&p("real/su"))), (Ok(()), Ok(0o4755)));
+        assert_eq!(s.restore(&su), Ok(()));
+        assert_eq!((s.restore(&both), s.mode(&p("real/both"))), (Ok(()), Ok(0o6755)));
+        assert_eq!((s.restore(&sg), s.mode(&p("real/sg"))), (Ok(()), Ok(0o2755)));
+
+        // 修复之后内容被换过（还是那个文件、权限位也还是改完的样子）：不替它把特权位加回去。
+        let su = s.demote(&p("real/su")).unwrap().unwrap();
+        later();
+        std::fs::write(p("real/su"), "换了内容").unwrap();
+        assert_eq!(s.mode(&p("real/su")), Ok(0o755));
+        assert!(s.restore(&su).unwrap_err().contains("在修复之后被动过"));
+        assert_eq!(s.mode(&p("real/su")), Ok(0o755));
+        // 权限位被改走又改回来：看着一样，也不加。
+        let both = s.demote(&p("real/both")).unwrap().unwrap();
+        later();
+        chmod("real/both", 0o700);
+        chmod("real/both", 0o755);
+        assert!(s.restore(&both).unwrap_err().contains("在修复之后被动过"));
+        assert_eq!(s.mode(&p("real/both")), Ok(0o755));
+        // 权限位现在是别的样子：不动。
+        chmod("real/both", 0o700);
+        assert!(s.restore(&both).unwrap_err().contains("又被改过"));
+        // 凭据上的时间对不上（改过的、别处抄来的、没有的）：不加。
+        let sg = s.demote(&p("real/sg")).unwrap().unwrap();
+        for wrong in [Some((0, 0)), sg.stamp.map(|(secs, nanos)| (secs - 1, nanos)), None] {
+            let forged = Change { stamp: wrong, ..sg.clone() };
+            assert!(s.restore(&forged).unwrap_err().contains("在修复之后被动过"), "{wrong:?}");
+        }
+        assert_eq!(s.mode(&p("real/sg")), Ok(0o755));
+        // 路径上换了一个文件：不动它。
+        std::fs::rename(p("real/sg"), p("real/moved")).unwrap();
+        std::fs::write(p("real/sg"), "y").unwrap();
+        chmod("real/sg", 0o755);
+        assert!(s.restore(&sg).unwrap_err().contains("不是修复时的那个文件"));
+        assert_eq!(s.mode(&p("real/sg")), Ok(0o755));
+        // 挪走的那个还是原来的文件，但路径对不上了：凭据认的是路径，不去找它。
+        std::fs::remove_file(p("real/sg")).unwrap();
+        assert!(s.restore(&sg).unwrap_err().contains("不在了"));
+        assert_eq!(s.mode(&p("real/moved")), Ok(0o755));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

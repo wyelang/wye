@@ -1,4 +1,4 @@
-// 期望 10:34 "/etc/a" 在前面已经有一处 fs::tighten 了
+// 期望 11:42 "/etc/a" 在前面已经有一处 fs::tighten 了
 fix t() -> Outcome
     tightens "/etc/a"
     budget steps 200
@@ -7,12 +7,12 @@ fix t() -> Outcome
     let Ok(first) = fs::tighten("/etc/a") else {
         return Outcome::failed("改不了");
     };
-    let Ok(second) = fs::tighten("/etc/a") else {
-        return Outcome::failed("改不了");
-    };
-    if first || second {
-        Outcome::done("改了")
-    } else {
-        Outcome::nothing("不用改")
+    match first {
+        Some(first) => match fs::tighten("/etc/a") {
+            Ok(Some(second)) => Outcome::done(first.with(second), "改了两次"),
+            Ok(None) => Outcome::done(first, "改了"),
+            Err(_) => Outcome::reverted(first, "第二次改不了，改回去了"),
+        },
+        None => Outcome::nothing("不用改"),
     }
 }

@@ -1,0 +1,8 @@
+// 期望 3:5 只有修复能声明 `demotes`
+check t() -> Finding
+    demotes "/usr/bin/a"
+    budget steps 200
+    total
+{
+    Finding::pass()
+}

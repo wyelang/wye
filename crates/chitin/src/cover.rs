@@ -67,7 +67,7 @@ fn go(rows: Vec<Vec<&Pat>>, mut tys: Vec<Ty>, fuel: &mut u64, depth: usize) -> R
         Ty::Tuple(items) => vec![(Some(Pat::Tuple(Vec::new())), items.clone())],
         Ty::Option(_) | Ty::Result(..) | Ty::FsError => Variant::of(&ty).into_iter().filter_map(|v| Some((Some(Pat::Variant(v, Vec::new())), v.fields(&ty)?))).collect(),
         // 列举不完：只有兜底的行算数。
-        Ty::Int | Ty::Str | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Listener | Ty::Proc | Ty::Seq(_) | Ty::Array(..) | Ty::Param(_) => vec![(None, Vec::new())],
+        Ty::Int | Ty::Str | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::Listener | Ty::Proc | Ty::Seq(_) | Ty::Array(..) | Ty::Param(_) => vec![(None, Vec::new())],
     };
     for (shape, fields) in shapes {
         let mut narrowed = Vec::new();

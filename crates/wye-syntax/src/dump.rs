@@ -110,6 +110,7 @@ fn clause(c: &Clause) -> S {
         ClauseKind::Reads(paths) => list("reads", paths.iter().map(|p| quoted(&p.value))),
         ClauseKind::Stats(paths) => list("stats", paths.iter().map(|p| quoted(&p.value))),
         ClauseKind::Tightens(paths) => list("tightens", paths.iter().map(|p| quoted(&p.value))),
+        ClauseKind::Demotes(paths) => list("demotes", paths.iter().map(|p| quoted(&p.value))),
         ClauseKind::Sees(facts) => list("sees", facts.iter().map(|f| atom(&f.name))),
         ClauseKind::Budget(items) => list(
             "budget",

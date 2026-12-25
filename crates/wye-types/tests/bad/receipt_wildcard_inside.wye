@@ -1,0 +1,12 @@
+// 期望 8:17 回执不能用 `_` 丢掉
+fix t() -> Outcome
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    match fs::tighten("/etc/a") {
+        Ok(Some(_)) => Outcome::nothing("不用改"),
+        Ok(None) => Outcome::nothing("本来就不用改"),
+        Err(_) => Outcome::failed("改不了"),
+    }
+}

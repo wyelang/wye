@@ -1,0 +1,14 @@
+// 期望 8:9 结论不能用 `_` 丢掉
+fix t() -> Outcome
+    stats "/etc/a"
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    let _ = Outcome::nothing("先下一个结论");
+    if fs::exists("/etc/a") {
+        Outcome::nothing("不用改")
+    } else {
+        Outcome::failed("没有这个文件")
+    }
+}

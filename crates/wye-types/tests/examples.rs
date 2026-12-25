@@ -106,10 +106,10 @@ fn all_examples_type_check() {
     }
     // 修复放在 examples/fixes/ 里：它们会动手，不和检查混在一起。
     let fixes = examples_in("fixes");
-    assert_eq!(fixes.len(), 2);
+    assert_eq!(fixes.len(), 3);
     for (name, text) in &fixes {
         let core = check_source(text).unwrap_or_else(|d| panic!("{}", d.render(&Source::new(text), name)));
-        assert!(core.is_fix() && !core.contract.tightens.is_empty() && core.contract.total && core.contract.steps.is_some(), "{name}");
+        assert!(core.is_fix() && core.contract.acts().next().is_some() && core.contract.total && core.contract.steps.is_some(), "{name}");
         used.extend(calls(&core));
     }
     // 标准库里的每一个函数，样例里都至少用到了一次：表里没有没人用的东西。

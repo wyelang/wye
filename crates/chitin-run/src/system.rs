@@ -1,7 +1,7 @@
-//! 解释器碰系统的唯一出口：六件事是只读的（[`System`]），一件是动手的（[`Hands`]）。
+//! 解释器碰系统的唯一出口：六件事是只读的（[`System`]），两件是动手的（[`Hands`]）。
 //!
 //! 执行检查的入口拿到的只有 [`System`]，在类型上就没有手；只有执行修复的入口拿 [`Hands`]。
-//! 动手的那一件每做一次交出一份 [`Change`]：改的是什么、原来什么样。拿着它可以改回去。
+//! 动手的那两件每做一次交出一份 [`Change`]：改的是什么、原来什么样。拿着它可以改回去。
 //!
 //! 解释器自己不打开文件、不看端口。它要的东西都从 [`System`] 来：节点上用 [`crate::linux::Linux`]，
 //! 测试和开发机上用 [`Sandbox`]（内存里的一组文件和两张表）。
@@ -57,12 +57,42 @@ pub trait System {
     fn procs(&self) -> Result<Vec<Proc>, String>;
 }
 
-/// “其他用户可写”那一位。修复能做的只有把它去掉。
+/// “其他用户可写”那一位。
 pub const OTHERS_WRITE: u32 = 0o002;
+
+/// SUID 和 SGID 两位：带着它们的程序，谁执行都是以文件的主人（组）的身份在跑。
+pub const SETID: u32 = 0o6000;
+
+/// 修复能做的动作。只有这两种，都是去掉权限位。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Act {
+    /// 去掉“其他用户可写”。
+    Tighten,
+    /// 去掉 SUID、SGID 位。
+    Demote,
+}
+
+impl Act {
+    /// 这种动作去掉的是哪几位。
+    pub fn bits(self) -> u32 {
+        match self {
+            Act::Tighten => OTHERS_WRITE,
+            Act::Demote => SETID,
+        }
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Act::Tighten => "tighten",
+            Act::Demote => "demote",
+        }
+    }
+}
 
 /// 一处改动，和改回去要知道的东西。修复留下改动时交出来的凭据就是它。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
+    pub act: Act,
     pub path: String,
     /// 改之前、改之后的权限位（低 12 位）。
     pub before: u32,
@@ -70,26 +100,38 @@ pub struct Change {
     /// 改的是哪个文件（设备号、节点号）。改回去的时候，路径上的得还是它。
     pub dev: u64,
     pub ino: u64,
+    /// 去掉特权位的那一刻之后，文件“状态改变时间”（ctime）是多少：秒、纳秒。别的动作没有。
+    ///
+    /// 撤回这种改动是把特权位**加回去**。加之前要知道文件还是当时那个样子：内容、主人、权限位
+    /// 只要被动过，内核就会改这个时间，而它不能由程序随意设定。对不上，就不加。
+    pub stamp: Option<(i64, u32)>,
 }
 
 impl Change {
     /// 写成一行字，给人留着。
     pub fn token(&self) -> String {
-        format!("tighten|{:o}|{:o}|{}|{}|{}", self.before, self.after, self.dev, self.ino, self.path)
+        let stamp = self.stamp.map_or(String::new(), |(secs, nanos)| format!("{secs}.{nanos:09}|"));
+        format!("{}|{:o}|{:o}|{}|{}|{stamp}{}", self.act.word(), self.before, self.after, self.dev, self.ino, self.path)
     }
 
-    /// 从一行字读回来。只认一种改动：去掉了“其他用户可写”，别的位没有动；路径是契约里那种写法。
-    /// 所以一份凭据最多能做的，是给一个普通文件把这一位加回去。
+    /// 从一行字读回来。只认两种改动：去掉了“其他用户可写”，或者去掉了 SUID、SGID 位；别的位没有动；
+    /// 路径是契约里那种写法。所以一份凭据最多能做的，是给一个普通文件把去掉的那几位加回去。
     pub fn parse(token: &str) -> Option<Change> {
-        let mut parts = token.splitn(6, '|');
-        if parts.next()? != "tighten" {
-            return None;
-        }
+        let (word, rest) = token.split_once('|')?;
+        let act = [Act::Tighten, Act::Demote].into_iter().find(|a| a.word() == word)?;
+        let mut parts = rest.splitn(if act == Act::Demote { 6 } else { 5 }, '|');
         let before = u32::from_str_radix(parts.next()?, 8).ok()?;
         let after = u32::from_str_radix(parts.next()?, 8).ok()?;
         let (dev, ino) = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
-        let change = Change { path: parts.next()?.to_string(), before, after, dev, ino };
-        let sound = before <= 0o7777 && before & OTHERS_WRITE != 0 && after == before & !OTHERS_WRITE && wye_core::rules::path(&change.path).is_ok();
+        let stamp = match act {
+            Act::Tighten => None,
+            Act::Demote => {
+                let (secs, nanos) = parts.next()?.split_once('.')?;
+                Some((secs.parse().ok()?, nanos.parse().ok().filter(|n| *n < 1_000_000_000)?))
+            }
+        };
+        let change = Change { act, path: parts.next()?.to_string(), before, after, dev, ino, stamp };
+        let sound = before <= 0o7777 && before & act.bits() != 0 && after == before & !act.bits() && wye_core::rules::path(&change.path).is_ok();
         // 只有一种写法：读回来再写出去，得和给的一字不差。
         (sound && change.token() == token).then_some(change)
     }
@@ -102,8 +144,13 @@ pub trait Hands: System {
     /// 去掉一个普通文件的“其他用户可写”。本来就没有这一位：`Ok(None)`，什么都没动。
     /// 路径上任何一段是符号链接都不跟过去；不是普通文件就是 [`FsFail::NotFile`]。
     fn tighten(&mut self, path: &str) -> Result<Option<Change>, FsFail>;
+    /// 去掉一个普通文件的 SUID、SGID 位，别的位不动。本来就没有这两位：`Ok(None)`，什么都没动。
+    /// 路径和文件的规矩同 [`Hands::tighten`]。交出来的 [`Change`] 里记着改完那一刻文件的 ctime。
+    fn demote(&mut self, path: &str) -> Result<Option<Change>, FsFail>;
     /// 把一处改动改回去。路径上的得还是那个文件，权限位得还是改完之后的样子；不是的话不动它，说明为什么。
     /// 已经是改之前的样子了，算改回去了。
+    ///
+    /// 改回去的是特权位的话再多一道：文件的 ctime 得还是改完那一刻的（之后没有人动过它），加回去以后再看一眼真的加上了。
     fn restore(&mut self, change: &Change) -> Result<(), String>;
 }
 
@@ -116,6 +163,8 @@ pub struct Sandbox {
     pub dirs: BTreeSet<String>,
     /// 不让改权限位的文件：对它动手是 [`FsFail::Denied`]，改回去也不行。
     pub frozen: BTreeSet<String>,
+    /// 每个文件被动过几次，当它的 ctime 用。这里的动作每改一次加一；测试里要装作“有人动过”，自己加。
+    pub touched: BTreeMap<String, i64>,
     pub listeners: Option<Vec<Listener>>,
     pub procs: Option<Vec<Proc>>,
 }
@@ -240,33 +289,50 @@ impl Hands for Sandbox {
     }
 
     fn tighten(&mut self, path: &str) -> Result<Option<Change>, FsFail> {
-        let frozen = self.frozen.contains(path);
-        let Some((_, mode)) = self.files.get_mut(path) else {
-            return Err(if self.dirs.contains(&format!("{path}/")) { FsFail::NotFile } else { FsFail::NotFound });
-        };
-        let before = *mode & 0o7777;
-        if before & OTHERS_WRITE == 0 {
-            return Ok(None);
-        }
-        if frozen {
-            return Err(FsFail::Denied);
-        }
-        *mode = before & !OTHERS_WRITE;
-        Ok(Some(Change { path: path.to_string(), before, after: *mode, dev: 0, ino: 0 }))
+        self.drop_bits(path, Act::Tighten)
+    }
+
+    fn demote(&mut self, path: &str) -> Result<Option<Change>, FsFail> {
+        self.drop_bits(path, Act::Demote)
     }
 
     fn restore(&mut self, change: &Change) -> Result<(), String> {
         let frozen = self.frozen.contains(&change.path);
+        let touched = self.touched.get(&change.path).copied().unwrap_or(0);
         let Some((_, mode)) = self.files.get_mut(&change.path) else { return Err(format!("{} 不在了", change.path)) };
         match *mode & 0o7777 {
             now if now == change.before => Ok(()),
             now if now != change.after => Err(format!("{} 的权限位在修复之后又被改过（现在是 {now:o}），没有动它", change.path)),
             _ if frozen => Err(format!("{} 的权限位不让改", change.path)),
+            _ if change.act == Act::Demote && change.stamp != Some((touched, 0)) => Err(format!("{} 在修复之后被动过，不替它把 SUID、SGID 位加回去", change.path)),
             _ => {
                 *mode = change.before;
+                *self.touched.entry(change.path.clone()).or_default() += 1;
                 Ok(())
             }
         }
+    }
+}
+
+impl Sandbox {
+    fn drop_bits(&mut self, path: &str, act: Act) -> Result<Option<Change>, FsFail> {
+        let frozen = self.frozen.contains(path);
+        let Some((_, mode)) = self.files.get_mut(path) else {
+            return Err(if self.dirs.contains(&format!("{path}/")) { FsFail::NotFile } else { FsFail::NotFound });
+        };
+        let before = *mode & 0o7777;
+        if before & act.bits() == 0 {
+            return Ok(None);
+        }
+        if frozen {
+            return Err(FsFail::Denied);
+        }
+        *mode = before & !act.bits();
+        let after = *mode;
+        let touched = self.touched.entry(path.to_string()).or_default();
+        *touched += 1;
+        let stamp = (act == Act::Demote).then_some((*touched, 0));
+        Ok(Some(Change { act, path: path.to_string(), before, after, dev: 0, ino: 0, stamp }))
     }
 }
 
@@ -276,7 +342,7 @@ mod tests {
 
     #[test]
     fn a_change_is_one_line_and_reads_back_only_if_it_is_a_tightening() {
-        let c = Change { path: "/opt/app/conf".into(), before: 0o666, after: 0o664, dev: 2049, ino: 77 };
+        let c = Change { act: Act::Tighten, path: "/opt/app/conf".into(), before: 0o666, after: 0o664, dev: 2049, ino: 77, stamp: None };
         assert_eq!(c.token(), "tighten|666|664|2049|77|/opt/app/conf");
         assert_eq!(Change::parse(&c.token()), Some(c));
         for bad in [
@@ -293,10 +359,67 @@ mod tests {
             "tighten|666|664|x|2|/a",
             "tighten|666|664|1|2",
             "chmod|666|/a",
+            "tighten|666|664|1|2|5.000000007|/a", // 这种动作不带时间：多出来的那一段成了路径的一部分，不是写全了的路径
             "",
         ] {
             assert_eq!(Change::parse(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn a_demotion_reads_back_only_if_it_took_away_the_special_bits_and_nothing_else() {
+        let c = Change { act: Act::Demote, path: "/usr/local/bin/tool".into(), before: 0o4755, after: 0o755, dev: 2049, ino: 78, stamp: Some((1_798_000_000, 7)) };
+        assert_eq!(c.token(), "demote|4755|755|2049|78|1798000000.000000007|/usr/local/bin/tool");
+        assert_eq!(Change::parse(&c.token()), Some(c));
+        // 两位都有、只有 SGID：去掉的就是有的那几位。
+        for good in ["demote|6755|755|1|2|5.000000000|/a", "demote|2711|711|1|2|-5.999999999|/a", "demote|7777|1777|1|2|0.000000000|/a.b"] {
+            assert_eq!(Change::parse(good).map(|c| c.token()).as_deref(), Some(good));
+        }
+        for bad in [
+            "demote|755|755|1|2|5.000000000|/a",      // 本来就没有特权位
+            "demote|4755|4755|1|2|5.000000000|/a",    // 没有去掉
+            "demote|6755|4755|1|2|5.000000000|/a",    // 只去掉一半
+            "demote|4755|744|1|2|5.000000000|/a",     // 动了别的位
+            "demote|755|4755|1|2|5.000000000|/a",     // 反过来的：加上特权位
+            "demote|14755|10755|1|2|5.000000000|/a",  // 不止 12 位
+            "demote|4755|755|1|2|/a",                  // 没有时间
+            "demote|4755|755|1|2|5|/a",
+            "demote|4755|755|1|2|5.7|/a",              // 纳秒不是写满九位的
+            "demote|4755|755|1|2|5.1000000000|/a",
+            "demote|4755|755|1|2|5.-00000007|/a",
+            "demote|4755|755|1|2|+5.000000007|/a",
+            "demote|4755|755|1|2|5.000000007|a",
+            "demote|4755|755|1|2|5.000000007|/a/../b",
+            "tighten|4755|755|1|2|/a",                 // 动作和去掉的位对不上
+            "demote|666|664|1|2|5.000000007|/a",
+        ] {
+            assert_eq!(Change::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_sandbox_takes_special_bits_away_and_only_gives_them_back_to_an_untouched_file() {
+        let mut s = Sandbox::parse("mode /a 4755\nmode /b 0755\nmode /c 6711\nmode /d 2755\nfrozen /d\ndir /e/\n").unwrap();
+        let a = s.demote("/a").unwrap().unwrap();
+        assert_eq!((a.act, a.before, a.after, s.mode("/a")), (Act::Demote, 0o4755, 0o755, Ok(0o755)));
+        let c = s.demote("/c").unwrap().unwrap();
+        assert_eq!((c.before, c.after, s.mode("/c")), (0o6711, 0o711, Ok(0o711)));
+        // 本来就没有：不动，没有凭据。不让改的、目录、不在的：各是各的错。
+        assert_eq!((s.demote("/a"), s.demote("/b")), (Ok(None), Ok(None)));
+        assert_eq!((s.demote("/d"), s.demote("/e"), s.demote("/none")), (Err(FsFail::Denied), Err(FsFail::NotFile), Err(FsFail::NotFound)));
+        // 没有人动过：加回去。再来一次也不出错。
+        assert_eq!((s.restore(&a), s.mode("/a")), (Ok(()), Ok(0o4755)));
+        assert_eq!(s.restore(&a), Ok(()));
+        // 有人动过（权限位还是改完的样子，比如内容被换了）：不加回去。
+        *s.touched.get_mut("/c").unwrap() += 1;
+        assert!(s.restore(&c).unwrap_err().contains("被动过"));
+        assert_eq!(s.mode("/c"), Ok(0o711));
+        // 去掉“其他用户可写”的不看这个：加回去的不是特权位。
+        let mut s = Sandbox::parse("mode /w 0666\n").unwrap();
+        let w = s.tighten("/w").unwrap().unwrap();
+        assert_eq!((w.act, w.stamp), (Act::Tighten, None));
+        *s.touched.get_mut("/w").unwrap() += 1;
+        assert_eq!((s.restore(&w), s.mode("/w")), (Ok(()), Ok(0o666)));
     }
 
     #[test]

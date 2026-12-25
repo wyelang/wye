@@ -176,7 +176,10 @@ pub enum Value<'p> {
     Bool(bool),
     Str(Text<'p>),
     Finding(Finding<'p>),
-    Outcome(Outcome<'p>),
+    /// 修复的结论，和交给它的回执（哪几处改动，见 [`Value::Change`]）。
+    Outcome(Outcome<'p>, u32),
+    /// 回执：这一次执行里做了的第几处改动，一处一位。并起来的回执是几位。
+    Change(u32),
     FsError(FsFail),
     Listener(Rc<[Listener]>, usize),
     Proc(Rc<[Proc]>, usize),

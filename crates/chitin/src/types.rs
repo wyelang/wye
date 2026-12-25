@@ -8,6 +8,9 @@
 //!
 //! 数组：成员只能是数据，最多 [`MAX_ARRAY`] 个；里面有数组的值只能放在不可变的变量里（第三层算内存、认长度都靠这一条）；
 //! 下标只能用在变量上；下标越不越界是第三层的事。
+//!
+//! 回执和修复的结论要恰好用一次：它们只出现在修复的程序体里，不进元组、一串值、可变的变量，
+//! 模式里不能用 `_` 丢掉，`let … else` 对不上的那一边不能带着；每条路上恰好交代一次在 [`crate::once`] 里核对。
 
 use wye_core::cost::{MAX_INPUT, MAX_PARAMS};
 use wye_core::expand;
@@ -17,6 +20,7 @@ use wye_core::stdlib::{self, Func};
 use wye_core::ty::{Ty, MAX_TUPLE};
 
 use crate::cover::{self, covers};
+use crate::once;
 
 type R<T> = Result<T, String>;
 
@@ -80,6 +84,10 @@ pub fn check(p: &Program) -> R<()> {
     if p.body.ty != Ty::Never {
         want(&p.body.ty, &p.ret, "程序最后")?;
     }
+    // 修复：每份回执在每条路上恰好交代一次。类型都核对过了，它靠的就是这个。
+    if p.is_fix() {
+        once::check(p, main as usize)?;
+    }
     // 表里每个变量都恰好被声明了一次。
     if let Some(i) = cx.life.iter().position(|l| *l == Life::Unborn) {
         return Err(format!("变量 ${i} 在表里，程序里却没有声明它"));
@@ -97,12 +105,15 @@ fn well_formed(t: &Ty) -> R<()> {
         match t {
             Ty::Never => Err("值的类型里不能有 Never".into()),
             Ty::Tuple(items) if !(2..=MAX_TUPLE).contains(&items.len()) => Err(format!("元组有 {} 个成员", items.len())),
+            // 回执和结论只能一份一份地拿在变量里：放进元组、一串值里，就看不住“恰好用一次”了。
+            Ty::Tuple(items) if items.iter().any(Ty::once) => Err(format!("元组 {t} 里放着回执或者结论")),
+            Ty::Seq(item) if item.once() => Err(format!("一串值 {t} 里放着回执或者结论")),
             Ty::Tuple(items) => items.iter().try_for_each(parts),
             Ty::Option(t) | Ty::Seq(t) => parts(t),
             Ty::Array(item, max) if !item.is_data() || !(1..=MAX_ARRAY).contains(max) => Err(format!("数组 {t} 不成样子")),
             Ty::Array(item, _) => parts(item),
             Ty::Result(t, e) => parts(t).and_then(|()| parts(e)),
-            Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc => Ok(()),
+            Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc => Ok(()),
             // 泛型是写程序那一侧的事，到这里每个函数的类型都该是定了的。
             Ty::Param(_) => Err(format!("类型里还留着类型参数 {t}")),
         }
@@ -275,6 +286,10 @@ impl Cx<'_> {
         if l.mutable && !plain {
             return Err(format!("变量 ${id} 不能是可变的"));
         }
+        // 回执、结论拿到就不变；它们也只在修复的程序体里——恰好用一次只在那里核对。
+        if l.ty.once() && (l.mutable || !self.in_fix_body()) {
+            return Err(format!("变量 ${id} 里有回执或者结论，它只能是修复的程序体里不可变的变量"));
+        }
         // 数组造出来就不变，放它的变量也不能变：第三层拿变量当它的长度用，算内存时一个变量只算一份。
         if l.mutable && l.ty.has_array() {
             return Err(format!("变量 ${id} 里有数组，不能是可变的"));
@@ -282,6 +297,11 @@ impl Cx<'_> {
         self.life[id as usize] = Life::Live;
         self.live.push(id);
         Ok(())
+    }
+
+    /// 现在核对的是不是修复自己的程序体。回执和结论只能在这里。
+    fn in_fix_body(&self) -> bool {
+        self.program.is_fix() && self.unit == self.program.funcs.len()
     }
 
     fn local(&self, id: LocalId) -> R<&wye_core::ir::Local> {
@@ -324,6 +344,10 @@ impl Cx<'_> {
                     want(&b.ty, &Ty::Never, "let 的 else ")?;
                 }
                 self.pat(pat, &init.ty, true, false)?;
+                // 对不上的时候走 else，那里拿不到这个值：它里面不能带着回执。
+                if else_.is_some() && !once::complement_clean(pat, &init.ty) {
+                    return Err("let … else 对不上的那一边可能带着回执".into());
+                }
                 match else_ {
                     None => self.covered(&[pat], &init.ty),
                     Some(_) => Ok(()),
@@ -385,6 +409,9 @@ impl Cx<'_> {
     fn expr(&mut self, e: &Expr) -> R<()> {
         let ty = self.kind(e)?;
         want(&e.ty, &ty, "表达式上写的类型不对：")?;
+        if ty.once() && !self.in_fix_body() {
+            return Err(format!("{ty} 只能出现在修复的程序体里"));
+        }
         if ty == Ty::Never {
             Ok(())
         } else {
@@ -577,6 +604,7 @@ impl Cx<'_> {
     fn pat(&mut self, p: &Pat, ty: &Ty, plain: bool, in_or: bool) -> R<()> {
         let mismatch = || Err(format!("模式对不上 {ty}"));
         match p {
+            Pat::Wild if ty.once() => Err(format!("模式里用 `_` 丢掉了一个 {ty}")),
             Pat::Wild => Ok(()),
             Pat::Bind(_) if in_or => Err("“多选一”的模式里不能取变量".into()),
             Pat::Bind(id) => self.declare(*id, ty, plain),

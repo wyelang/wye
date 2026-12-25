@@ -1,4 +1,4 @@
-// 期望 12:32 结论的说明只能直接写成字符串，这里是变量 `text`
+// 期望 12:51 结论的说明只能直接写成字符串，这里是变量 `text`
 fix t() -> Outcome
     reads "/etc/shadow"
     tightens "/etc/a"
@@ -9,7 +9,8 @@ fix t() -> Outcome
         return Outcome::failed("读不了");
     };
     match fs::tighten("/etc/a") {
-        Ok(_) => Outcome::done(text),
+        Ok(Some(change)) => Outcome::done(change, text),
+        Ok(None) => Outcome::nothing("不用改"),
         Err(_) => Outcome::failed("改不了"),
     }
 }

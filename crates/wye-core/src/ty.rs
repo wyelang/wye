@@ -1,7 +1,10 @@
 //! 类型。阶段一的类型是一个封闭的集合，程序里不能自己定义。
 //!
-//! 这些都是“纯数据”：可以随便复制，没有哪一种需要“恰好用一次”。
-//! 句柄、凭据这类只能用一次的东西阶段一没有，线性类型和它们一起在阶段二加进来。
+//! 除了两种，都是“纯数据”：可以随便复制，用几次都行。
+//!
+//! 那两种是回执（[`Ty::Change`]）和修复的结论（[`Ty::Outcome`]）：修复每做一处改动拿到一份回执，
+//! 回执在每条路上都要**恰好交代一次**——交给结论（改动留下，或者改回去），或者并进另一份回执；
+//! 不能丢、不能用两次。结论里装着回执，所以它也一样：算出来就得交出去。见 [`Ty::once`]。
 
 use std::fmt;
 
@@ -28,8 +31,10 @@ pub enum Ty {
     Never,
     /// 检查的结论。
     Finding,
-    /// 修复的结论：做了、不用做、没做成。
+    /// 修复的结论：做了、不用做、没做成。它带着交给它的回执，所以也要恰好用一次。
     Outcome,
+    /// 回执：修复做了的一处改动（可以是并在一起的几处）。只有动手的函数交得出来，只有修复的程序体里有。
+    Change,
     /// 读文件、看文件属性时可能出的错。
     FsError,
     /// 监听端口表里的一项。
@@ -80,7 +85,7 @@ impl Ty {
                 Ty::Option(t) | Ty::Seq(t) | Ty::Array(t, _) => walk(t, depth + 1, left),
                 Ty::Result(t, e) => walk(t, depth + 1, left) && walk(e, depth + 1, left),
                 Ty::Tuple(items) => items.iter().all(|t| walk(t, depth + 1, left)),
-                Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => true,
+                Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => true,
             }
         }
         let mut left = MAX_TY_NODES;
@@ -96,7 +101,21 @@ impl Ty {
             Ty::Option(t) => t.is_data(),
             Ty::Result(t, e) => t.is_data() && e.is_data(),
             Ty::Tuple(items) => items.iter().all(Ty::is_data),
-            Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Seq(_) | Ty::Array(..) | Ty::Param(_) => false,
+            Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Seq(_) | Ty::Array(..) | Ty::Param(_) => false,
+        }
+    }
+
+    /// 这种值是不是要恰好用一次：回执、修复的结论，和里面装着它们的 `Option`、`Result`。
+    ///
+    /// 这样的值不是数据：进不了函数、数组、元组，放它的变量不可变，模式里不能用 `_` 把它丢掉。
+    /// 每条路上它恰好交代一次，由类型那一层顺着程序的每条路核对（前端和几丁各一份）。
+    pub fn once(&self) -> bool {
+        match self {
+            Ty::Change | Ty::Outcome => true,
+            Ty::Option(t) | Ty::Seq(t) | Ty::Array(t, _) => t.once(),
+            Ty::Result(t, e) => t.once() || e.once(),
+            Ty::Tuple(items) => items.iter().any(Ty::once),
+            Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => false,
         }
     }
 
@@ -107,7 +126,7 @@ impl Ty {
             Ty::Option(t) | Ty::Seq(t) => t.has_array(),
             Ty::Result(t, e) => t.has_array() || e.has_array(),
             Ty::Tuple(items) => items.iter().any(Ty::has_array),
-            Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => false,
+            Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => false,
         }
     }
 
@@ -118,7 +137,7 @@ impl Ty {
             Ty::Option(t) | Ty::Seq(t) | Ty::Array(t, _) => t.has_param(),
             Ty::Result(t, e) => t.has_param() || e.has_param(),
             Ty::Tuple(items) => items.iter().any(Ty::has_param),
-            Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc => false,
+            Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc => false,
         }
     }
 
@@ -129,7 +148,7 @@ impl Ty {
             Ty::Option(t) | Ty::Seq(t) | Ty::Array(t, _) => t.has_text(),
             Ty::Result(t, e) => t.has_text() || e.has_text(),
             Ty::Tuple(items) => items.iter().any(Ty::has_text),
-            Ty::Int | Ty::Bool | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => false,
+            Ty::Int | Ty::Bool | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => false,
         }
     }
 
@@ -143,6 +162,7 @@ impl Ty {
             Ty::Never => "Never",
             Ty::Finding => "Finding",
             Ty::Outcome => "Outcome",
+            Ty::Change => "Change",
             Ty::FsError => "FsError",
             Ty::Listener => "Listener",
             Ty::Proc => "Proc",
@@ -199,6 +219,17 @@ mod tests {
         assert!(Ty::option(parts.clone()).has_array() && Ty::Tuple(vec![Ty::Int, parts.clone()]).has_array());
         assert!(!Ty::option(Ty::Tuple(vec![Ty::Str, Ty::Int])).has_array());
         assert!(!Ty::array(Ty::Int, 3).has_text() && parts.fits());
+    }
+
+    #[test]
+    fn receipts_and_outcomes_are_used_once_wherever_they_hide() {
+        assert!(Ty::Change.once() && Ty::Outcome.once() && !Ty::Finding.once());
+        let handed = Ty::result(Ty::option(Ty::Change), Ty::FsError);
+        assert!(handed.once() && handed.fits() && !handed.is_data() && !handed.has_text() && !handed.has_array());
+        assert_eq!(handed.to_string(), "Result<Option<Change>, FsError>");
+        assert!(!Ty::result(Ty::option(Ty::Int), Ty::FsError).once() && !Ty::Tuple(vec![Ty::Str, Ty::Int]).once());
+        // 不是数据：函数收不了、交不出，数组里放不了。
+        assert!(!Ty::Change.is_data() && !Ty::option(Ty::Change).is_data() && !Ty::Outcome.is_data());
     }
 
     #[test]

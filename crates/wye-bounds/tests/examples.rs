@@ -274,23 +274,25 @@ fn group(n: u64) -> String {
     out
 }
 
-/// `examples/fixes/` 里的两项修复。最坏步数是对着价目表用手算的：
+/// `examples/fixes/` 里的三项修复。最坏步数是对着价目表用手算的：
 ///
-/// - `account_files…`：两句 `let … else`，各是语句 1、调用 1、路径 1、碰系统 64、模式 2、else 里 4（语句、return、调用、说明），
-///   一共 73 × 2；最后的 `if`：if 1、`||` 1、两个变量 2、两支里贵的那一支 3（else 那个块是一个节点，里面调用 1、说明 1）。146 + 7 = 153。
+/// - `account_files…`：第一句 `let … else`：语句 1、调用 1、路径 1、碰系统 64、模式 2、else 里 4（语句、return、调用、说明），共 73；
+///   最后的 match：match 1、调用 1、路径 1、碰系统 64，三支的模式 3、2、2，最贵的一支是第一支：里面的 match 1、变量 1、
+///   两支的模式 2、1、贵的那一支 5（done、with、两个变量、说明），共 10。73 + 67 + 7 + 10 = 157。
 /// - `crontab…`：第一句 `let`：语句 1、match 1、调用 1、路径 1、碰系统 64、三支的模式各 2、最贵的一支 3（return、调用、说明）、`let` 的模式 1，共 78；
-///   `if`：语句 1、if 1、条件 5 个节点、里面那句 4，共 11；最后的 match：67、模式 6、一支 2，共 75。78 + 11 + 75 = 164。
+///   `if`：语句 1、if 1、条件 5 个节点、里面那句 4，共 11；最后的 match：67、模式 3、2、2、最贵的一支 3（调用、回执、说明），共 77。78 + 11 + 77 = 166。
+/// - `pkexec…`：和 `crontab…` 一个样子，166。
 #[test]
 fn the_fixes_have_a_worst_case_and_this_card() {
     let policy = sample_policy();
     let read = |name: &str| std::fs::read_to_string(dir().join("fixes").join(name)).unwrap();
-    for (name, steps, budget) in [("account_files_world_writable.wye", 153, 300), ("crontab_world_writable.wye", 164, 200)] {
+    for (name, steps, budget) in [("account_files_world_writable.wye", 157, 300), ("crontab_world_writable.wye", 166, 200), ("pkexec_setuid.wye", 166, 200)] {
         let (program, _, bounds) = check_source(&read(name), Some(&policy)).unwrap_or_else(|d| panic!("{name}: {}", d.msg));
         assert!(program.is_fix() && program.proofs.is_empty(), "{name}");
         assert_eq!((bounds.steps(), bounds.bytes(), bounds.budget_steps(), bounds.budget_bytes()), (steps, 0, budget, None), "{name}");
         assert_eq!(measure(&program), Ok(Measured { steps, bytes: 0 }), "{name}");
     }
-    assert_eq!(std::fs::read_dir(dir().join("fixes")).unwrap().count(), 2);
+    assert_eq!(std::fs::read_dir(dir().join("fixes")).unwrap().count(), 3);
     let (_, card, bounds) = check_source(&read("crontab_world_writable.wye"), None).unwrap();
     let want = "\
 修复 crontab_world_writable
@@ -304,8 +306,11 @@ fn the_fixes_have_a_worst_case_and_this_card() {
 做不了的事
   别的文件一律不看、不改；不能改内容、不能删东西、不能放宽权限、不能联网、不能执行命令
 
+改动怎么交代（已核对：动作交出的每份回执，在每条路上恰好交代一次）
+  给出“改了”“没改成，改回去了”的时候手里一定有回执，这一次拿到的回执都在里面；给出“不用改”“没改成”的时候一份回执都没有拿到过
+
 怎么撤回（执行它的程序守的规矩，不是这里核对的）
-  动手之前记下原样。只有给出“改了”，改动才留下，同时交出撤回的凭据；给出别的结论或者中途停下，已经做的都改回去
+  真的改了才交出回执，动手之前记下原样。给出“改了”，这一次的改动都留下，各交出一份撤回的凭据；给出别的结论、中途停下，已经做的都照原样改回去
 
 会给出的结论（已核对：只有这 5 种；读到的内容不会出现在结论里）
   改了：/etc/crontab 不再让其他用户写
@@ -315,16 +320,27 @@ fn the_fixes_have_a_worst_case_and_this_card() {
   没改成：改不了 /etc/crontab 的权限
 
 上限（已核对：最坏情况也不会超过）
-  步数：最坏 164 步，预算 200 步
+  步数：最坏 166 步，预算 200 步
   内存：不读文件
   一定终止：循环都有上界；不会除以零，算术不会溢出
 ";
     assert_eq!(wye_bounds::card(&card, &bounds), want);
-    assert_eq!(wye_bounds::line(&card, &bounds), "修复；会去掉 /etc/crontab 的“其他用户可写”；看属性 /etc/crontab；5 种结论；最坏 164 步（预算 200）；不读文件；一定终止");
-    // 政策不让改的，四层都过了也不行。
+    assert_eq!(wye_bounds::line(&card, &bounds), "修复；会去掉 /etc/crontab 的“其他用户可写”；看属性 /etc/crontab；5 种结论；最坏 166 步（预算 200）；不读文件；一定终止");
+    // 第二种动作的卡片上说的是另一句话；两处改动的那一项有“改回去了”这种结论，排在最后。
+    let (_, card, bounds) = check_source(&read("pkexec_setuid.wye"), None).unwrap();
+    assert!(wye_bounds::card(&card, &bounds).contains("会改的东西（已核对：程序能做的动作就是这些，每一样最多做一次）\n  去掉 SUID、SGID 位：/usr/bin/pkexec\n"));
+    assert_eq!(wye_bounds::line(&card, &bounds), "修复；会去掉 /usr/bin/pkexec 的 SUID、SGID 位；看属性 /usr/bin/pkexec；5 种结论；最坏 166 步（预算 200）；不读文件；一定终止");
+    let (_, card, bounds) = check_source(&read("account_files_world_writable.wye"), None).unwrap();
+    assert!(wye_bounds::card(&card, &bounds).contains(
+        "会给出的结论（已核对：只有这 7 种；读到的内容不会出现在结论里）\n  改了：/etc/passwd 和 /etc/group 不再让其他用户写\n  改了：/etc/group 不再让其他用户写\n  改了：/etc/passwd 不再让其他用户写\n  不用改：/etc/passwd 和 /etc/group 本来就不让其他用户写\n  没改成：改不了 /etc/passwd 的权限\n  没改成：改不了 /etc/group 的权限\n  没改成，改回去了：改不了 /etc/group 的权限，/etc/passwd 的改动改回去了\n"
+    ));
+    // 政策不让改的，四层都过了也不行。能收紧权限的地方，不等于能去掉 SUID、SGID 位。
     let elsewhere = read("crontab_world_writable.wye").replace("/etc/crontab", "/boot/crontab");
     assert!(check_source(&elsewhere, None).is_ok());
     assert!(check_source(&elsewhere, Some(&policy)).unwrap_err().msg.contains("不允许"));
+    let elsewhere = read("pkexec_setuid.wye").replace("/usr/bin/pkexec", "/etc/pkexec");
+    assert!(check_source(&elsewhere, None).is_ok());
+    assert!(check_source(&elsewhere, Some(&policy)).unwrap_err().msg.contains("示例的政策不允许去掉 \"/etc/pkexec\" 的 SUID、SGID 位"));
 }
 
 /// 在核心表示上把预算改小一点、或者把 total 去掉，都过不了。

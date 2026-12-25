@@ -79,6 +79,9 @@ fn contract(c: &Contract) -> S {
     if !c.tightens.is_empty() {
         items.push(S::list("tightens", c.tightens.iter().map(|g| S::quoted(&g.path))));
     }
+    if !c.demotes.is_empty() {
+        items.push(S::list("demotes", c.demotes.iter().map(|g| S::quoted(&g.path))));
+    }
     if c.ports.is_some() || c.procs.is_some() {
         items.push(S::list("sees", c.ports.map(|_| S::atom("ports")).into_iter().chain(c.procs.map(|_| S::atom("procs")))));
     }

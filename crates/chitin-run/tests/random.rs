@@ -17,8 +17,10 @@
 
 use chitin::Layer;
 use chitin::Admitted;
-use chitin_run::{call_on_this_stack, call_with_on_this_stack, fix_on_this_stack, run_on_this_stack, undo, Datum, Finding, Listener, Outcome, Proc, Sandbox, Stop, OTHERS_WRITE};
-use wye_core::ir::{Limit, Program, Proof, What};
+use chitin_run::{call_on_this_stack, call_with_on_this_stack, fix_on_this_stack, run_on_this_stack, undo, Datum, Finding, Listener, Outcome, Proc, Sandbox, Stop};
+use wye_core::ir::{Block, Expr, ExprKind, Iter, Limit, Program, Proof, Stmt, What};
+use wye_core::stdlib::Func;
+use wye_core::ty::Ty;
 use wye_core::pack;
 
 mod gen;
@@ -108,8 +110,14 @@ struct Tally {
     done: u32,
     nothing: u32,
     failed: u32,
+    reverted: u32,
     kept: u32,
     undone: u32,
+    /// 去掉 SUID、SGID 位的改动留下了几处；一次留下两处以上的有几次。
+    demoted: u32,
+    several: u32,
+    /// 把回执的交代改坏了几回（两边都拒了）。
+    unsettled: u32,
 }
 
 /// 跑完一次的样子：两种程序都能比。
@@ -146,17 +154,22 @@ fn go(admitted: &Admitted, system: &Sandbox, rng: &mut Rng, tally: &mut Tally, s
     let fixed = fix_on_this_stack(admitted, &mut hands);
     tally.fix_runs += 1;
     assert!(fixed.stuck.is_empty(), "改不回去：{:?}\n{}", fixed.stuck, shown());
-    let allowed: Vec<&str> = admitted.program().contract.tightens.iter().map(|g| g.path.as_str()).collect();
+    let contract = &admitted.program().contract;
     if let Ok(Outcome::Done(_)) = fixed.outcome {
         tally.done += 1;
-        tally.kept += u32::from(!fixed.kept.is_empty());
+        // 说“改了”，就真的有改动留下：这句话是拿着回执才说得出来的。
+        assert!(!fixed.kept.is_empty(), "说改了，却什么都没留下\n{}", shown());
+        tally.kept += 1;
+        tally.several += u32::from(fixed.kept.len() > 1);
         assert_eq!(fixed.undone, 0, "{}", shown());
-        // 留下的每一处：契约里写的文件，各最多一处，只少了那一位。
+        // 留下的每一处：契约里写的文件、写的那一种动作，各最多一处，只少了那几位。
         let mut expect = before.clone();
         for (n, change) in fixed.kept.iter().enumerate() {
-            assert!(allowed.contains(&change.path.as_str()) && !hands.frozen.contains(&change.path), "{change:?}\n{}", shown());
+            let allowed = if change.act == chitin_run::Act::Demote { &contract.demotes } else { &contract.tightens };
+            tally.demoted += u32::from(change.act == chitin_run::Act::Demote);
+            assert!(allowed.iter().any(|g| g.path == change.path) && !hands.frozen.contains(&change.path), "{change:?}\n{}", shown());
             assert!(fixed.kept[..n].iter().all(|c| c.path != change.path), "同一个文件改了两回\n{}", shown());
-            assert!(change.before & OTHERS_WRITE != 0 && change.after == change.before & !OTHERS_WRITE, "{change:?}\n{}", shown());
+            assert!(change.before & change.act.bits() != 0 && change.after == change.before & !change.act.bits(), "{change:?}\n{}", shown());
             let file = expect.get_mut(&change.path).unwrap();
             assert_eq!(file.1, change.before, "{}", shown());
             file.1 = change.after;
@@ -169,8 +182,20 @@ fn go(admitted: &Admitted, system: &Sandbox, rng: &mut Rng, tally: &mut Tally, s
         assert!(undo(&mut hands, &tokens).is_empty(), "{}", shown());
     } else {
         match &fixed.outcome {
-            Ok(Outcome::Nothing(_)) => tally.nothing += 1,
-            Ok(Outcome::Failed(_)) => tally.failed += 1,
+            // 说“不用改”“没改成”，就真的一处都没动过：手里有回执的时候说不出这两句话。
+            Ok(Outcome::Nothing(_)) => {
+                tally.nothing += 1;
+                assert_eq!(fixed.undone, 0, "说不用改，却动过手\n{}", shown());
+            }
+            Ok(Outcome::Failed(_)) => {
+                tally.failed += 1;
+                assert_eq!(fixed.undone, 0, "说没改成，却动过手\n{}", shown());
+            }
+            // 说“改回去了”，就真的动过手、也真的改回去了。
+            Ok(Outcome::Reverted(_)) => {
+                tally.reverted += 1;
+                assert!(fixed.undone > 0, "说改回去了，却没有动过手\n{}", shown());
+            }
             _ => {}
         }
         tally.undone += u32::from(fixed.undone > 0);
@@ -282,6 +307,116 @@ fn tampered(program: &Program, seed: u64, tally: &mut Tally, text: &str) {
     }
 }
 
+/// 走遍程序体里的每个表达式，可以改。
+fn each_expr(b: &mut Block, f: &mut dyn FnMut(&mut Expr)) {
+    fn expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
+        f(e);
+        match &mut e.kind {
+            ExprKind::Call(_, items) | ExprKind::Invoke(_, items) | ExprKind::Make(_, items) | ExprKind::Tuple(items) | ExprKind::Array(items) => items.iter_mut().for_each(|i| expr(i, f)),
+            ExprKind::Field(inner, _) | ExprKind::Unary(_, inner) | ExprKind::Return(inner) | ExprKind::Index(_, inner) => expr(inner, f),
+            ExprKind::Binary(_, a, b) => {
+                expr(a, f);
+                expr(b, f);
+            }
+            ExprKind::Block(b) => each_expr(b, f),
+            ExprKind::If(cond, then, other) => {
+                expr(cond, f);
+                each_expr(then, f);
+                other.iter_mut().for_each(|e| expr(e, f));
+            }
+            ExprKind::Match(subject, arms) => {
+                expr(subject, f);
+                for arm in arms {
+                    arm.guard.iter_mut().for_each(|g| expr(g, f));
+                    expr(&mut arm.body, f);
+                }
+            }
+            ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Local(_) | ExprKind::Break | ExprKind::Continue => {}
+        }
+    }
+    for s in &mut b.stmts {
+        match s {
+            Stmt::Let { init, else_, .. } => {
+                expr(init, f);
+                else_.iter_mut().for_each(|b| each_expr(b, f));
+            }
+            Stmt::For { iter, body, .. } => {
+                match iter {
+                    Iter::Range(lo, hi) => {
+                        expr(lo, f);
+                        expr(hi, f);
+                    }
+                    Iter::Each(e) => expr(e, f),
+                }
+                each_expr(body, f);
+            }
+            Stmt::Assign { value, .. } => expr(value, f),
+            Stmt::Expr(e) => expr(e, f),
+        }
+    }
+    b.tail.iter_mut().for_each(|e| expr(e, f));
+}
+
+/// 把一项放行了的修复里回执的交代改坏一处：改了却说不用改、说没改成；同一份回执交代两次；两份并成一份的地方少并一份。
+/// 类型都还对得上，坏的只有“恰好交代一次”。前端的那一份和几丁的那一份都要拒——这条规矩两边各写了一遍。
+fn unsettled(program: &Program, seed: u64, tally: &mut Tally, text: &str) {
+    let mut rng = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d) | 1);
+    let at = Default::default();
+    let spans = vec![Default::default(); program.locals.len()];
+    assert!(wye_types::once::check(&program.body, &program.locals, &spans).is_ok(), "{text}");
+    // 有几处可以改。
+    let count = |p: &Program| {
+        let (mut says, mut joins) = (0, 0);
+        each_expr(&mut p.body.clone(), &mut |e| match &e.kind {
+            ExprKind::Call(Func::OutcomeDone | Func::OutcomeReverted, _) => says += 1,
+            ExprKind::Call(Func::ChangeWith, _) => joins += 1,
+            _ => {}
+        });
+        (says, joins)
+    };
+    let (says, joins) = count(program);
+    for _ in 0..3 {
+        let kind = rng.below(if joins > 0 { 4 } else { 3 });
+        let target = rng.below(if kind == 3 { joins } else { says }.max(1));
+        let (mut changed, mut seen, mut hit) = (program.clone(), 0, false);
+        each_expr(&mut changed.body, &mut |e| {
+            let here = match (&e.kind, kind) {
+                (ExprKind::Call(Func::OutcomeDone | Func::OutcomeReverted, _), 0..=2) | (ExprKind::Call(Func::ChangeWith, _), 3) => {
+                    seen += 1;
+                    seen - 1 == target && !hit
+                }
+                _ => false,
+            };
+            if !here {
+                return;
+            }
+            hit = true;
+            let ExprKind::Call(f, args) = &mut e.kind else { unreachable!() };
+            match kind {
+                // 改了却说不用改、说没改成。
+                0 | 1 => {
+                    *f = if kind == 0 { Func::OutcomeNothing } else { Func::OutcomeFailed };
+                    args.remove(0);
+                }
+                // 同一份回执交代两次。
+                2 => args[0] = Expr { ty: Ty::Change, at, kind: ExprKind::Call(Func::ChangeWith, vec![args[0].clone(), args[0].clone()]) },
+                // 少并一份。
+                _ => {
+                    let kept = args.remove(rng.below(2));
+                    *e = kept;
+                }
+            }
+        });
+        if !hit {
+            continue;
+        }
+        tally.unsettled += 1;
+        assert!(wye_types::once::check(&changed.body, &changed.locals, &spans).is_err(), "回执的交代改坏了，前端没有拦住（第 {kind} 种，第 {target} 处）\n{text}");
+        let refusal = chitin::check_on_this_stack(changed).expect_err(text);
+        assert_eq!(refusal.layer, Layer::Types, "{refusal}\n{text}");
+    }
+}
+
 fn round(seed: u64, tally: &mut Tally) {
     let text = Gen::program(seed);
     let mut program = match wye_types::check_source(&text) {
@@ -331,13 +466,16 @@ fn round(seed: u64, tally: &mut Tally) {
     tally.with_relations += u32::from(related);
     tally.with_arrays += u32::from(arrays);
     tally.with_index_proofs += u32::from(program.proofs.iter().any(|p| p.what == What::Index));
-    // 修复是版本 5 的包；别的里面，用了数组的是版本 4，没用的还是原来的版本。
+    // 修复是版本 6 的包；别的里面，用了数组的是版本 4，没用的还是原来的版本。
     let fix = program.is_fix();
     assert_eq!(text.starts_with("fix ") || text.contains(" fix t()"), fix, "{text}");
-    assert_eq!(package.get(4) == Some(&5), fix, "{text}");
+    assert_eq!(package.get(4) == Some(&6), fix, "{text}");
     assert!(fix || (package.get(4) == Some(&4)) == arrays, "{text}");
-    assert!(admitted.program().is_fix() == fix && admitted.program().contract.tightens.len() == program.contract.tightens.len(), "{text}");
+    assert!(admitted.program().is_fix() == fix && admitted.program().contract.acts().count() == program.contract.acts().count(), "{text}");
     tally.fixes += u32::from(fix);
+    if fix {
+        unsettled(&program, seed, tally, &text);
+    }
     if !program.proofs.is_empty() {
         tampered(&program, seed, tally, &text);
     }
@@ -674,7 +812,7 @@ fn front_end_chitin_and_the_real_run_agree() {
     println!("带契约的函数：放行的里面 {} 个有，拒绝的里面 {} 个有", sum(|t| t.with_contracts), sum(|t| t.refused_with_contracts));
     println!("靠关系算出来的：放行的里面 {} 个带着理由（{} 个的契约里写了关系），拒绝的里面 {} 个带着理由（{} 个的契约里写了关系）", sum(|t| t.with_proofs), sum(|t| t.with_relations), sum(|t| t.refused_with_proofs), sum(|t| t.refused_with_relations));
     println!("数组：放行的里面 {} 个用了（{} 个的下标靠理由才过），拒绝的里面 {} 个用了", sum(|t| t.with_arrays), sum(|t| t.with_index_proofs), sum(|t| t.refused_with_arrays));
-    println!("修复：放行的里面 {} 个是；执行 {} 次：改了 {}（{} 次真的留下了改动），不用改 {}，没改成 {}；做了又改回去 {} 次", sum(|t| t.fixes), sum(|t| t.fix_runs), sum(|t| t.done), sum(|t| t.kept), sum(|t| t.nothing), sum(|t| t.failed), sum(|t| t.undone));
+    println!("修复：放行的里面 {} 个是；执行 {} 次：改了 {}（{} 次留下两处以上，去掉 SUID、SGID 位的留下 {} 处），不用改 {}，没改成 {}，改回去了 {}；做了又改回去 {} 次；把回执的交代改坏 {} 回，两边都拒", sum(|t| t.fixes), sum(|t| t.fix_runs), sum(|t| t.done), sum(|t| t.several), sum(|t| t.demoted), sum(|t| t.nothing), sum(|t| t.failed), sum(|t| t.reverted), sum(|t| t.undone), sum(|t| t.unsettled));
     println!("把理由改坏 {} 回：两边都拒 {} 回，两边都还放行 {} 回", sum(|t| t.tampered), sum(|t| t.tampered_refused), sum(|t| t.tampered_still_fine));
     println!("放行 {admitted}（其中 {} 个带函数，{} 个太长没跑），拒绝 {refused}，造坏了 {}；执行 {} 次：没发现 {}，命中 {}，查不了 {}；正好花到上界 {} 次，最接近的到了 {:.1}%", sum(|t| t.with_functions), sum(|t| t.too_long), sum(|t| t.discarded), sum(|t| t.runs), sum(|t| t.pass), sum(|t| t.hit), sum(|t| t.skipped), sum(|t| t.exact), closest * 100.0);
     // 造出来的程序不能一边倒，不然等于没测。
@@ -684,6 +822,7 @@ fn front_end_chitin_and_the_real_run_agree() {
     assert!(sum(|t| t.with_proofs) as u64 * 30 > count && sum(|t| t.with_relations) as u64 * 60 > count, "带理由的太少");
     assert!(sum(|t| t.with_arrays) as u64 * 20 > count && sum(|t| t.refused_with_arrays) as u64 * 50 > count && sum(|t| t.with_index_proofs) as u64 * 300 > count, "用数组的太少");
     assert!(sum(|t| t.tampered_refused) > 0 && sum(|t| t.tampered_still_fine) > 0, "改坏的理由没有测到两头");
-    assert!(sum(|t| t.fixes) as u64 * 40 > count && sum(|t| t.kept) > 0 && sum(|t| t.nothing) > 0 && sum(|t| t.failed) > 0 && sum(|t| t.undone) > 0, "修复没有测到各种结局");
+    assert!(sum(|t| t.fixes) as u64 * 40 > count && sum(|t| t.kept) > 0 && sum(|t| t.nothing) > 0 && sum(|t| t.failed) > 0 && sum(|t| t.reverted) > 0 && sum(|t| t.undone) > 0, "修复没有测到各种结局");
+    assert!(sum(|t| t.several) > 0 && sum(|t| t.demoted) > 0 && sum(|t| t.unsettled) > 0, "修复没有测到两种动作、两处改动、改坏的交代");
     assert!(sum(|t| t.pass) > 0 && sum(|t| t.hit) > 0 && sum(|t| t.skipped) > 0 && sum(|t| t.exact) > 0);
 }

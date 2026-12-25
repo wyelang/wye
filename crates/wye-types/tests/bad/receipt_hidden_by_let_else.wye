@@ -1,0 +1,11 @@
+// 期望 7:9 这个模式对不上的时候，值里可能带着回执，else 里却拿不到它
+fix t() -> Outcome
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    let Ok(None) = fs::tighten("/etc/a") else {
+        return Outcome::failed("改了，或者改不了");
+    };
+    Outcome::nothing("不用改")
+}

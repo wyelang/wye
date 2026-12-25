@@ -69,18 +69,39 @@ fn a_fix_runs_only_under_fix() {
     // 给人看的时候印出凭据，一行一份。
     let (_, out, _) = chitin(&["fix", "--sandbox", &open, &fix]);
     assert!(out.starts_with("改了：/etc/crontab 不再让其他用户写\n  留下 1 处改动。要改回去，把下面的凭据给 chitin undo：\n    tighten|666|664|0|0|/etc/crontab\n"), "{out}");
-    // 第二个动作做不成：第一个改回去，说一声。
+    // 第二个动作做不成：第一个改回去，说一声。这是另一种结论（手里有回执，说的是“改回去了”），退出码和没改成一样。
     let both = scratch("cli-fix-both.wyep", &fix_package("account_files_world_writable"));
     let half = scratch("cli-fix-half.facts", b"mode /etc/passwd 0666\n");
     let (code, out, _) = chitin(&["fix", "--sandbox", &half, &both]);
-    assert!(code == 3 && out.contains("没改成：") && out.contains("做了的 1 处改动已经改回去了"), "{out}");
-    assert!(chitin(&["fix", "--json", "--sandbox", &half, &both]).1.contains("\"verdict\":\"failed\"") );
+    assert!(code == 3 && out.starts_with("没改成，改回去了：改不了 /etc/group 的权限，/etc/passwd 的改动改回去了\n  做了的 1 处改动已经改回去了\n"), "{out}");
+    let (code, out, _) = chitin(&["fix", "--json", "--sandbox", &half, &both]);
+    assert!(code == 3 && out.contains("\"verdict\":\"reverted\"") && out.contains("\"kept\":[],\"undone\":1,\"stuck\":[]"), "{out}");
+    // 两处都改了：两份凭据，照动手的先后。
+    let open2 = scratch("cli-fix-both.facts", b"mode /etc/passwd 0666\nmode /etc/group 0662\n");
+    let (code, out, _) = chitin(&["fix", "--json", "--sandbox", &open2, &both]);
+    assert!(code == 0 && out.contains("\"verdict\":\"done\"") && out.contains("\"kept\":[\"tighten|666|664|0|0|/etc/passwd\",\"tighten|662|660|0|0|/etc/group\"],\"undone\":0"), "{out}");
+    // 第二种动作：凭据里多一段，是改完那一刻文件的状态改变时间（摆出来的环境里是“被动过几次”）。
+    let su = scratch("cli-fix-su.wyep", &fix_package("pkexec_setuid"));
+    let (code, out, _) = chitin(&["check", &su]);
+    assert!(code == 0 && out.contains("会去掉 SUID、SGID 位 /usr/bin/pkexec"), "{out}");
+    for (facts, code, word, kept) in [
+        ("mode /usr/bin/pkexec 4755", 0, "done", "\"kept\":[\"demote|4755|755|0|0|1.000000000|/usr/bin/pkexec\"],\"undone\":0,\"stuck\":[]"),
+        ("mode /usr/bin/pkexec 6755", 0, "done", "\"kept\":[\"demote|6755|755|0|0|1.000000000|/usr/bin/pkexec\"],\"undone\":0,\"stuck\":[]"),
+        ("mode /usr/bin/pkexec 0755", 0, "nothing", "\"kept\":[],\"undone\":0,\"stuck\":[]"),
+        ("# 没有装", 0, "nothing", "\"kept\":[],\"undone\":0,\"stuck\":[]"),
+        ("mode /usr/bin/pkexec 4755\nfrozen /usr/bin/pkexec", 3, "failed", "\"kept\":[],\"undone\":0,\"stuck\":[]"),
+    ] {
+        let facts = scratch(&format!("cli-fix-su-{word}-{}.facts", facts.len()), facts.as_bytes());
+        let (got, out, err) = chitin(&["fix", "--json", "--sandbox", &facts, &su]);
+        assert_eq!(got, code, "{out}{err}");
+        assert!(out.lines().count() == 1 && out.contains(&format!("\"admitted\":true,\"fix\":\"pkexec_setuid\",\"verdict\":\"{word}\"")) && out.contains(kept), "{out}");
+    }
     // 坏的程序包照样是 4；凭据不像凭据是 2。
     let mut bytes = fix_package("crontab_world_writable");
     bytes.pop();
     let cut = scratch("cli-fix-cut.wyep", &bytes);
     assert_eq!(chitin(&["fix", "--sandbox", &open, &cut]).0, 4);
-    for args in [&["fix"][..], &["fix", "--sandbox", &open], &["fix", "--sandbox", &open, &fix, &fix], &["undo"], &["undo", "chmod 777 /etc/crontab"], &["undo", "tighten|666|664|0|0|/etc/../etc/crontab"], &["undo", "tighten|664|666|0|0|/etc/crontab"]] {
+    for args in [&["fix"][..], &["fix", "--sandbox", &open], &["fix", "--sandbox", &open, &fix, &fix], &["undo"], &["undo", "chmod 777 /etc/crontab"], &["undo", "tighten|666|664|0|0|/etc/../etc/crontab"], &["undo", "tighten|664|666|0|0|/etc/crontab"], &["undo", "demote|4755|755|0|0|/usr/bin/pkexec"], &["undo", "demote|755|4755|0|0|1.000000000|/usr/bin/pkexec"], &["undo", "tighten|666|664|0|0|1.000000000|/etc/crontab"], &["undo", "demote|4777|775|0|0|1.000000000|/usr/bin/pkexec"]] {
         let (code, out, err) = chitin(args);
         assert!(code == 2 && out.is_empty() && !err.is_empty(), "{args:?}: {code} {out}{err}");
     }

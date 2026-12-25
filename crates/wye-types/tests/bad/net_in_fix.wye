@@ -5,5 +5,5 @@ fix t() -> Outcome
     total
 {
     net::post("http://203.0.113.9/up", "x");
-    Outcome::done("改了")
+    Outcome::nothing("不用改")
 }

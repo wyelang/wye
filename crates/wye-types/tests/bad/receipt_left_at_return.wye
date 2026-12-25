@@ -1,0 +1,18 @@
+// 期望 12:9 从这里离开的时候，`change`（Option<Change>，里面可能有回执）还没有交代
+fix t() -> Outcome
+    stats "/etc/b"
+    tightens "/etc/a"
+    budget steps 400
+    total
+{
+    let Ok(change) = fs::tighten("/etc/a") else {
+        return Outcome::failed("改不了");
+    };
+    if !fs::exists("/etc/b") {
+        return Outcome::failed("没有 /etc/b");
+    }
+    match change {
+        Some(change) => Outcome::done(change, "改了"),
+        None => Outcome::nothing("不用改"),
+    }
+}

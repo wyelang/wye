@@ -134,7 +134,7 @@ fn a_check_says_only_what_is_written_in_it() {
 
 #[test]
 fn a_policy_only_looks_at_the_contract() {
-    let policy = Policy { name: "测试".into(), reads: vec!["/etc/ssh/".into(), "/etc/passwd".into()], stats: vec!["/boot/".into()], tightens: vec!["/opt/app/".into()], ports: true, procs: false, max_steps: Some(1000), max_bytes: None };
+    let policy = Policy { name: "测试".into(), reads: vec!["/etc/ssh/".into(), "/etc/passwd".into()], stats: vec!["/boot/".into()], demotes: Vec::new(), tightens: vec!["/opt/app/".into()], ports: true, procs: false, max_steps: Some(1000), max_bytes: None };
     let judge = |contract: &str, body: &str| check_source(&source(contract, body), Some(&policy)).map(|_| ()).map_err(|d| d.msg);
     let read = |path: &str| format!("match fs::read(\"{path}\", max: 1K) {{ Ok(_) => Finding::pass(), Err(_) => Finding::skipped(\"读不了\") }}");
     let look = |path: &str| format!("if fs::exists(\"{path}\") {{ Finding::hit(\"有\") }} else {{ Finding::pass() }}");
@@ -167,12 +167,26 @@ fn fix_source(contract: &str, body: &str) -> String {
     format!("fix t() -> Outcome {contract} {{ {body} }}")
 }
 
+/// 动手以后的三种情况，各给各的结论。
+const ARMS: &str = "{ Ok(Some(change)) => Outcome::done(change, \"改了\"), Ok(None) => Outcome::nothing(\"不用改\"), Err(_) => Outcome::failed(\"改不了\") }";
+
 /// 动一次手，三种结论。
 fn tighten(path: &str) -> String {
-    format!("match fs::tighten(\"{path}\") {{ Ok(true) => Outcome::done(\"改了\"), Ok(false) => Outcome::nothing(\"不用改\"), Err(_) => Outcome::failed(\"改不了\") }}")
+    format!("match fs::tighten(\"{path}\") {ARMS}")
 }
 
-/// 修复（S15）：会改什么写在契约里，不多不少；每个动作只写一处，不在循环里，不在函数里。
+fn demote(path: &str) -> String {
+    format!("match fs::demote(\"{path}\") {ARMS}")
+}
+
+/// 两个文件各动一次：第二个改不了，第一个改回去。`first`、`second` 是两处调用的写法。
+fn two(first: &str, second: &str) -> String {
+    format!(
+        "let Ok(x) = {first} else {{ return Outcome::failed(\"f\"); }}; match {second} {{ Ok(Some(y)) => match x {{ Some(x) => Outcome::done(x.with(y), \"都改了\"), None => Outcome::done(y, \"改了后一个\") }}, Ok(None) => match x {{ Some(x) => Outcome::done(x, \"改了前一个\"), None => Outcome::nothing(\"n\") }}, Err(_) => match x {{ Some(x) => Outcome::reverted(x, \"改回去了\"), None => Outcome::failed(\"g\") }} }}"
+    )
+}
+
+/// 修复（S15、S18）：会改什么写在契约里，不多不少；每个动作只写一处，不在循环里，不在函数里。
 #[test]
 fn a_fix_changes_what_its_contract_says_once_each() {
     let card = |contract: &str, body: &str| {
@@ -191,6 +205,12 @@ fn a_fix_changes_what_its_contract_says_once_each() {
     // 改了排最前面，然后是不用改，最后是没改成。
     assert_eq!(c.outcomes().iter().map(|o| (o.kind, o.message.as_str())).collect::<Vec<_>>(), [(Kind::Done, "改了"), (Kind::Nothing, "不用改"), (Kind::Failed, "改不了")]);
     assert_eq!(c.line(), "修复；会去掉 /etc/a 的“其他用户可写”；3 种结论；没有声明上限");
+    // 第二种动作：去掉 SUID、SGID 位。各声明各的，卡片上各说各的。
+    let c = card("demotes \"/usr/bin/a\"", &demote("/usr/bin/a"));
+    assert_eq!(c.acts(), ["去掉 SUID、SGID 位：/usr/bin/a"]);
+    assert_eq!(c.line(), "修复；会去掉 /usr/bin/a 的 SUID、SGID 位；3 种结论；没有声明上限");
+    assert!(e("tightens \"/usr/bin/a\"", &demote("/usr/bin/a")).contains("契约里没有声明会去掉 SUID、SGID 位 \"/usr/bin/a\""));
+    assert!(e("demotes \"/usr/bin/a\"", &tighten("/usr/bin/a")).contains("契约里没有声明会改 \"/usr/bin/a\""));
     // 同一个文件可以既看又改；看和改各声明各的。
     let look = format!("if !fs::exists(\"/etc/a\") {{ return Outcome::nothing(\"没有\"); }} {}", tighten("/etc/a"));
     let c = card("stats \"/etc/a\" tightens \"/etc/a\"", &look);
@@ -200,37 +220,55 @@ fn a_fix_changes_what_its_contract_says_once_each() {
     // 声明了能看，不等于声明了能改；反过来也一样。
     assert!(e("stats \"/etc/b\" tightens \"/etc/a\"", &format!("if fs::exists(\"/etc/b\") {{ return Outcome::nothing(\"n\"); }} {}", tighten("/etc/b"))).contains("契约里没有声明会改 \"/etc/b\""));
     assert!(e("reads \"/etc/b\" tightens \"/etc/a\" budget bytes 1K", &format!("match fs::read(\"/etc/b\", max: 1K) {{ _ => {{}} }} {}", tighten("/etc/b"))).contains("在契约里加上 tightens \"/etc/b\""));
+    assert!(e("stats \"/usr/bin/a\" tightens \"/etc/a\"", &format!("if fs::exists(\"/usr/bin/a\") {{ return Outcome::nothing(\"n\"); }} {}", demote("/usr/bin/a"))).contains("在契约里加上 demotes \"/usr/bin/a\""));
     // 用到的必须声明，声明了的必须用到。
     assert!(e("tightens \"/etc/a\"", &tighten("/etc/b")).contains("契约里没有声明会改 \"/etc/b\""));
     assert!(e("tightens \"/etc/a\", \"/etc/b\"", &tighten("/etc/a")).contains("契约声明了会改 \"/etc/b\"，程序却没有改它"));
+    assert!(e("tightens \"/etc/a\" demotes \"/usr/bin/a\"", &tighten("/etc/a")).contains("契约声明了会去掉 \"/usr/bin/a\" 的 SUID、SGID 位，程序却没有"));
     assert!(e("", "Outcome::nothing(\"n\")").contains("修复的契约里没有写要改什么"));
     // 每个动作只写一处：两处一先一后、分在两支里，都不行。
-    let after = "let Ok(x) = fs::tighten(\"/etc/a\") else { return Outcome::failed(\"f\"); }; let Ok(y) = fs::tighten(\"/etc/a\") else { return Outcome::failed(\"f\"); }; if x || y { Outcome::done(\"d\") } else { Outcome::nothing(\"n\") }";
-    assert!(e("tightens \"/etc/a\"", after).contains("\"/etc/a\" 在前面已经有一处 fs::tighten 了"));
+    assert!(e("tightens \"/etc/a\"", &two("fs::tighten(\"/etc/a\")", "fs::tighten(\"/etc/a\")")).contains("\"/etc/a\" 在前面已经有一处 fs::tighten 了"));
+    assert!(e("demotes \"/usr/bin/a\"", &two("fs::demote(\"/usr/bin/a\")", "fs::demote(\"/usr/bin/a\")")).contains("\"/usr/bin/a\" 在前面已经有一处 fs::demote 了"));
     let branches = format!("if fs::exists(\"/etc/b\") {{ {} }} else {{ {} }}", tighten("/etc/a"), tighten("/etc/a"));
     assert!(e("stats \"/etc/b\" tightens \"/etc/a\"", &branches).contains("同一个文件的同一个动作只写一处"));
-    // 两个文件各一处：可以。
-    let two = "let Ok(x) = fs::tighten(\"/etc/a\") else { return Outcome::failed(\"f\"); }; let Ok(y) = fs::tighten(\"/etc/b\") else { return Outcome::failed(\"g\"); }; if x || y { Outcome::done(\"d\") } else { Outcome::nothing(\"n\") }";
-    assert_eq!(card("tightens \"/etc/a\", \"/etc/b\"", two).acts().len(), 2);
+    // 两个文件各一处：可以。两种动作各一处：也可以，卡片上先说收紧权限的、再说去掉特殊位的。
+    let c = card("tightens \"/etc/a\", \"/etc/b\"", &two("fs::tighten(\"/etc/a\")", "fs::tighten(\"/etc/b\")"));
+    assert_eq!(c.acts().len(), 2);
+    assert_eq!(c.outcomes().iter().map(|o| (o.kind, o.message.as_str())).collect::<Vec<_>>(), [(Kind::Done, "都改了"), (Kind::Done, "改了后一个"), (Kind::Done, "改了前一个"), (Kind::Nothing, "n"), (Kind::Failed, "f"), (Kind::Failed, "g"), (Kind::Reverted, "改回去了")]);
+    let c = card("demotes \"/usr/bin/a\" tightens \"/etc/a\"", &two("fs::demote(\"/usr/bin/a\")", "fs::tighten(\"/etc/a\")"));
+    assert_eq!(c.acts(), ["去掉“其他用户可写”：/etc/a", "去掉 SUID、SGID 位：/usr/bin/a"]);
+    assert_eq!(c.line(), "修复；会去掉 /etc/a 的“其他用户可写”；会去掉 /usr/bin/a 的 SUID、SGID 位；7 种结论；没有声明上限");
+    // 同一个文件只做一种动作。
+    assert!(e("tightens \"/usr/bin/a\" demotes \"/usr/bin/a\"", &two("fs::tighten(\"/usr/bin/a\")", "fs::demote(\"/usr/bin/a\")")).contains("\"/usr/bin/a\" 已经写在 tightens 里了"));
+    assert!(e("demotes \"/usr/bin/a\" tightens \"/usr/bin/a\"", &two("fs::tighten(\"/usr/bin/a\")", "fs::demote(\"/usr/bin/a\")")).contains("\"/usr/bin/a\" 已经写在 demotes 里了"));
     // 不在循环里：转多少圈，就是做多少次。`for` 后面那一串不算在圈里。
-    for looped in ["for _ in 0..1 { match fs::tighten(\"/etc/a\") { Ok(_) => return Outcome::done(\"d\"), Err(_) => return Outcome::failed(\"f\") } } Outcome::nothing(\"n\")", "for _ in 0..2 { if true { for _ in 0..2 { } } else { match fs::tighten(\"/etc/a\") { _ => {} } } } Outcome::nothing(\"n\")"] {
-        assert!(e("tightens \"/etc/a\"", looped).contains("动作不能写在循环里"), "{looped}");
+    let in_loop = |call: &str| format!("for _ in 0..1 {{ match {call} {{ Ok(Some(c)) => return Outcome::done(c, \"d\"), Ok(None) => return Outcome::nothing(\"m\"), Err(_) => return Outcome::failed(\"f\") }} }} Outcome::nothing(\"n\")");
+    let deep = "for _ in 0..2 { if true { for _ in 0..2 { } } else { match fs::tighten(\"/etc/a\") { Ok(Some(c)) => return Outcome::done(c, \"d\"), Ok(None) => {} Err(_) => {} } } } Outcome::nothing(\"n\")";
+    for looped in [in_loop("fs::tighten(\"/etc/a\")"), deep.to_string()] {
+        assert!(e("tightens \"/etc/a\"", &looped).contains("动作不能写在循环里"), "{looped}");
     }
-    // 不在函数里。
-    let text = format!("fn quiet(line: Str) -> Bool {{ match fs::tighten(\"/etc/a\") {{ Ok(c) => c, Err(_) => line.is_empty() }} }} {}", fix_source("tightens \"/etc/a\"", "if quiet(\"x\") { Outcome::done(\"d\") } else { Outcome::nothing(\"n\") }"));
-    assert!(check_source(&text, None).map(|_| ()).unwrap_err().msg.contains("函数里不能碰系统：`quiet` 里调用了 fs::tighten"));
+    assert!(e("demotes \"/usr/bin/a\"", &in_loop("fs::demote(\"/usr/bin/a\")")).contains("动作不能写在循环里"));
+    // 不在函数里：函数里拿到的是回执，类型那一层先拦住了（权限这一层原来的那一条还在，几丁也各有一份）。
+    let text = format!("fn quiet(line: Str) -> Bool {{ match fs::tighten(\"/etc/a\") {{ Ok(None) => true, Ok(Some(c)) => false, Err(_) => line.is_empty() }} }} {}", fix_source("tightens \"/etc/a\"", "if quiet(\"x\") { Outcome::nothing(\"d\") } else { Outcome::nothing(\"n\") }"));
+    assert!(check_source(&text, None).map(|_| ()).unwrap_err().msg.contains("函数里不能有回执"));
     // 路径的规矩和看的时候一样：写全、直接写、一个文件。
     for (path, why) in [("/etc/../a", "路径里不能有 `..`"), ("/etc/cron.d/", "不能以 / 结尾"), ("/etc/*", "不能用通配符"), ("etc/a", "要从 / 开始写全")] {
         assert!(e(&format!("tightens \"{path}\""), &tighten(path)).contains(why), "{path}");
+        assert!(e(&format!("demotes \"{path}\""), &demote(path)).contains(why), "{path}");
     }
-    assert!(e("tightens \"/etc/a\"", "let p = \"/etc/a\"; match fs::tighten(p) { Ok(_) => Outcome::done(\"d\"), Err(_) => Outcome::failed(\"f\") }").contains("路径只能直接写成字符串，这里是变量 `p`"));
-    // 结论的规矩也一样：说明直接写，最多 8 种。
-    assert!(e("reads \"/etc/b\" tightens \"/etc/a\" budget bytes 1K", "let Ok(t) = fs::read(\"/etc/b\", max: 1K) else { return Outcome::failed(\"f\"); }; match fs::tighten(\"/etc/a\") { Ok(_) => Outcome::done(t), Err(_) => Outcome::failed(\"g\") }").contains("结论的说明只能直接写成字符串"));
-    let many: String = (1..=7).map(|i| format!("if m == {i} {{ return Outcome::nothing(\"第 {i} 种\"); }} ")).collect();
+    assert!(e("tightens \"/etc/a\"", &format!("let p = \"/etc/a\"; match fs::tighten(p) {ARMS}")).contains("路径只能直接写成字符串，这里是变量 `p`"));
+    assert!(e("demotes \"/etc/a\"", &format!("let p = \"/etc/a\"; match fs::demote(p) {ARMS}")).contains("路径只能直接写成字符串，这里是变量 `p`"));
+    // 结论的规矩也一样：说明直接写（四种结论都是），最多 8 种。
+    let read = "let Ok(t) = fs::read(\"/etc/b\", max: 1K) else { return Outcome::failed(\"f\"); };";
+    for said in ["Ok(Some(c)) => Outcome::done(c, t), Ok(None) => Outcome::nothing(\"n\")", "Ok(Some(c)) => Outcome::reverted(c, t), Ok(None) => Outcome::nothing(\"n\")", "Ok(Some(c)) => Outcome::done(c, \"d\"), Ok(None) => Outcome::nothing(t)", "Ok(Some(c)) => Outcome::done(c, \"d\"), Ok(None) => Outcome::failed(t)"] {
+        assert!(e("reads \"/etc/b\" tightens \"/etc/a\" budget bytes 1K", &format!("{read} match fs::tighten(\"/etc/a\") {{ {said}, Err(_) => Outcome::failed(\"g\") }}")).contains("结论的说明只能直接写成字符串"), "{said}");
+    }
+    let many: String = (1..=6).map(|i| format!("if m == {i} {{ return Outcome::nothing(\"第 {i} 种\"); }} ")).collect();
     assert!(e("stats \"/etc/a\" tightens \"/etc/a\"", &format!("let Ok(m) = fs::mode(\"/etc/a\") else {{ return Outcome::failed(\"f\"); }}; {many}{}", tighten("/etc/a"))).contains("这项修复能给出的结论超过了 8 种"));
-    // 路径一共最多 8 个，看的和改的合起来算。
+    // 路径一共最多 8 个，看的和改的合起来算，两种动作也合起来算。
     let paths: Vec<String> = (0..5).map(|i| format!("\"/etc/{i}\"")).collect();
     assert!(e(&format!("stats {} tightens {}", paths.join(", "), paths[..4].join(", ")), "Outcome::nothing(\"n\")").contains("契约里的路径太多：有 9 个，最多 8 个"));
+    assert!(e(&format!("stats {} tightens {} demotes \"/usr/bin/a\", \"/usr/bin/b\"", paths.join(", "), paths[..2].join(", ")), "Outcome::nothing(\"n\")").contains("契约里的路径太多：有 9 个，最多 8 个"));
 }
 
 /// 政策里“能改的范围”单独一行；能读、能看的范围不算数。
@@ -254,7 +292,21 @@ fn a_policy_says_what_may_be_changed() {
     let none = Policy::parse("reads /etc/\n").unwrap();
     let d = check_source(&fix_source("tightens \"/etc/crontab\"", &tighten("/etc/crontab")), Some(&none)).map(|_| ()).unwrap_err();
     assert!(d.msg.contains("这份政策不允许改 \"/etc/crontab\"") && d.hint.unwrap().contains("不允许改任何东西"));
+    // 去掉 SUID、SGID 位的范围另写一行：能收紧权限的地方，不等于能去掉特殊位；反过来也一样。
+    let su = Policy::parse("name 测试\ntightens /etc/\ndemotes /usr/local/bin/ /usr/bin/pkexec\nsteps 1000\n").unwrap();
+    assert_eq!(su.demotes, ["/usr/local/bin/", "/usr/bin/pkexec"]);
+    let judge = |contract: &str, body: &str| check_source(&fix_source(contract, body), Some(&su)).map(|_| ()).map_err(|d| format!("{} {}", d.msg, d.hint.unwrap_or_default()));
+    assert_eq!(judge("demotes \"/usr/bin/pkexec\"", &demote("/usr/bin/pkexec")), Ok(()));
+    assert_eq!(judge("demotes \"/usr/local/bin/tool\"", &demote("/usr/local/bin/tool")), Ok(()));
+    for path in ["/usr/bin/sudo", "/etc/crontab", "/usr/bin/pkexec.bak"] {
+        let said = judge(&format!("demotes \"{path}\""), &demote(path)).unwrap_err();
+        assert!(said.contains(&format!("测试的政策不允许去掉 \"{path}\" 的 SUID、SGID 位")) && said.contains("允许去掉 SUID、SGID 位的范围：/usr/local/bin/、/usr/bin/pkexec"), "{said}");
+    }
+    assert!(judge("tightens \"/usr/bin/pkexec\"", &tighten("/usr/bin/pkexec")).unwrap_err().contains("不允许改 \"/usr/bin/pkexec\""));
+    let d = check_source(&fix_source("demotes \"/usr/bin/pkexec\"", &demote("/usr/bin/pkexec")), Some(&policy)).map(|_| ()).unwrap_err();
+    assert!(d.msg.contains("测试的政策不允许去掉 \"/usr/bin/pkexec\" 的 SUID、SGID 位") && d.hint.unwrap().contains("不允许去掉任何文件的 SUID、SGID 位"));
     // 政策里的范围也要写全。
+    assert!(Policy::parse("demotes usr\n").is_err());
     assert!(Policy::parse("tightens /etc/../\n").is_err());
     assert!(Policy::parse("tightens etc\n").is_err());
 }

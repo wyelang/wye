@@ -10,18 +10,20 @@
 //! - **函数、变体、字段写名字，不写编号**。标准库以后增减、调换顺序，旧包里的意思不会悄悄变成另一个函数；不认识的名字直接拒。
 //! - **不带源文件里的位置，也不带变量的名字**。它们不影响程序做什么，几丁也不看；包里只有会被核对的东西。
 //!
-//! 版本有四个：没有自己定义函数的程序是版本 0，和加函数之前一个字节都不差，所以旧节点照样认；
+//! 版本有六个（0 到 4，和 6）：没有自己定义函数的程序是版本 0，和加函数之前一个字节都不差，所以旧节点照样认；
 //! 有函数的是版本 1，变量表后面多一张函数表（不能是空的——空的就该写成版本 0）；
 //! 有函数带着契约的是版本 2，函数表里每个函数多一段契约（至少有一个函数真的带着——都不带就该写成版本 1）；
 //! 带着理由的、或者函数的契约里写了关系的是版本 3：函数表一定写（可以是空的），每个契约后面多两串关系，
 //! 程序体后面多一张理由表（理由和关系至少要有一样——都没有就该写成前面三个版本里的一个）。
+//! 用了数组的是版本 4；修复是版本 6：契约里多两张表（`tightens`、`demotes`），多一种类型（回执）。
+//! 版本 5 是没有回执的那一版修复，不再写，也不再收：照它做的修复，“改了没有”和结论对不对得上没有人核对。
 //! 不认识某个版本的旧节点把整包拒掉。
 //!
 //! 包可能是故意构造的：长度、套的层数都有上限，读到一半没了、多出来、不认识，一律是报错，不会崩。
 
 use std::fmt;
 
-use crate::ir::{Arm, At, BinOp, Block, Contract, Expr, ExprKind, FnContract, Function, Grant, Iter, Limit, Local, Need, Pat, Program, Promise, Proof, Rel, Stmt, UnOp, What, VERSION, VERSION_WITH_ACTS, VERSION_WITH_ARRAYS, VERSION_WITH_CONTRACTS, VERSION_WITH_FUNCS, VERSION_WITH_PROOFS};
+use crate::ir::{Arm, At, BinOp, Block, Contract, Expr, ExprKind, FnContract, Function, Grant, Iter, Limit, Local, Need, Pat, Program, Promise, Proof, Rel, Stmt, UnOp, What, VERSION, VERSION_WITHOUT_RECEIPTS, VERSION_WITH_ACTS, VERSION_WITH_ARRAYS, VERSION_WITH_CONTRACTS, VERSION_WITH_FUNCS, VERSION_WITH_PROOFS};
 use crate::stdlib::{Field, Func, Variant};
 use crate::ty::{Ty, MAX_TY_DEPTH};
 
@@ -74,9 +76,9 @@ pub fn encode(p: &Program) -> Option<Vec<u8>> {
         return None;
     }
     // 用了数组的（版本 4）格式和版本 3 一样，只是多认几样东西：数组的类型、造数组、取下标、说下标的理由。
-    // 修复（版本 5）是版本 4 的样子，契约里多一张表。不是修复的程序，契约里不许有动作。
+    // 修复（版本 6）是版本 4 的样子，契约里多两张表。不是修复的程序，契约里不许有动作。
     let acts = p.is_fix();
-    if !acts && !p.contract.tightens.is_empty() {
+    if !acts && p.contract.acts().next().is_some() {
         return None;
     }
     let proofs = p.version() >= VERSION_WITH_PROOFS;
@@ -151,6 +153,7 @@ impl Writer {
             Ty::Never => self.byte(4),
             Ty::Finding => self.byte(5),
             Ty::Outcome => self.byte(14),
+            Ty::Change => self.byte(15),
             Ty::FsError => self.byte(6),
             Ty::Listener => self.byte(7),
             Ty::Proc => self.byte(8),
@@ -186,6 +189,7 @@ impl Writer {
         self.list(&c.stats, |w, g| w.text(&g.path));
         if acts {
             self.list(&c.tightens, |w, g| w.text(&g.path));
+            self.list(&c.demotes, |w, g| w.text(&g.path));
         }
         self.flag(c.ports.is_some());
         self.flag(c.procs.is_some());
@@ -456,7 +460,10 @@ pub fn decode(bytes: &[u8]) -> R<Program> {
     r.at = MAGIC.len();
     let version = r.num()?;
     if version > u64::from(VERSION_WITH_ACTS) {
-        return r.bad(format!("程序包是版本 {version} 的，这里只认版本 {VERSION} 到 {VERSION_WITH_ACTS}"));
+        return r.bad(format!("程序包是版本 {version} 的，这里只认版本 {VERSION} 到 {VERSION_WITH_ARRAYS} 和版本 {VERSION_WITH_ACTS}"));
+    }
+    if version == u64::from(VERSION_WITHOUT_RECEIPTS) {
+        return r.bad(format!("版本 {VERSION_WITHOUT_RECEIPTS} 的程序包是没有回执的修复，已经不收了：用现在的前端重新打包（版本 {VERSION_WITH_ACTS}）"));
     }
     r.funcs = version >= u64::from(VERSION_WITH_FUNCS);
     r.contracts = version >= u64::from(VERSION_WITH_CONTRACTS);
@@ -465,7 +472,7 @@ pub fn decode(bytes: &[u8]) -> R<Program> {
     r.acts = version == u64::from(VERSION_WITH_ACTS);
     let name = r.text()?.to_string();
     let contract = r.contract()?;
-    if r.acts && contract.tightens.is_empty() {
+    if r.acts && contract.acts().next().is_none() {
         return r.bad(format!("版本 {VERSION_WITH_ACTS} 的程序包是修复，契约里至少要有一个动作：什么都不改的要写成检查"));
     }
     let locals = r.list(|r| Ok(Local { name: String::new(), ty: r.ty(1)?, mutable: r.flag()? }))?;
@@ -505,7 +512,7 @@ struct Reader<'a> {
     arrays: bool,
     /// 读到过数组的类型没有。
     array_seen: bool,
-    /// 这个包是修复（版本 5）：只有它的契约里有动作，只有它里面可以动手、可以给出修复的结论。
+    /// 这个包是修复（版本 6）：只有它的契约里有动作，只有它里面可以动手、可以给出修复的结论、可以有回执。
     acts: bool,
 }
 
@@ -603,6 +610,7 @@ impl<'a> Reader<'a> {
             4 => Ty::Never,
             5 => Ty::Finding,
             14 if self.acts => Ty::Outcome,
+            15 if self.acts => Ty::Change,
             6 => Ty::FsError,
             7 => Ty::Listener,
             8 => Ty::Proc,
@@ -623,12 +631,12 @@ impl<'a> Reader<'a> {
         let grant = |r: &mut Self| Ok(Grant { path: r.text()?.to_string(), at });
         let reads = self.list(grant)?;
         let stats = self.list(grant)?;
-        let tightens = if self.acts { self.list(grant)? } else { Vec::new() };
+        let (tightens, demotes) = if self.acts { (self.list(grant)?, self.list(grant)?) } else { (Vec::new(), Vec::new()) };
         let ports = self.flag()?.then_some(at);
         let procs = self.flag()?.then_some(at);
         let mut limit = || Ok(if self.flag()? { Some(Limit { value: self.num()?, at }) } else { None });
         let (steps, bytes) = (limit()?, limit()?);
-        Ok(Contract { reads, stats, tightens, ports, procs, steps, bytes, total: self.flag()? })
+        Ok(Contract { reads, stats, tightens, demotes, ports, procs, steps, bytes, total: self.flag()? })
     }
 
     fn function(&mut self) -> R<Function> {
@@ -721,7 +729,7 @@ impl<'a> Reader<'a> {
                 if matches!(f, Func::SeqCollect | Func::ArrayLen) && !self.arrays {
                     return self.bad(format!("版本 {VERSION_WITH_ARRAYS} 以前的程序包里不能用 {}", f.name()));
                 }
-                if (f.acts() || matches!(f, Func::OutcomeDone | Func::OutcomeNothing | Func::OutcomeFailed)) && !self.acts {
+                if f.fix_only() && !self.acts {
                     return self.bad(format!("只有修复（版本 {VERSION_WITH_ACTS} 的程序包）里能用 {}", f.name()));
                 }
                 ExprKind::Call(f, self.list(Self::expr)?)
@@ -1050,30 +1058,32 @@ mod tests {
         p
     }
 
-    /// 最小的一项修复：动一次手，不看结果，说“不用改”。
+    /// 最小的一项修复：动一次手，结果接在一个变量里，说“不用改”。
+    /// （格式读得进来；回执没有交代，几丁不会放行——那不是这里的事。）
     fn tiny_fix() -> Program {
         let at = At::default();
         let text = |s: &str| Expr { ty: Ty::Str, kind: ExprKind::Str(s.into()), at };
-        let act = Expr { ty: Ty::result(Ty::Bool, Ty::FsError), kind: ExprKind::Call(Func::FsTighten, vec![text("/a")]), at };
+        let handed = Ty::result(Ty::option(Ty::Change), Ty::FsError);
+        let act = Expr { ty: handed.clone(), kind: ExprKind::Call(Func::FsTighten, vec![text("/a")]), at };
         let say = Expr { ty: Ty::Outcome, kind: ExprKind::Call(Func::OutcomeNothing, vec![text("n")]), at };
         let contract = Contract { tightens: vec![Grant { path: "/a".into(), at }], steps: Some(Limit { value: 1, at }), total: true, ..Contract::default() };
-        let body = Block { stmts: vec![Stmt::Let { pat: Pat::Wild, init: act, else_: None }], tail: Some(Box::new(say)), ty: Ty::Outcome };
-        Program { name: "t".into(), at, params: Vec::new(), ret: Ty::Outcome, contract, locals: Vec::new(), funcs: Vec::new(), body, proofs: Vec::new() }
+        let body = Block { stmts: vec![Stmt::Let { pat: Pat::Bind(0), init: act, else_: None }], tail: Some(Box::new(say)), ty: Ty::Outcome };
+        Program { name: "t".into(), at, params: Vec::new(), ret: Ty::Outcome, contract, locals: vec![Local { name: String::new(), ty: handed, mutable: false }], funcs: Vec::new(), body, proofs: Vec::new() }
     }
 
     #[test]
-    fn a_fix_is_version_five() {
+    fn a_fix_is_version_six() {
         let p = tiny_fix();
         assert!(p.is_fix() && !p.is_probe());
         let bytes = encode(&p).unwrap();
         let mut head = b"WYE\0".to_vec();
-        head.push(5); // 版本
+        head.push(6); // 版本
         head.extend([1, b't']); // 名字
         head.extend([0, 0]); // reads、stats
-        head.extend([1, 2, b'/', b'a']); // tightens：只有这个版本有这张表
+        head.extend([1, 2, b'/', b'a', 0]); // tightens、demotes：只有这个版本有这两张表
         head.extend([0, 0]); // ports、procs
         head.extend([1, 1, 0, 1]); // steps 1；没有 bytes；total
-        head.push(0); // 没有变量
+        head.extend([1, 10, 9, 15, 6, 0]); // 一个变量：Result<Option<回执>, FsError>，不可变
         head.push(0); // 函数表：空的也要写
         head.extend([14, 1]); // 程序体：Outcome，一句话
         assert!(bytes.starts_with(&head), "{bytes:?}");
@@ -1082,17 +1092,37 @@ mod tests {
         for cut in 0..bytes.len() {
             assert!(decode(&bytes[..cut]).is_err(), "{cut}");
         }
-        // 标成前面的版本：读不成——契约里没有那张表，也不认识修复的结论。
-        for version in 0..5 {
+        // 标成前面的版本：读不成——契约里没有那两张表，也不认识修复的结论和回执。
+        for version in 0..6 {
             let mut old = bytes.clone();
             old[4] = version;
             assert!(decode(&old).is_err(), "{version}");
         }
+        // 版本 5 是没有回执的那一版修复：不管里面是什么，一概不收。
+        let mut old = bytes.clone();
+        old[4] = 5;
+        assert!(decode(&old).unwrap_err().msg.contains("已经不收了"));
+        let mut newer = bytes.clone();
+        newer[4] = 7;
+        assert!(decode(&newer).unwrap_err().msg.contains("只认版本 0 到 4 和版本 6"));
+        // 第二种动作写在第二张表里。
+        let mut q = p.clone();
+        q.contract.demotes = vec![Grant { path: "/b".into(), at: At::default() }];
+        let both = encode(&q).unwrap();
+        assert_eq!(&both[9..17], [1, 2, b'/', b'a', 1, 2, b'/', b'b']);
+        assert_eq!(decode(&both), Ok(q));
         // 前面的版本里不许动手，也不许给修复的结论：名字认得，也不收。
         let mut q = tiny();
         q.body.stmts = p.body.stmts.clone();
         q.proofs.push(Proof { node: 0, what: What::Upper, mu: 1, terms: Vec::new() });
-        assert!(decode(&encode(&q).unwrap()).unwrap_err().msg.contains("只有修复（版本 5 的程序包）里能用 fs::tighten"));
+        q.locals = p.locals.clone();
+        assert!(decode(&encode(&q).unwrap()).unwrap_err().msg.contains("不认识的类型"), "回执这种类型，前面的版本不认识");
+        // 类型写成别的（格式上读得进来），函数的名字也不收。
+        q.locals[0].ty = Ty::Int;
+        if let Stmt::Let { init, .. } = &mut q.body.stmts[0] {
+            init.ty = Ty::Int;
+        }
+        assert!(decode(&encode(&q).unwrap()).unwrap_err().msg.contains("只有修复（版本 6 的程序包）里能用 fs::tighten"));
         let mut q = tiny();
         q.body.tail = p.body.tail.clone();
         // 修复的结论连类型都不认识，读到类型那一个字节就停了。
@@ -1101,13 +1131,16 @@ mod tests {
         let mut q = tiny();
         q.contract.tightens = p.contract.tightens.clone();
         assert_eq!(encode(&q), None);
+        let mut q = tiny();
+        q.contract.demotes = p.contract.tightens.clone();
+        assert_eq!(encode(&q), None);
         // 修复的契约里一个动作都没有：不收。
         let mut q = p.clone();
         q.contract.tightens.clear();
         assert!(decode(&encode(&q).unwrap()).unwrap_err().msg.contains("至少要有一个动作"));
-        // 检查标成版本 5：不是同一个程序的另一种写法，读不成。
+        // 检查标成版本 6：不是同一个程序的另一种写法，读不成。
         let mut up = encode(&tiny()).unwrap();
-        up[4] = 5;
+        up[4] = 6;
         assert!(decode(&up).is_err());
         // 读回来的修复，给出的是修复的结论。
         assert_eq!(decode(&bytes).unwrap().ret, Ty::Outcome);

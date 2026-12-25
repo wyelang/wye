@@ -1,0 +1,13 @@
+// 期望 8:22 路径只能直接写成字符串，这里是变量 `path`
+fix t() -> Outcome
+    demotes "/usr/bin/a"
+    budget steps 200
+    total
+{
+    let path = "/usr/bin/a";
+    match fs::demote(path) {
+        Ok(Some(change)) => Outcome::done(change, "去掉了"),
+        Ok(None) => Outcome::nothing("本来就没有"),
+        Err(_) => Outcome::failed("改不了"),
+    }
+}

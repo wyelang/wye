@@ -1,0 +1,272 @@
+// 期望 264:13 放回执和结论的变量最多 64 个
+fix t() -> Outcome
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    if fs::exists("/etc/a") {
+        let o0 = Outcome::nothing("不用改");
+        return o0;
+    }
+    if fs::exists("/etc/a") {
+        let o1 = Outcome::nothing("不用改");
+        return o1;
+    }
+    if fs::exists("/etc/a") {
+        let o2 = Outcome::nothing("不用改");
+        return o2;
+    }
+    if fs::exists("/etc/a") {
+        let o3 = Outcome::nothing("不用改");
+        return o3;
+    }
+    if fs::exists("/etc/a") {
+        let o4 = Outcome::nothing("不用改");
+        return o4;
+    }
+    if fs::exists("/etc/a") {
+        let o5 = Outcome::nothing("不用改");
+        return o5;
+    }
+    if fs::exists("/etc/a") {
+        let o6 = Outcome::nothing("不用改");
+        return o6;
+    }
+    if fs::exists("/etc/a") {
+        let o7 = Outcome::nothing("不用改");
+        return o7;
+    }
+    if fs::exists("/etc/a") {
+        let o8 = Outcome::nothing("不用改");
+        return o8;
+    }
+    if fs::exists("/etc/a") {
+        let o9 = Outcome::nothing("不用改");
+        return o9;
+    }
+    if fs::exists("/etc/a") {
+        let o10 = Outcome::nothing("不用改");
+        return o10;
+    }
+    if fs::exists("/etc/a") {
+        let o11 = Outcome::nothing("不用改");
+        return o11;
+    }
+    if fs::exists("/etc/a") {
+        let o12 = Outcome::nothing("不用改");
+        return o12;
+    }
+    if fs::exists("/etc/a") {
+        let o13 = Outcome::nothing("不用改");
+        return o13;
+    }
+    if fs::exists("/etc/a") {
+        let o14 = Outcome::nothing("不用改");
+        return o14;
+    }
+    if fs::exists("/etc/a") {
+        let o15 = Outcome::nothing("不用改");
+        return o15;
+    }
+    if fs::exists("/etc/a") {
+        let o16 = Outcome::nothing("不用改");
+        return o16;
+    }
+    if fs::exists("/etc/a") {
+        let o17 = Outcome::nothing("不用改");
+        return o17;
+    }
+    if fs::exists("/etc/a") {
+        let o18 = Outcome::nothing("不用改");
+        return o18;
+    }
+    if fs::exists("/etc/a") {
+        let o19 = Outcome::nothing("不用改");
+        return o19;
+    }
+    if fs::exists("/etc/a") {
+        let o20 = Outcome::nothing("不用改");
+        return o20;
+    }
+    if fs::exists("/etc/a") {
+        let o21 = Outcome::nothing("不用改");
+        return o21;
+    }
+    if fs::exists("/etc/a") {
+        let o22 = Outcome::nothing("不用改");
+        return o22;
+    }
+    if fs::exists("/etc/a") {
+        let o23 = Outcome::nothing("不用改");
+        return o23;
+    }
+    if fs::exists("/etc/a") {
+        let o24 = Outcome::nothing("不用改");
+        return o24;
+    }
+    if fs::exists("/etc/a") {
+        let o25 = Outcome::nothing("不用改");
+        return o25;
+    }
+    if fs::exists("/etc/a") {
+        let o26 = Outcome::nothing("不用改");
+        return o26;
+    }
+    if fs::exists("/etc/a") {
+        let o27 = Outcome::nothing("不用改");
+        return o27;
+    }
+    if fs::exists("/etc/a") {
+        let o28 = Outcome::nothing("不用改");
+        return o28;
+    }
+    if fs::exists("/etc/a") {
+        let o29 = Outcome::nothing("不用改");
+        return o29;
+    }
+    if fs::exists("/etc/a") {
+        let o30 = Outcome::nothing("不用改");
+        return o30;
+    }
+    if fs::exists("/etc/a") {
+        let o31 = Outcome::nothing("不用改");
+        return o31;
+    }
+    if fs::exists("/etc/a") {
+        let o32 = Outcome::nothing("不用改");
+        return o32;
+    }
+    if fs::exists("/etc/a") {
+        let o33 = Outcome::nothing("不用改");
+        return o33;
+    }
+    if fs::exists("/etc/a") {
+        let o34 = Outcome::nothing("不用改");
+        return o34;
+    }
+    if fs::exists("/etc/a") {
+        let o35 = Outcome::nothing("不用改");
+        return o35;
+    }
+    if fs::exists("/etc/a") {
+        let o36 = Outcome::nothing("不用改");
+        return o36;
+    }
+    if fs::exists("/etc/a") {
+        let o37 = Outcome::nothing("不用改");
+        return o37;
+    }
+    if fs::exists("/etc/a") {
+        let o38 = Outcome::nothing("不用改");
+        return o38;
+    }
+    if fs::exists("/etc/a") {
+        let o39 = Outcome::nothing("不用改");
+        return o39;
+    }
+    if fs::exists("/etc/a") {
+        let o40 = Outcome::nothing("不用改");
+        return o40;
+    }
+    if fs::exists("/etc/a") {
+        let o41 = Outcome::nothing("不用改");
+        return o41;
+    }
+    if fs::exists("/etc/a") {
+        let o42 = Outcome::nothing("不用改");
+        return o42;
+    }
+    if fs::exists("/etc/a") {
+        let o43 = Outcome::nothing("不用改");
+        return o43;
+    }
+    if fs::exists("/etc/a") {
+        let o44 = Outcome::nothing("不用改");
+        return o44;
+    }
+    if fs::exists("/etc/a") {
+        let o45 = Outcome::nothing("不用改");
+        return o45;
+    }
+    if fs::exists("/etc/a") {
+        let o46 = Outcome::nothing("不用改");
+        return o46;
+    }
+    if fs::exists("/etc/a") {
+        let o47 = Outcome::nothing("不用改");
+        return o47;
+    }
+    if fs::exists("/etc/a") {
+        let o48 = Outcome::nothing("不用改");
+        return o48;
+    }
+    if fs::exists("/etc/a") {
+        let o49 = Outcome::nothing("不用改");
+        return o49;
+    }
+    if fs::exists("/etc/a") {
+        let o50 = Outcome::nothing("不用改");
+        return o50;
+    }
+    if fs::exists("/etc/a") {
+        let o51 = Outcome::nothing("不用改");
+        return o51;
+    }
+    if fs::exists("/etc/a") {
+        let o52 = Outcome::nothing("不用改");
+        return o52;
+    }
+    if fs::exists("/etc/a") {
+        let o53 = Outcome::nothing("不用改");
+        return o53;
+    }
+    if fs::exists("/etc/a") {
+        let o54 = Outcome::nothing("不用改");
+        return o54;
+    }
+    if fs::exists("/etc/a") {
+        let o55 = Outcome::nothing("不用改");
+        return o55;
+    }
+    if fs::exists("/etc/a") {
+        let o56 = Outcome::nothing("不用改");
+        return o56;
+    }
+    if fs::exists("/etc/a") {
+        let o57 = Outcome::nothing("不用改");
+        return o57;
+    }
+    if fs::exists("/etc/a") {
+        let o58 = Outcome::nothing("不用改");
+        return o58;
+    }
+    if fs::exists("/etc/a") {
+        let o59 = Outcome::nothing("不用改");
+        return o59;
+    }
+    if fs::exists("/etc/a") {
+        let o60 = Outcome::nothing("不用改");
+        return o60;
+    }
+    if fs::exists("/etc/a") {
+        let o61 = Outcome::nothing("不用改");
+        return o61;
+    }
+    if fs::exists("/etc/a") {
+        let o62 = Outcome::nothing("不用改");
+        return o62;
+    }
+    if fs::exists("/etc/a") {
+        let o63 = Outcome::nothing("不用改");
+        return o63;
+    }
+    if fs::exists("/etc/a") {
+        let last = Outcome::nothing("不用改");
+        return last;
+    }
+    match fs::tighten("/etc/a") {
+        Ok(Some(change)) => Outcome::done(change, "改了"),
+        Ok(None) => Outcome::nothing("不用改"),
+        Err(_) => Outcome::failed("改不了"),
+    }
+}

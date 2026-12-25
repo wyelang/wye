@@ -23,7 +23,7 @@ pub const MAX_TPARAMS: usize = 4;
 /// 契约里现在能写的词。
 const CONTRACT_WORDS: &str = "reads、stats、sees、budget、total";
 /// 修复的契约里多一个词。
-const FIX_WORDS: &str = "tightens、reads、stats、sees、budget、total";
+const FIX_WORDS: &str = "tightens、demotes、reads、stats、sees、budget、total";
 
 /// 解析一个程序：一项 check（或者一个探针），加上它用到的函数。在自己开的栈上跑（见 [`crate::stack`]），调用方的栈有多大都不会崩。
 pub fn parse(text: &str) -> Result<File, Diag> {
@@ -472,7 +472,7 @@ impl Parser {
                     }
                     cost = Some(Axiom { steps: item.value, span: item.span });
                 }
-                Tok::Ident(word) if is_axiom && matches!(word.as_str(), "reads" | "stats" | "sees" | "total" | "tightens") => {
+                Tok::Ident(word) if is_axiom && matches!(word.as_str(), "reads" | "stats" | "sees" | "total" | "tightens" | "demotes") => {
                     return Err(Diag::new(at, format!("公理上不写 `{word}`")).hint("外面的代码碰什么、会不会停，这里核对不了，写了也没有人查。公理只写参数上的 max、requires、ensures 和 budget steps"));
                 }
                 Tok::Ident(word) if matches!(word.as_str(), "reads" | "stats" | "sees" | "budget" | "total") => {
@@ -637,7 +637,7 @@ impl Parser {
 
     // ── 契约 ────────────────────────────────────────────────
 
-    /// `fix`：这是修复的契约，可以写 `tightens`。
+    /// `fix`：这是修复的契约，可以写 `tightens`、`demotes`。
     fn contract(&mut self, fix: bool) -> R<Vec<Clause>> {
         let words = if fix { FIX_WORDS } else { CONTRACT_WORDS };
         let mut out: Vec<Clause> = Vec::new();
@@ -653,10 +653,10 @@ impl Parser {
                 _ => return Err(self.unexpected(&format!("契约（{words}）或者程序体的 `{{`"))),
             };
             let kind = match word.as_str() {
-                "tightens" if !fix => {
-                    return Err(Diag::new(start, "只有修复能声明 `tightens`").hint("检查是只读的，探针什么都不碰。要改东西，另写一项修复：fix 名字() -> Outcome tightens \"/路径\" budget steps N total { … }"));
+                "tightens" | "demotes" if !fix => {
+                    return Err(Diag::new(start, format!("只有修复能声明 `{word}`")).hint(format!("检查是只读的，探针什么都不碰。要改东西，另写一项修复：fix 名字() -> Outcome {word} \"/路径\" budget steps N total {{ … }}")));
                 }
-                "reads" | "stats" | "tightens" => {
+                "reads" | "stats" | "tightens" | "demotes" => {
                     self.bump();
                     let mut paths: Vec<StrLit> = Vec::new();
                     loop {
@@ -665,6 +665,7 @@ impl Parser {
                             ClauseKind::Reads(ps) if word == "reads" => Some(ps),
                             ClauseKind::Stats(ps) if word == "stats" => Some(ps),
                             ClauseKind::Tightens(ps) if word == "tightens" => Some(ps),
+                            ClauseKind::Demotes(ps) if word == "demotes" => Some(ps),
                             _ => None,
                         });
                         if earlier.flatten().chain(&paths).any(|p| p.value == path.value) {
@@ -678,7 +679,8 @@ impl Parser {
                     match word.as_str() {
                         "reads" => ClauseKind::Reads(paths),
                         "stats" => ClauseKind::Stats(paths),
-                        _ => ClauseKind::Tightens(paths),
+                        "tightens" => ClauseKind::Tightens(paths),
+                        _ => ClauseKind::Demotes(paths),
                     }
                 }
                 "sees" => {
@@ -726,7 +728,7 @@ impl Parser {
                     ClauseKind::Total
                 }
                 "writes" | "deletes" | "net" | "connects" | "sends" | "exec" | "execs" | "runs" | "spawns" if fix => {
-                    return Err(Diag::new(start, format!("修复不能声明 `{word}`")).hint("修复能做的动作只有一种：tightens \"/路径\"（去掉这个文件的“其他用户可写”）。不能写内容、不能删东西、不能联网、不能执行命令"));
+                    return Err(Diag::new(start, format!("修复不能声明 `{word}`")).hint("修复能做的动作只有两种：tightens \"/路径\"（去掉这个文件的“其他用户可写”）、demotes \"/路径\"（去掉这个文件的 SUID、SGID 位）。不能写内容、不能删东西、不能联网、不能执行命令"));
                 }
                 "writes" | "deletes" | "net" | "connects" | "sends" | "exec" | "execs" | "runs" | "spawns" => {
                     return Err(Diag::new(start, format!("阶段一的检查不能声明 `{word}`")).hint("检查是只读的：不能写文件、不能联网、不能执行命令。契约只有 reads、stats、sees、budget、total"));

@@ -1,0 +1,29 @@
+// 修复：去掉 /usr/bin/pkexec 的 SUID 位。
+//
+// 带着 SUID 位的程序，谁执行它都是以文件主人（多半是 root）的身份在跑：它自己有漏洞，
+// 普通用户就能借它拿到 root。pkexec 出过这样的事（CVE-2021-4034），补丁装上之前的处置
+// 就是去掉这一位。用不着 pkexec 的服务器上，去掉以后什么都不影响。
+//
+// 动作写在契约的 demotes 里：去掉这个文件的 SUID、SGID 位，别的权限位一位都不动。
+// 撤回是把特权位加回去，所以比别的动作多一道：文件在这之后被人动过，就不替它加回去。
+fix pkexec_setuid() -> Outcome
+    stats   "/usr/bin/pkexec"
+    demotes "/usr/bin/pkexec"
+    budget steps 200
+    total
+{
+    let mode = match fs::mode("/usr/bin/pkexec") {
+        Ok(mode) => mode,
+        Err(FsError::NotFound) => return Outcome::nothing("没有装 pkexec"),
+        Err(_) => return Outcome::failed("看不了 /usr/bin/pkexec 的权限"),
+    };
+    // 八进制的 4000 是 SUID，2000 是 SGID。
+    if mode & 0o6000 == 0 {
+        return Outcome::nothing("/usr/bin/pkexec 本来就没有 SUID、SGID 位");
+    }
+    match fs::demote("/usr/bin/pkexec") {
+        Ok(Some(change)) => Outcome::done(change, "去掉了 /usr/bin/pkexec 的 SUID、SGID 位"),
+        Ok(None) => Outcome::nothing("/usr/bin/pkexec 本来就没有 SUID、SGID 位"),
+        Err(_) => Outcome::failed("改不了 /usr/bin/pkexec 的权限"),
+    }
+}

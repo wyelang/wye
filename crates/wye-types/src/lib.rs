@@ -7,6 +7,7 @@
 //! - 类型对不上；
 //! - 算出来的值被丢掉、变量拿到值却没用过；
 //! - `match` 没有把每种情况写到、`let` 的模式不一定对得上；
+//! - 修复拿到的回执没有在每条路上恰好交代一次（[`once`]）；
 //! - 走不到的代码、没有给出结论的检查。
 //!
 //! 它**不管**权限、终止和预算：`fs::read` 读的路径在不在契约里、循环有没有上界，是后面几层的事。
@@ -19,6 +20,7 @@
 
 pub mod check;
 pub mod exhaust;
+pub mod once;
 
 pub use check::{check, check_module, check_with, module_program};
 

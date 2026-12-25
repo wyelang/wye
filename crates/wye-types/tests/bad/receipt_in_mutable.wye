@@ -1,0 +1,13 @@
+// 期望 7:13 回执不能放进可变的变量
+fix t() -> Outcome
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    let mut result = fs::tighten("/etc/a");
+    match result {
+        Ok(Some(change)) => Outcome::done(change, "改了"),
+        Ok(None) => Outcome::nothing("不用改"),
+        Err(_) => Outcome::failed("改不了"),
+    }
+}

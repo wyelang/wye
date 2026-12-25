@@ -3,7 +3,9 @@
 // 这是一项修复（fix），不是检查（check）：它会动手。
 // 能做的动作写在契约的 tightens 里：去掉这个文件的“其他用户可写”，别的什么都改不了。
 // 每个动作一次执行里最多做一次；动手之前，执行它的程序记下原样。
-// 只有给出 Outcome::done，改动才留下，同时交出撤回的凭据；给出别的结论，已经做的都改回去。
+// 真的改了，fs::tighten 交出一份回执（Change）。回执在每条路上都要恰好交代一次：
+// 交给 Outcome::done，改动留下，同时交出撤回的凭据；交给 Outcome::reverted，改回去。
+// 没有回执就写不出 Outcome::done——说“改了”的时候，一定真的改了。
 fix crontab_world_writable() -> Outcome
     stats    "/etc/crontab"
     tightens "/etc/crontab"
@@ -20,8 +22,8 @@ fix crontab_world_writable() -> Outcome
         return Outcome::nothing("/etc/crontab 本来就不让其他用户写");
     }
     match fs::tighten("/etc/crontab") {
-        Ok(true) => Outcome::done("/etc/crontab 不再让其他用户写"),
-        Ok(false) => Outcome::nothing("/etc/crontab 本来就不让其他用户写"),
+        Ok(Some(change)) => Outcome::done(change, "/etc/crontab 不再让其他用户写"),
+        Ok(None) => Outcome::nothing("/etc/crontab 本来就不让其他用户写"),
         Err(_) => Outcome::failed("改不了 /etc/crontab 的权限"),
     }
 }

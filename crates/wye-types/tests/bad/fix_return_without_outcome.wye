@@ -4,12 +4,11 @@ fix t() -> Outcome
     budget steps 200
     total
 {
-    let Ok(changed) = fs::tighten("/etc/a") else {
+    let Ok(change) = fs::tighten("/etc/a") else {
         return;
     };
-    if changed {
-        Outcome::done("改了")
-    } else {
-        Outcome::nothing("不用改")
+    match change {
+        Some(change) => Outcome::done(change, "改了"),
+        None => Outcome::nothing("不用改"),
     }
 }

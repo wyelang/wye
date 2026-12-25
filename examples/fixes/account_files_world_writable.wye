@@ -1,22 +1,29 @@
 // 修复：/etc/passwd 和 /etc/group 不该让其他用户可写。
 //
-// 两个动作，各写一处。要么都做成，要么都不留：第二个改不了的时候给出 Outcome::failed，
-// 第一个已经做的改动会被改回去——只有给出 Outcome::done，改动才留下。
+// 两个动作，各写一处，各交出一份回执（真的改了才有）。每份回执在每条路上都要恰好交代一次，
+// 所以“第二个改不了的时候第一个怎么办”不能不写：手里拿着第一份回执，就得说它是留下还是改回去。
+// 一项修复要么都留下、要么都不留：两份回执用 .with 并成一份，一起交给同一个结论。
 fix account_files_world_writable() -> Outcome
     tightens "/etc/passwd", "/etc/group"
     budget steps 300
     total
 {
-    // fs::tighten 交出来的是“改了没有”：true 是刚去掉，false 是本来就没有那一位。
+    // Ok(Some(回执)) 是刚去掉，Ok(None) 是本来就没有那一位，Err 是改不了。
     let Ok(passwd) = fs::tighten("/etc/passwd") else {
         return Outcome::failed("改不了 /etc/passwd 的权限");
     };
-    let Ok(group) = fs::tighten("/etc/group") else {
-        return Outcome::failed("改不了 /etc/group 的权限，/etc/passwd 的改动也不留");
-    };
-    if passwd || group {
-        Outcome::done("/etc/passwd 和 /etc/group 不再让其他用户写")
-    } else {
-        Outcome::nothing("/etc/passwd 和 /etc/group 本来就不让其他用户写")
+    match fs::tighten("/etc/group") {
+        Ok(Some(group)) => match passwd {
+            Some(passwd) => Outcome::done(passwd.with(group), "/etc/passwd 和 /etc/group 不再让其他用户写"),
+            None => Outcome::done(group, "/etc/group 不再让其他用户写"),
+        },
+        Ok(None) => match passwd {
+            Some(passwd) => Outcome::done(passwd, "/etc/passwd 不再让其他用户写"),
+            None => Outcome::nothing("/etc/passwd 和 /etc/group 本来就不让其他用户写"),
+        },
+        Err(_) => match passwd {
+            Some(passwd) => Outcome::reverted(passwd, "改不了 /etc/group 的权限，/etc/passwd 的改动改回去了"),
+            None => Outcome::failed("改不了 /etc/group 的权限"),
+        },
     }
 }

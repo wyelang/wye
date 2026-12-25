@@ -12,7 +12,7 @@ fn the_deepest_probes_can_be_written_out() {
         let mut done = 0;
         for name in SHAPES {
             // 修复写不成 Rust：它是节点解释执行的。
-            if name == "fix" {
+            if name == "fix" || name == "receipt" {
                 let (program, ..) = wye_bounds::check_source(&shape(name, deepest(name)), None).unwrap();
                 let fix = chitin::check(program).unwrap();
                 assert!(generate(&[Source { file: name, probe: &fix }]).unwrap_err().contains("是一项修复，不是探针"));
@@ -27,5 +27,5 @@ fn the_deepest_probes_can_be_written_out() {
         }
         done
     });
-    assert_eq!(small.unwrap().join().unwrap(), SHAPES.len() - 3);
+    assert_eq!(small.unwrap().join().unwrap(), SHAPES.len() - 4);
 }

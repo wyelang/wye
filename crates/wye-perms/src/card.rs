@@ -20,12 +20,14 @@ pub enum Kind {
     Skipped,
     /// 没有发现问题。
     Pass,
-    /// 修复：改了。只有这一种结论会把改动留下。
+    /// 修复：改了。只有这一种结论会把改动留下，而且要拿一份回执才写得出来。
     Done,
-    /// 修复：不用改。
+    /// 修复：不用改。什么都没有改。
     Nothing,
-    /// 修复：没改成。
+    /// 修复：没改成。什么都没有改。
     Failed,
+    /// 修复：没改成，已经做的改回去了。
+    Reverted,
 }
 
 /// 检查可能给出的一种结论。`Pass` 没有说明。
@@ -42,6 +44,8 @@ pub struct Card {
     stats: Vec<String>,
     /// 会被去掉“其他用户可写”的文件。只有修复有。
     tightens: Vec<String>,
+    /// 会被去掉 SUID、SGID 位的文件。只有修复有。
+    demotes: Vec<String>,
     fix: bool,
     ports: bool,
     procs: bool,
@@ -66,6 +70,7 @@ impl Card {
             reads: c.reads.iter().map(|g| g.path.clone()).collect(),
             stats: c.stats.iter().map(|g| g.path.clone()).collect(),
             tightens: c.tightens.iter().map(|g| g.path.clone()).collect(),
+            demotes: c.demotes.iter().map(|g| g.path.clone()).collect(),
             fix: program.is_fix(),
             ports: c.ports.is_some(),
             procs: c.procs.is_some(),
@@ -107,7 +112,7 @@ impl Card {
 
     /// 会做的动作，一样一行。检查没有。
     pub fn acts(&self) -> Vec<String> {
-        self.tightens.iter().map(|p| format!("去掉“其他用户可写”：{p}")).collect()
+        self.tightens.iter().map(|p| format!("去掉“其他用户可写”：{p}")).chain(self.demotes.iter().map(|p| format!("去掉 SUID、SGID 位：{p}"))).collect()
     }
 
     /// 这是不是一项修复的卡片。
@@ -181,7 +186,8 @@ impl Card {
         }
         if self.fix {
             out += "\n做不了的事\n  别的文件一律不看、不改；不能改内容、不能删东西、不能放宽权限、不能联网、不能执行命令\n";
-            out += "\n怎么撤回（执行它的程序守的规矩，不是这里核对的）\n  动手之前记下原样。只有给出“改了”，改动才留下，同时交出撤回的凭据；给出别的结论或者中途停下，已经做的都改回去\n";
+            out += "\n改动怎么交代（已核对：动作交出的每份回执，在每条路上恰好交代一次）\n  给出“改了”“没改成，改回去了”的时候手里一定有回执，这一次拿到的回执都在里面；给出“不用改”“没改成”的时候一份回执都没有拿到过\n";
+            out += "\n怎么撤回（执行它的程序守的规矩，不是这里核对的）\n  真的改了才交出回执，动手之前记下原样。给出“改了”，这一次的改动都留下，各交出一份撤回的凭据；给出别的结论、中途停下，已经做的都照原样改回去\n";
         } else {
             out += "\n碰不了的东西\n  别的文件一律看不了；不能写、不能联网、不能执行命令\n";
         }
@@ -194,6 +200,7 @@ impl Card {
                 Kind::Done => format!("  改了：{}\n", o.message),
                 Kind::Nothing => format!("  不用改：{}\n", o.message),
                 Kind::Failed => format!("  没改成：{}\n", o.message),
+                Kind::Reverted => format!("  没改成，改回去了：{}\n", o.message),
             };
         }
         out
@@ -220,6 +227,9 @@ impl Card {
         let mut parts = Vec::new();
         if !self.tightens.is_empty() {
             parts.push(format!("会去掉 {} 的“其他用户可写”", self.tightens.join("、")));
+        }
+        if !self.demotes.is_empty() {
+            parts.push(format!("会去掉 {} 的 SUID、SGID 位", self.demotes.join("、")));
         }
         if !self.reads.is_empty() {
             parts.push(format!("读 {}", self.reads.join("、")));

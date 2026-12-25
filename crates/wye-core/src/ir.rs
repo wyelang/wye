@@ -9,7 +9,7 @@
 //! 它保留了源程序的结构（块、if、match、for），没有拆成跳转：
 //! 有结构，“每个循环都有上界”才好核对。
 
-use crate::stdlib::{Field, Func, Variant};
+use crate::stdlib::{self, Field, Func, Variant};
 use crate::ty::Ty;
 
 /// 核心表示的版本。0 是没有自己定义函数的程序，1 是有的，2 是有函数带着契约的，
@@ -19,8 +19,10 @@ pub const VERSION_WITH_FUNCS: u32 = 1;
 pub const VERSION_WITH_CONTRACTS: u32 = 2;
 pub const VERSION_WITH_PROOFS: u32 = 3;
 pub const VERSION_WITH_ARRAYS: u32 = 4;
-/// 5 是修复：会动手改东西的程序（[`Program::is_fix`]）。格式是版本 4 的样子，契约里多一张 `tightens` 的表。
-pub const VERSION_WITH_ACTS: u32 = 5;
+/// 6 是修复：会动手改东西的程序（[`Program::is_fix`]）。格式是版本 4 的样子，契约里多两张表（`tightens`、`demotes`），
+/// 多一种类型（回执）。5 是没有回执的那一版修复，不再写、也不再收。
+pub const VERSION_WITH_ACTS: u32 = 6;
+pub const VERSION_WITHOUT_RECEIPTS: u32 = 5;
 
 pub type LocalId = u32;
 
@@ -234,6 +236,8 @@ pub struct Contract {
     pub stats: Vec<Grant>,
     /// 会被收紧权限的文件（去掉“其他用户可写”）。只有修复能写；检查和探针的这一项是空的。
     pub tightens: Vec<Grant>,
+    /// 会被去掉 SUID、SGID 位的文件。只有修复能写。
+    pub demotes: Vec<Grant>,
     /// 可以看监听端口表。
     pub ports: Option<At>,
     /// 可以看进程表。
@@ -241,6 +245,14 @@ pub struct Contract {
     pub steps: Option<Limit>,
     pub bytes: Option<Limit>,
     pub total: bool,
+}
+
+impl Contract {
+    /// 契约里写的全部动作：先是 `tightens` 的，再是 `demotes` 的。一次执行里每个最多做一次，
+    /// 做了的改动就照这里的先后编号。
+    pub fn acts(&self) -> impl Iterator<Item = (stdlib::Need, &Grant)> {
+        self.tightens.iter().map(|g| (stdlib::Need::Tighten, g)).chain(self.demotes.iter().map(|g| (stdlib::Need::Demote, g)))
+    }
 }
 
 /// 契约里的一个路径。

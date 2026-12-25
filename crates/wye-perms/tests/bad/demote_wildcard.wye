@@ -1,0 +1,12 @@
+// 期望 3:13 不能用通配符
+fix t() -> Outcome
+    demotes "/usr/bin/*"
+    budget steps 200
+    total
+{
+    match fs::demote("/usr/bin/*") {
+        Ok(Some(change)) => Outcome::done(change, "去掉了"),
+        Ok(None) => Outcome::nothing("本来就没有"),
+        Err(_) => Outcome::failed("改不了"),
+    }
+}

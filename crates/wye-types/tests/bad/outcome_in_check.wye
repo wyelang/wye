@@ -1,7 +1,7 @@
-// 期望 6:5 只有修复里能用 `Outcome::done`
+// 期望 6:5 只有修复里能用 `Outcome::nothing`
 check t() -> Finding
     budget steps 200
     total
 {
-    Outcome::done("改了")
+    Outcome::nothing("不用改")
 }

@@ -1,4 +1,4 @@
-// 期望 14:27 同一个文件的同一个动作只写一处
+// 期望 15:27 同一个文件的同一个动作只写一处
 fix t() -> Outcome
     stats "/etc/b"
     tightens "/etc/a"
@@ -7,13 +7,15 @@ fix t() -> Outcome
 {
     if fs::exists("/etc/b") {
         match fs::tighten("/etc/a") {
-            Ok(_) => Outcome::done("改了"),
+            Ok(Some(change)) => Outcome::done(change, "改了"),
+            Ok(None) => Outcome::nothing("不用改"),
             Err(_) => Outcome::failed("改不了"),
         }
     } else {
         match fs::tighten("/etc/a") {
-            Ok(_) => Outcome::done("也改了"),
-            Err(_) => Outcome::failed("改不了"),
+            Ok(Some(change)) => Outcome::done(change, "也改了"),
+            Ok(None) => Outcome::nothing("也不用改"),
+            Err(_) => Outcome::failed("也改不了"),
         }
     }
 }

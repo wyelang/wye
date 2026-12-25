@@ -1,9 +1,9 @@
-// 期望 7:5 这里算出了一个 Result<Bool, FsError>，却没有用它
+// 期望 7:5 这里算出了一个 Result<Option<Change>, FsError>，却没有用它
 fix t() -> Outcome
     tightens "/etc/a"
     budget steps 200
     total
 {
     fs::tighten("/etc/a");
-    Outcome::done("改了")
+    Outcome::nothing("不用改")
 }

@@ -1,0 +1,8 @@
+// 期望 3:13 demotes 后面的路径，写成字符串
+fix t() -> Outcome
+    demotes /usr/bin/a
+    budget steps 200
+    total
+{
+    Outcome::nothing("不用改")
+}

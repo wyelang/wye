@@ -1,11 +1,12 @@
-// 期望 8:18 修复里不能用 `Finding::pass`
+// 期望 9:21 修复里不能用 `Finding::pass`
 fix t() -> Outcome
     tightens "/etc/a"
     budget steps 200
     total
 {
     match fs::tighten("/etc/a") {
-        Ok(_) => Finding::pass(),
+        Ok(Some(change)) => Outcome::done(change, "改了"),
+        Ok(None) => Finding::pass(),
         Err(_) => Outcome::failed("改不了"),
     }
 }

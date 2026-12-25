@@ -1,5 +1,6 @@
 //! 照着语法随机造程序。解释器的差分测试造检查，`wye-rust` 的造探针。
 
+#[derive(Clone)]
 pub struct Rng(pub u64);
 
 impl Rng {
@@ -40,6 +41,7 @@ pub enum T {
     Nums,
 }
 
+#[derive(Clone)]
 struct Var {
     name: String,
     ty: T,
@@ -50,6 +52,7 @@ struct Var {
 }
 
 /// 程序自己定义的一个函数：名字，各个参数的类型，交出来的类型，被调用过没有。
+#[derive(Clone)]
 struct Helper {
     name: String,
     params: Vec<T>,
@@ -356,6 +359,7 @@ pub const FILES: [&str; 3] = ["/etc/a", "/etc/b", "/etc/c"];
 pub const DIR: &str = "/etc/d/";
 
 /// 造一个程序。保证语法、类型、权限都对；预算那一层可能会拒（算术可能溢出、圈数没有上界、契约里的关系守不住）。
+#[derive(Clone)]
 pub struct Gen {
     rng: Rng,
     /// 正在造的函数保证了结果和参数的关系的话，多半守得住的几种交法。
@@ -376,7 +380,28 @@ pub struct Gen {
     procs: bool,
     /// 造的是修复的话：它给的是修复的结论，程序体里（不在循环里、不在函数里）对这几个文件各动一次手。
     fix: bool,
-    tightens: [bool; 3],
+    /// 对第 i 个文件动没动手；动了的话，是不是去掉 SUID、SGID 位（不是就是去掉“其他用户可写”）。
+    acts: [Option<bool>; 3],
+    /// 手里还没有交代的回执，按拿到的先后。后面每一处离开，都要把它们一份不落地交代掉。
+    held: Vec<Held>,
+    /// 这项修复里放回执的变量已经有多少个（一项修复最多 64 个）。
+    once: usize,
+    /// 回执都当场拆开，不包着留到后面：包着的每一处离开都要再拆一遍，变量就多了。
+    frugal: bool,
+}
+
+/// 一项修复里放回执和结论的变量最多这么多个（`wye_core::rules::MAX_ONCE`）。
+const MAX_ONCE: usize = 64;
+
+/// 一份还没有交代的回执放在哪个变量里，包了几层。
+#[derive(Clone)]
+enum Held {
+    /// `Change`：一定有。
+    Sure(String),
+    /// `Option<Change>`：真的改了才有。
+    Maybe(String),
+    /// `Result<Option<Change>, FsError>`：动手的结果原样留着。
+    Whole(String),
 }
 
 impl Gen {
@@ -737,37 +762,98 @@ impl Gen {
             return self.expr(ty, 2);
         }
         if self.fix {
-            return self.rng.pick(&["Outcome::done(\"甲\")", "Outcome::done(\"丁\")", "Outcome::nothing(\"乙\")", "Outcome::failed(\"丙\")"]).into();
+            let held = self.held.clone();
+            return self.settle(&held, None);
         }
         self.rng.pick(&["Finding::pass()", "Finding::hit(\"甲\")", "Finding::hit(\"乙\")", "Finding::skipped(\"丙\")"]).into()
     }
 
+    /// 修复的结论：手里的回执一份不落地交代掉。`got` 是已经拆出来、并到一起的那一份。
+    /// 真的有回执，就留下或者改回去；一份都没有，才说得了“不用改”“没改成”。
+    fn settle(&mut self, held: &[Held], got: Option<String>) -> String {
+        let Some((first, rest)) = held.split_first() else {
+            return match got {
+                Some(c) => format!("Outcome::{}", self.rng.pick(&["done(#, \"甲\")", "done(#, \"丁\")", "reverted(#, \"戊\")"]).replace('#', &c)),
+                None => self.rng.pick(&["Outcome::nothing(\"乙\")", "Outcome::failed(\"丙\")"]).into(),
+            };
+        };
+        // 两份并成一份，谁在前面都行。
+        let flip = self.rng.chance(50);
+        let join = |got: &Option<String>, v: &str| match got {
+            Some(c) if flip => format!("{v}.with({c})"),
+            Some(c) => format!("{c}.with({v})"),
+            None => v.to_string(),
+        };
+        match first {
+            Held::Sure(name) => self.settle(rest, Some(join(&got, name))),
+            Held::Maybe(name) => {
+                let v = self.fresh();
+                self.once += 1;
+                let (yes, no) = (self.settle(rest, Some(join(&got, &v))), self.settle(rest, got));
+                if self.rng.chance(50) {
+                    format!("match {name} {{ Some({v}) => {yes}, None => {no} }}")
+                } else {
+                    format!("match {name} {{ None => {no}, Some({v}) => {yes} }}")
+                }
+            }
+            Held::Whole(name) => {
+                let v = self.fresh();
+                self.once += 1;
+                let (yes, no, failed) = (self.settle(rest, Some(join(&got, &v))), self.settle(rest, got.clone()), self.settle(rest, got));
+                format!("match {name} {{ Ok(Some({v})) => {yes}, Ok(None) => {no}, Err(_) => {failed} }}")
+            }
+        }
+    }
+
     /// 对第 i 个文件动一次手。只在程序体的最外面一层叫它：每个文件一处，不在循环里。
     fn act(&mut self, i: usize) -> String {
-        let f = FILES[i];
-        self.tightens[i] = true;
-        match self.rng.below(5) {
-            // 改不了就离开；改了没有，留在一个变量里。
+        let demote = self.rng.chance(40);
+        self.acts[i] = Some(demote);
+        let call = format!("fs::{}(\"{}\")", if demote { "demote" } else { "tighten" }, FILES[i]);
+        let v = self.fresh();
+        self.once += 1;
+        // 真的改了，当场带着这一份（和手里原有的）离开。
+        let leave = |g: &mut Gen| {
+            g.held.push(Held::Sure(v.clone()));
+            let out = g.finding();
+            g.held.pop();
+            out
+        };
+        let shape = if self.frugal { 2 + self.rng.below(5) } else { self.rng.below(8) };
+        match shape {
+            // 改不了就离开；改了没有，留在一个变量里，后面每一处离开都要拆开来交代。
             0 | 1 => {
-                let (v, bail) = (self.fresh(), self.finding());
-                self.declare(&v, T::Bool, false, false);
-                format!("let Ok({v}) = fs::tighten(\"{f}\") else {{ return {bail}; }}; ")
+                let bail = self.finding();
+                self.held.push(Held::Maybe(v.clone()));
+                format!("let Ok({v}) = {call} else {{ return {bail}; }}; ")
             }
-            // 三种结果各走各的；改不了有时接着往下走。
+            // 真的改了才往下走：没改、改不了都离开。
             2 => {
+                let bail = self.finding();
+                self.held.push(Held::Sure(v.clone()));
+                format!("let Ok(Some({v})) = {call} else {{ return {bail}; }}; ")
+            }
+            // 结果原样留着。
+            3 if !self.frugal => {
+                self.held.push(Held::Whole(v.clone()));
+                format!("let {v} = {call}; ")
+            }
+            // 三种结果各走各的：真的改了当场离开；改不了有时接着往下走。
+            3..=5 => {
+                let gone = leave(self);
                 let bail = if self.rng.chance(70) { format!("return {};", self.finding()) } else { String::new() };
-                format!("match fs::tighten(\"{f}\") {{ Ok(true) => {{}}, Ok(false) => {{}}, Err(_) => {{ {bail} }} }} ")
+                format!("match {call} {{ Ok(Some({v})) => {{ return {gone}; }}, Ok(None) => {{}}, Err(_) => {{ {bail} }} }} ")
             }
             // 有条件才动手：这一次执行里可能根本没做。
-            3 => {
-                let (c, bail) = (self.expr(T::Bool, 2), self.finding());
-                format!("if {c} {{ match fs::tighten(\"{f}\") {{ Ok(_) => {{}}, Err(_) => {{ return {bail}; }} }} }} ")
+            6 => {
+                let (c, gone, bail) = (self.expr(T::Bool, 2), leave(self), self.finding());
+                format!("if {c} {{ match {call} {{ Ok(Some({v})) => {{ return {gone}; }}, Ok(None) => {{}}, Err(_) => {{ return {bail}; }} }} }} ")
             }
-            // 改不了当成没改。
+            // 改不了当成没改。中间那个 `changed` 也是一个放回执的变量。
             _ => {
-                let v = self.fresh();
-                self.declare(&v, T::Bool, false, false);
-                format!("let {v} = match fs::tighten(\"{f}\") {{ Ok(changed) => changed, Err(_) => false }}; ")
+                self.once += 1;
+                self.held.push(Held::Maybe(v.clone()));
+                format!("let {v}: Option<Change> = match {call} {{ Ok(changed) => changed, Err(_) => None }}; ")
             }
         }
     }
@@ -1051,7 +1137,7 @@ impl Gen {
     }
 
     fn new(seed: u64) -> Gen {
-        let mut g = Gen { probe: None, outside: false, answers: Vec::new(), helpers: Vec::new(), rng: Rng(seed | 1), vars: Vec::new(), count: 0, loops: 0, reads: [false; 3], stats: [false; 3], dir: false, ports: false, procs: false, fix: false, tightens: [false; 3] };
+        let mut g = Gen { probe: None, outside: false, answers: Vec::new(), helpers: Vec::new(), rng: Rng(seed | 1), vars: Vec::new(), count: 0, loops: 0, reads: [false; 3], stats: [false; 3], dir: false, ports: false, procs: false, fix: false, acts: [None; 3], held: Vec::new(), once: 0, frugal: false };
         (0..20).for_each(|_| _ = g.rng.below(2));
         g
     }
@@ -1146,6 +1232,20 @@ impl Gen {
 
     /// 一项检查的源文本；前面造的函数都会被调用到。八个里有一个是修复：对一到三个文件各动一次手，夹在别的话中间。
     fn check(&mut self) -> String {
+        let before = self.clone();
+        let text = self.main();
+        if self.once <= MAX_ONCE {
+            return text;
+        }
+        // 包着留下来的回执，每一处离开都要拆开一遍，放回执的变量就超过了上限：照原样重造一遍，这一次回执都当场拆开。
+        *self = before;
+        self.frugal = true;
+        let text = self.main();
+        assert!(self.once <= MAX_ONCE);
+        text
+    }
+
+    fn main(&mut self) -> String {
         let g = self;
         let mut body = String::new();
         g.fix = g.rng.chance(12);
@@ -1183,8 +1283,13 @@ impl Gen {
         contract += if g.ports { "sees ports " } else { "" };
         contract += if g.procs { "sees procs " } else { "" };
         if g.fix {
-            let tightens: Vec<String> = FILES.iter().enumerate().filter(|(i, _)| g.tightens[*i]).map(|(_, f)| format!("\"{f}\"")).collect();
-            return format!("fix t() -> Outcome {contract}tightens {} budget steps 1 total {{ {body} }}", tightens.join(", "));
+            for (word, demote) in [("tightens", false), ("demotes", true)] {
+                let paths: Vec<String> = FILES.iter().enumerate().filter(|(i, _)| g.acts[*i] == Some(demote)).map(|(_, f)| format!("\"{f}\"")).collect();
+                if !paths.is_empty() {
+                    contract += &format!("{word} {} ", paths.join(", "));
+                }
+            }
+            return format!("fix t() -> Outcome {contract}budget steps 1 total {{ {body} }}");
         }
         format!("check t() -> Finding {contract}budget steps 1 total {{ {body} }}")
     }

@@ -1,0 +1,12 @@
+// 期望 8:29 Outcome::nothing 和 Outcome::failed 说的是“什么都没改”，手里还有回执的时候不能用
+fix t() -> Outcome
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    match fs::tighten("/etc/a") {
+        Ok(Some(change)) => Outcome::failed("改是改了，但是不想认"),
+        Ok(None) => Outcome::nothing("不用改"),
+        Err(_) => Outcome::failed("改不了"),
+    }
+}

@@ -22,6 +22,8 @@ pub struct Policy {
     pub stats: Vec<String>,
     /// 修复可以改（去掉“其他用户可写”）的范围。不写就是什么都不许改。
     pub tightens: Vec<String>,
+    /// 修复可以去掉 SUID、SGID 位的范围。不写就是哪个文件的都不许去。
+    pub demotes: Vec<String>,
     pub ports: bool,
     pub procs: bool,
     /// 契约里的步数预算最多写到多少。
@@ -72,6 +74,12 @@ impl Policy {
                 return Err(Diag::new(span(g.at), format!("{who}不允许改 \"{}\"", g.path)).hint(hint));
             }
         }
+        for g in &contract.demotes {
+            if !covers(&self.demotes, &g.path) {
+                let hint = if self.demotes.is_empty() { format!("{who}不允许去掉任何文件的 SUID、SGID 位") } else { format!("允许去掉 SUID、SGID 位的范围：{}（以 / 结尾的是整个目录）", scope(&self.demotes.iter().collect::<Vec<_>>())) };
+                return Err(Diag::new(span(g.at), format!("{who}不允许去掉 \"{}\" 的 SUID、SGID 位", g.path)).hint(hint));
+            }
+        }
         if let (Some(at), false) = (contract.ports, self.ports) {
             return Err(Diag::new(span(at), format!("{who}不允许看监听端口表")));
         }
@@ -98,6 +106,7 @@ impl Policy {
     /// reads /etc/ /var/log/auth.log
     /// stats /boot/
     /// tightens /etc/cron.d/
+    /// demotes /usr/local/bin/
     /// sees  ports procs
     /// steps 1_000_000
     /// bytes 1M
@@ -118,7 +127,7 @@ impl Policy {
                     rules::message(&name).map_err(|p| at(format!("名字不行：{}", p.msg)))?;
                     policy.name = name;
                 }
-                "reads" | "stats" | "tightens" => {
+                "reads" | "stats" | "tightens" | "demotes" => {
                     for scope in rest {
                         let file = scope.strip_suffix('/').unwrap_or(scope);
                         if file.is_empty() {
@@ -128,7 +137,8 @@ impl Policy {
                         let list = match word {
                             "reads" => &mut policy.reads,
                             "stats" => &mut policy.stats,
-                            _ => &mut policy.tightens,
+                            "tightens" => &mut policy.tightens,
+                            _ => &mut policy.demotes,
                         };
                         if !list.iter().any(|s| s == scope) {
                             list.push(scope.to_string());
@@ -152,7 +162,7 @@ impl Policy {
                         return Err(at(format!("`{word}` 写了两次")));
                     }
                 }
-                other => return Err(at(format!("不认识 `{other}`。能写的只有 name、reads、stats、tightens、sees、steps、bytes"))),
+                other => return Err(at(format!("不认识 `{other}`。能写的只有 name、reads、stats、tightens、demotes、sees、steps、bytes"))),
             }
         }
         Ok(policy)
@@ -179,8 +189,8 @@ mod tests {
 
     #[test]
     fn a_policy_file_reads_back() {
-        let p = Policy::parse("# 注释\nname  示例\n\nreads /etc/ /var/log/auth.log   # 行尾注释\nreads /opt/\nstats /boot/\ntightens /etc/cron.d/ /etc/crontab\nsees  ports procs\nsteps 1_000_000\nbytes 1M\n").unwrap();
-        assert_eq!(p, Policy { name: "示例".into(), reads: vec!["/etc/".into(), "/var/log/auth.log".into(), "/opt/".into()], stats: vec!["/boot/".into()], tightens: vec!["/etc/cron.d/".into(), "/etc/crontab".into()], ports: true, procs: true, max_steps: Some(1_000_000), max_bytes: Some(1 << 20) });
+        let p = Policy::parse("# 注释\nname  示例\n\nreads /etc/ /var/log/auth.log   # 行尾注释\nreads /opt/\nstats /boot/\ntightens /etc/cron.d/ /etc/crontab\ndemotes /usr/local/bin/\nsees  ports procs\nsteps 1_000_000\nbytes 1M\n").unwrap();
+        assert_eq!(p, Policy { name: "示例".into(), reads: vec!["/etc/".into(), "/var/log/auth.log".into(), "/opt/".into()], stats: vec!["/boot/".into()], tightens: vec!["/etc/cron.d/".into(), "/etc/crontab".into()], demotes: vec!["/usr/local/bin/".into()], ports: true, procs: true, max_steps: Some(1_000_000), max_bytes: Some(1 << 20) });
         // 什么都没写：什么都不允许。
         assert_eq!(Policy::parse("").unwrap(), Policy::default());
         for (bad, why) in [

@@ -1,0 +1,8 @@
+// 期望 3:27 demotes 里 "/usr/bin/a" 写了两次
+fix t() -> Outcome
+    demotes "/usr/bin/a", "/usr/bin/a"
+    budget steps 200
+    total
+{
+    Outcome::nothing("不用改")
+}

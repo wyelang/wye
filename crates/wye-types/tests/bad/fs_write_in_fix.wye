@@ -5,5 +5,5 @@ fix t() -> Outcome
     total
 {
     fs::write("/etc/a", "x");
-    Outcome::done("改了")
+    Outcome::nothing("不用改")
 }

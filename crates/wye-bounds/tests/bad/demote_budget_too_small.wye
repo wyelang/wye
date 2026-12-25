@@ -1,0 +1,12 @@
+// 期望 4:12 契约只给了 70 步
+fix t() -> Outcome
+    demotes "/usr/bin/a"
+    budget steps 70
+    total
+{
+    match fs::demote("/usr/bin/a") {
+        Ok(Some(change)) => Outcome::done(change, "去掉了"),
+        Ok(None) => Outcome::nothing("本来就没有"),
+        Err(_) => Outcome::failed("改不了"),
+    }
+}

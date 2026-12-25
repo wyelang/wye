@@ -1,0 +1,8 @@
+// 期望 3:5 只有修复能声明 `demotes`
+probe p(line: Str max 1K) -> Bool
+    demotes "/usr/bin/a"
+    budget steps 200
+    total
+{
+    line.is_empty()
+}

@@ -15,8 +15,9 @@ fix t() -> Outcome
         let Ok(changed) = fs::tighten("/etc/a") else {
             return Outcome::failed("改不了");
         };
-        if changed {
-            return Outcome::done("改了");
+        match changed {
+            Some(change) => return Outcome::done(change, "改了"),
+            None => {}
         }
     }
     Outcome::nothing("不用改")

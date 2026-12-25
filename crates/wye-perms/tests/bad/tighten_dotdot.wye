@@ -5,7 +5,8 @@ fix t() -> Outcome
     total
 {
     match fs::tighten("/etc/../root/a") {
-        Ok(_) => Outcome::done("改了"),
+        Ok(Some(change)) => Outcome::done(change, "改了"),
+        Ok(None) => Outcome::nothing("不用改"),
         Err(_) => Outcome::failed("改不了"),
     }
 }

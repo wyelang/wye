@@ -7,10 +7,11 @@ fix t() -> Outcome
     for i in 0..3 {
         if i == 2 {
             match fs::tighten("/etc/a") {
-                Ok(_) => return Outcome::done("改了"),
+                Ok(Some(change)) => return Outcome::done(change, "改了"),
+                Ok(None) => return Outcome::nothing("不用改"),
                 Err(_) => return Outcome::failed("改不了"),
             }
         }
     }
-    Outcome::nothing("不用改")
+    Outcome::nothing("没有轮到")
 }

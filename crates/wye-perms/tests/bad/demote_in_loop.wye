@@ -1,0 +1,17 @@
+// 期望 9:19 动作不能写在循环里
+fix t() -> Outcome
+    demotes "/usr/bin/a"
+    budget steps 2000
+    total
+{
+    for i in 0..3 {
+        if i == 2 {
+            match fs::demote("/usr/bin/a") {
+                Ok(Some(change)) => return Outcome::done(change, "去掉了"),
+                Ok(None) => return Outcome::nothing("本来就没有"),
+                Err(_) => return Outcome::failed("改不了"),
+            }
+        }
+    }
+    Outcome::nothing("没有轮到")
+}

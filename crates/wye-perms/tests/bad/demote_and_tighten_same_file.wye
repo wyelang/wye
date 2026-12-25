@@ -1,0 +1,19 @@
+// 期望 4:13 "/usr/bin/a" 已经写在 tightens 里了
+fix t() -> Outcome
+    tightens "/usr/bin/a"
+    demotes "/usr/bin/a"
+    budget steps 400
+    total
+{
+    let Ok(first) = fs::tighten("/usr/bin/a") else {
+        return Outcome::failed("改不了");
+    };
+    match first {
+        Some(first) => match fs::demote("/usr/bin/a") {
+            Ok(Some(second)) => Outcome::done(first.with(second), "两样都改了"),
+            Ok(None) => Outcome::done(first, "改了"),
+            Err(_) => Outcome::reverted(first, "改不了，改回去了"),
+        },
+        None => Outcome::nothing("不用改"),
+    }
+}

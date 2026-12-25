@@ -16,6 +16,8 @@ enum Right<'a> {
     Stat(&'a str),
     /// 去掉这个文件的“其他用户可写”。只有修复有。
     Tighten(&'a str),
+    /// 去掉这个文件的 SUID、SGID 位。只有修复有。
+    Demote(&'a str),
     Ports,
     Procs,
 }
@@ -26,6 +28,7 @@ impl fmt::Display for Right<'_> {
             Right::Read(path) => write!(f, "读 {path}"),
             Right::Stat(path) => write!(f, "看 {path} 的属性"),
             Right::Tighten(path) => write!(f, "改 {path}"),
+            Right::Demote(path) => write!(f, "去掉 {path} 的 SUID、SGID 位"),
             Right::Ports => f.write_str("看监听端口表"),
             Right::Procs => f.write_str("看进程表"),
         }
@@ -48,13 +51,13 @@ pub fn check(p: &Program) -> R<()> {
         return pure(p);
     }
     // 动作只有修复能声明，修复至少声明一个。
-    if !p.is_fix() && !c.tightens.is_empty() {
+    if !p.is_fix() && c.acts().next().is_some() {
         return Err("只有修复的契约里能有动作".into());
     }
-    if p.is_fix() && c.tightens.is_empty() {
+    if p.is_fix() && c.acts().next().is_none() {
         return Err("修复的契约里没有动作".into());
     }
-    if c.reads.len() + c.stats.len() + c.tightens.len() > MAX_PATHS {
+    if c.reads.len() + c.stats.len() + c.tightens.len() + c.demotes.len() > MAX_PATHS {
         return Err(format!("契约里的路径超过了 {MAX_PATHS} 个"));
     }
 
@@ -75,6 +78,17 @@ pub fn check(p: &Program) -> R<()> {
             return Err(format!("契约里要改的 {} 写了两次", g.path));
         }
         declared.push(Right::Tighten(&g.path));
+    }
+    // 去掉 SUID、SGID 位的又是一张表。同一个文件一项修复里只做一种动作：撤回的凭据上，“改之前、改之后”各是各的。
+    for (i, g) in c.demotes.iter().enumerate() {
+        rules::path(&g.path).map_err(|e| e.msg)?;
+        if c.demotes[..i].iter().any(|h| h.path == g.path) {
+            return Err(format!("契约里要去掉 SUID、SGID 位的 {} 写了两次", g.path));
+        }
+        if c.tightens.iter().any(|h| h.path == g.path) {
+            return Err(format!("契约里对 {} 写了两种动作", g.path));
+        }
+        declared.push(Right::Demote(&g.path));
     }
     declared.extend(c.ports.map(|_| Right::Ports));
     declared.extend(c.procs.map(|_| Right::Procs));
@@ -100,7 +114,7 @@ pub fn check(p: &Program) -> R<()> {
 /// 探针什么都不碰，也不下结论。内存预算只有用了数组的探针才有。
 fn pure(p: &Program) -> R<()> {
     let c = &p.contract;
-    if !c.reads.is_empty() || !c.stats.is_empty() || !c.tightens.is_empty() || c.ports.is_some() || c.procs.is_some() || (c.bytes.is_some() && !p.uses_arrays()) {
+    if !c.reads.is_empty() || !c.stats.is_empty() || c.acts().next().is_some() || c.ports.is_some() || c.procs.is_some() || (c.bytes.is_some() && !p.uses_arrays()) {
         return Err("探针的契约里只能有步数预算和 total（用了数组的还有内存预算）".into());
     }
     let mut bad = None;
@@ -112,17 +126,21 @@ fn pure(p: &Program) -> R<()> {
 }
 
 fn call<'a>(f: Func, args: &'a [Expr], inside: bool, declared: &[Right], used: &mut [bool], outcomes: &mut Vec<(Func, &'a str)>) -> R<()> {
-    // 要求写成字面量的参数（路径、结论的说明）确实是字面量。这种函数都不是方法，字面量都是第一个参数。
+    // 要求写成字面量的参数（路径、结论的说明）确实是字面量。这种函数都不是方法，最多一个这样的参数：
+    // 它是第几个参数，就看第几个实际参数。
     let mut text = "";
-    if f.params().first().is_some_and(|p| p.literal) {
-        match args.first().map(|a| &a.kind) {
+    if let Some(i) = f.params().iter().position(|p| p.literal) {
+        if f.method().is_some() {
+            return Err(format!("{} 是方法，不该有写成字面量的参数", f.name()));
+        }
+        match args.get(i).map(|a| &a.kind) {
             Some(ExprKind::Str(s)) => text = s,
             _ => return Err(format!("{} 的参数只能直接写成字符串", f.name())),
         }
     }
     if let Some(need) = f.needs() {
         match need {
-            Need::Read | Need::Stat | Need::Tighten => rules::path(text).map_err(|e| e.msg)?,
+            Need::Read | Need::Stat | Need::Tighten | Need::Demote => rules::path(text).map_err(|e| e.msg)?,
             Need::Dir => rules::dir(text).map_err(|e| e.msg)?,
             Need::Ports | Need::Procs => {}
         }
@@ -131,15 +149,16 @@ fn call<'a>(f: Func, args: &'a [Expr], inside: bool, declared: &[Right], used: &
             Need::Read | Need::Dir => Right::Read(text),
             Need::Stat => Right::Stat(text),
             Need::Tighten => Right::Tighten(text),
+            Need::Demote => Right::Demote(text),
             Need::Ports => Right::Ports,
             Need::Procs => Right::Procs,
         };
         if let Some(i) = declared.iter().position(|d| *d == right) {
             // 动作一次执行里最多做一次：不在循环里，整个程序里只有一处。
-            if need == Need::Tighten && inside {
+            if need.acts() && inside {
                 return Err(format!("{right}的动作写在了循环里"));
             }
-            if need == Need::Tighten && used[i] {
+            if need.acts() && used[i] {
                 return Err(format!("{right}的动作写了两处"));
             }
             used[i] = true;

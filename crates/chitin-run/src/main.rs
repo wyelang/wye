@@ -25,6 +25,7 @@ const USAGE: &str = "\
     mode /etc/shadow 0640    file /etc/motd hello\\n    frozen /etc/motd
 
   修复只有给出“改了”才把改动留下，同时印出撤回的凭据；给出别的结论或者中途停下，已经做的都改回去。
+  凭据等于“把去掉的那几位加回去”的许可，照原样留好，别给不该有它的人。
   run 不执行修复，fix 不执行检查。
 
 退出码：0 没有发现问题（check：全部放行；fix：改了或者不用改；undo：都改回去了）；1 命中；3 查不了（fix：没改成或者中途停下）；
@@ -108,7 +109,7 @@ fn check(args: &[String]) -> Result<u8, String> {
 fn describe(a: &Admitted) -> String {
     let c = &a.program().contract;
     let paths = |label: &str, list: &[wye_core::ir::Grant]| (!list.is_empty()).then(|| format!("{label} {}", list.iter().map(|g| g.path.as_str()).collect::<Vec<_>>().join("、")));
-    let mut parts: Vec<String> = [paths("会去掉“其他用户可写”", &c.tightens), paths("读", &c.reads), paths("看属性", &c.stats)].into_iter().flatten().collect();
+    let mut parts: Vec<String> = [paths("会去掉“其他用户可写”", &c.tightens), paths("会去掉 SUID、SGID 位", &c.demotes), paths("读", &c.reads), paths("看属性", &c.stats)].into_iter().flatten().collect();
     parts.extend(c.ports.map(|_| "看监听端口表".to_string()));
     parts.extend(c.procs.map(|_| "看进程表".to_string()));
     if parts.is_empty() {
@@ -231,6 +232,7 @@ fn fix(args: &[String]) -> Result<u8, String> {
             "done" => format!("改了：{message}"),
             "nothing" => format!("不用改：{message}"),
             "failed" => format!("没改成：{message}"),
+            "reverted" => format!("没改成，改回去了：{message}"),
             _ => format!("中途停下：{message}"),
         };
         println!("{text}");
@@ -255,6 +257,7 @@ fn fixed_verdict(fixed: &Fixed) -> (u8, &'static str, String) {
         Ok(Outcome::Done(m)) => (0, "done", m.to_string()),
         Ok(Outcome::Nothing(m)) => (0, "nothing", m.to_string()),
         Ok(Outcome::Failed(m)) => (3, "failed", m.to_string()),
+        Ok(Outcome::Reverted(m)) => (3, "reverted", m.to_string()),
         Err(stop) => (3, "stopped", stop.to_string()),
     };
     (if fixed.stuck.is_empty() { code } else { 5 }, word, message)

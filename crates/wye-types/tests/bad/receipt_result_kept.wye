@@ -1,0 +1,9 @@
+// 期望 8:5 `result`（Result<Option<Change>, FsError>，里面可能有回执）还没有交代，这条路就到头了
+fix t() -> Outcome
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    let result = fs::tighten("/etc/a");
+    Outcome::nothing("不用改")
+}

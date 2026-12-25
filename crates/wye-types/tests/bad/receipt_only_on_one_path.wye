@@ -1,0 +1,17 @@
+// 期望 11:19 回执 `change` 在这几条路上的交代不一样
+fix t() -> Outcome
+    stats "/etc/b"
+    tightens "/etc/a"
+    budget steps 400
+    total
+{
+    let Ok(Some(change)) = fs::tighten("/etc/a") else {
+        return Outcome::nothing("不用改，或者改不了");
+    };
+    let outcome = if fs::exists("/etc/b") {
+        Outcome::done(change, "改了")
+    } else {
+        Outcome::nothing("没有 /etc/b")
+    };
+    outcome
+}

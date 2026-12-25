@@ -1,0 +1,12 @@
+// 期望 8:55 回执 `change` 前面已经交出去了
+fix t() -> Outcome
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    match fs::tighten("/etc/a") {
+        Ok(Some(change)) => Outcome::done(change.with(change), "改了"),
+        Ok(None) => Outcome::nothing("不用改"),
+        Err(_) => Outcome::failed("改不了"),
+    }
+}

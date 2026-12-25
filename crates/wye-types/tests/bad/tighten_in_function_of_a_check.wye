@@ -1,7 +1,7 @@
 // 期望 3:11 只有修复里能用 `fs::tighten`
 fn quiet(line: Str) -> Bool {
     match fs::tighten("/etc/a") {
-        Ok(changed) => changed,
+        Ok(_) => true,
         Err(_) => line.is_empty(),
     }
 }

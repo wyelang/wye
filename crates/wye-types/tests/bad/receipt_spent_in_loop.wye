@@ -1,0 +1,17 @@
+// 期望 13:13 循环里把外面的回执 `change` 交出去了
+fix t() -> Outcome
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    let Ok(Some(change)) = fs::tighten("/etc/a") else {
+        return Outcome::nothing("不用改，或者改不了");
+    };
+    for i in 0..3 {
+        if i == 1 {
+            let again = change;
+            break;
+        }
+    }
+    Outcome::nothing("不用改")
+}

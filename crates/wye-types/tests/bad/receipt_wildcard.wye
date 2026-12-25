@@ -1,0 +1,11 @@
+// 期望 8:12 这里的值是 Option<Change>，里面可能有一份回执，不能用 `_` 丢掉
+fix t() -> Outcome
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    match fs::tighten("/etc/a") {
+        Ok(_) => Outcome::nothing("不管改没改"),
+        Err(_) => Outcome::failed("改不了"),
+    }
+}

@@ -6,7 +6,8 @@ fix t() -> Outcome
 {
     let path = "/etc/a";
     match fs::tighten(path) {
-        Ok(_) => Outcome::done("改了"),
+        Ok(Some(change)) => Outcome::done(change, "改了"),
+        Ok(None) => Outcome::nothing("不用改"),
         Err(_) => Outcome::failed("改不了"),
     }
 }

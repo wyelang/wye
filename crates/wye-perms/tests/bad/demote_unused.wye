@@ -1,0 +1,13 @@
+// 期望 3:13 程序却没有
+fix t() -> Outcome
+    demotes "/usr/bin/a"
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    match fs::tighten("/etc/a") {
+        Ok(Some(change)) => Outcome::done(change, "改了"),
+        Ok(None) => Outcome::nothing("不用改"),
+        Err(_) => Outcome::failed("改不了"),
+    }
+}

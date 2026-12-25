@@ -1,14 +1,16 @@
-// 期望 11:9 要用它结束修复，就写 return
+// 期望 9:9 要用它结束修复，就写 return
 fix t() -> Outcome
+    stats "/etc/a"
     tightens "/etc/a"
     budget steps 200
     total
 {
-    let Ok(changed) = fs::tighten("/etc/a") else {
-        return Outcome::failed("改不了");
-    };
-    if changed {
-        Outcome::done("改了")
+    if !fs::exists("/etc/a") {
+        Outcome::nothing("没有这个文件")
     }
-    Outcome::nothing("不用改")
+    match fs::tighten("/etc/a") {
+        Ok(Some(change)) => Outcome::done(change, "改了"),
+        Ok(None) => Outcome::nothing("不用改"),
+        Err(_) => Outcome::failed("改不了"),
+    }
 }

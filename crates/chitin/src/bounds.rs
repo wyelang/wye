@@ -707,7 +707,7 @@ impl<'a> Run<'a> {
                 Val::Seq(Box::new(self.any(item)), max, text)
             }
             Ty::Array(item, max) => Val::Arr(Box::new(self.any(item)), Span(0, i64::from(*max))),
-            Ty::Bool | Ty::Unit | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => Val::Any,
+            Ty::Bool | Ty::Unit | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => Val::Any,
         }
     }
 
@@ -1286,8 +1286,8 @@ impl<'a> Run<'a> {
                 _ => return Err(SHAPE.into()),
             },
             // 改了没有，或者为什么改不了。
-            Func::FsTighten => Val::Res(Box::new(Val::Any), Box::new(Val::Any)),
-            Func::FsExists | Func::FindingPass | Func::FindingHit | Func::FindingSkipped | Func::OutcomeDone | Func::OutcomeNothing | Func::OutcomeFailed | Func::StrStartsWith | Func::StrEndsWith | Func::StrContains | Func::StrEqIgnoreCase | Func::StrIsEmpty | Func::ListenerLoopback => Val::Any,
+            Func::FsTighten | Func::FsDemote => Val::Res(Box::new(Val::Opt(Box::new(Val::Any))), Box::new(Val::Any)),
+            Func::FsExists | Func::FindingPass | Func::FindingHit | Func::FindingSkipped | Func::OutcomeDone | Func::OutcomeNothing | Func::OutcomeFailed | Func::OutcomeReverted | Func::ChangeWith | Func::StrStartsWith | Func::StrEndsWith | Func::StrContains | Func::StrEqIgnoreCase | Func::StrIsEmpty | Func::ListenerLoopback => Val::Any,
         };
         Ok((val, bill))
     }

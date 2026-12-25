@@ -9,8 +9,9 @@
 //! 所以几丁算上界的代码万一有错，后果是一项检查报“查不了”，不是失控。
 //!
 //! 修复（会改东西的程序）走另一个入口（[`fix`]），要的是能动手的系统（[`Hands`]）。[`run`] 拿到的系统没有手，
-//! 碰到修复直接不跑。动手之前记下原样；只有程序给出“改了”，改动才留下、交出凭据，
+//! 碰到修复直接不跑。动手之前记下原样，真的改了才交给程序一份回执；只有程序给出“改了”，改动才留下、交出凭据，
 //! 给出别的结论或者中途停下（步数用完也算），已经做的都倒着改回去。
+//! 几丁核对过每份回执恰好交代一次；这里再对一遍账：结论里交代的回执，得正好是这一次做了的全部改动。
 //!
 //! 执行中不会崩：算术都用带检查的运算；类型核对过之后不该出现的情况，一律以“查不了”结束。
 
@@ -24,7 +25,7 @@ use std::fmt;
 
 use chitin::Admitted;
 
-pub use system::{Change, FsFail, Hands, Listener, Proc, Sandbox, System, OTHERS_WRITE};
+pub use system::{Act, Change, FsFail, Hands, Listener, Proc, Sandbox, System, OTHERS_WRITE, SETID};
 
 /// 程序给出的结论。说明是写死在程序里的那几句。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,10 +43,12 @@ pub enum Finding<'p> {
 pub enum Outcome<'p> {
     /// 改了。只有它会把改动留下。
     Done(&'p str),
-    /// 不用改。
+    /// 不用改。什么都没有改。
     Nothing(&'p str),
-    /// 没改成。
+    /// 没改成。什么都没有改。
     Failed(&'p str),
+    /// 没改成：做了的改动都改回去了。
+    Reverted(&'p str),
 }
 
 /// 没有走到结论就停下了。对外都是“查不了”。

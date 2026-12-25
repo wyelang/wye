@@ -4,7 +4,7 @@ probe p(line: Str max 1K) -> Bool
     total
 {
     match fs::tighten("/etc/a") {
-        Ok(changed) => changed,
+        Ok(_) => true,
         Err(_) => line.is_empty(),
     }
 }

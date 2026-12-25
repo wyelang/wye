@@ -15,6 +15,7 @@ use wye_syntax::ast::{self, AssignOp, BinOp, ClauseKind, ExprKind, PatKind, Stmt
 use wye_syntax::{Diag, Span};
 
 use crate::exhaust;
+use crate::once;
 
 type R<T> = Result<T, Diag>;
 
@@ -30,7 +31,16 @@ fn callable() -> String {
 const TYPES: &str = "类型有：Int、Bool、Str、Option<T>、Result<T, E>、Seq<T>、Finding、FsError、Listener、Proc，元组，和数组 [T; max N]";
 
 /// 修复的结论怎么写。
-const OUTCOMES: &str = "修复的结论用 Outcome::done(\"说明\")（改了）、Outcome::nothing(\"说明\")（不用改）或 Outcome::failed(\"说明\")（没改成，已经改的会撤回）来写";
+const OUTCOMES: &str = "修复的结论用 Outcome::done(回执, \"说明\")（改了，留下）、Outcome::reverted(回执, \"说明\")（没改成，改回去）、Outcome::nothing(\"说明\")（不用改）或 Outcome::failed(\"说明\")（没改成，什么都没动）来写";
+
+/// 要恰好用一次的值，报错里怎么称呼。
+fn once_name(ty: &Ty) -> &'static str {
+    if once::holds_receipt(ty) {
+        "回执"
+    } else {
+        "结论"
+    }
+}
 
 /// 数组的成员只能是什么。
 const ITEMS: &str = "数组的成员只能是数据：Int、Bool、Str，和由它们拼成的 Option、Result、元组";
@@ -371,6 +381,11 @@ fn main(cx: &mut Cx, c: &ast::Check) -> R<ir::Program> {
                 Diag::new(span, format!("check 最后要给出一个 Finding，这里是 {other}")).hint("结论用 Finding::pass()、Finding::hit(\"说明\") 或 Finding::skipped(\"说明\") 来写")
             });
         }
+    }
+    // 回执有没有在每条路上恰好交代一次。排在“变量没用过”的前面：没交代的回执多半也是没用过的变量，要说的是前一件事。
+    if c.fix {
+        let decls: Vec<Span> = cx.vars.iter().map(|v| v.span).collect();
+        once::check(&body, &cx.locals, &decls)?;
     }
     let locals = cx.finish()?;
     Ok(ir::Program { name: c.name.name.clone(), at: at(c.name.span), params: Vec::new(), ret, contract: contract(&c.contract), locals, funcs: Vec::new(), body, proofs: Vec::new() })
@@ -966,6 +981,7 @@ fn contract(clauses: &[ast::Clause]) -> ir::Contract {
                 list.extend(paths.iter().map(|p| ir::Grant { path: p.value.clone(), at: at(p.span) }));
             }
             ClauseKind::Tightens(paths) => out.tightens.extend(paths.iter().map(|p| ir::Grant { path: p.value.clone(), at: at(p.span) })),
+            ClauseKind::Demotes(paths) => out.demotes.extend(paths.iter().map(|p| ir::Grant { path: p.value.clone(), at: at(p.span) })),
             ClauseKind::Sees(facts) => {
                 for fact in facts {
                     let slot = if fact.name == "ports" { &mut out.ports } else { &mut out.procs };
@@ -1163,11 +1179,18 @@ fn dropped(span: Span, ty: &Ty) -> Diag {
     let hint = match ty {
         Ty::Finding => "要用它结束检查，就写 return …;",
         Ty::Outcome => "要用它结束修复，就写 return …;",
+        Ty::Change => "回执是一处已经做了的改动，要交代它：留下写 Outcome::done(回执, \"说明\")，改回去写 Outcome::reverted(回执, \"说明\")",
         Ty::Result(..) => "这一步可能失败，结果必须处理：let Ok(x) = … else { … };",
         Ty::Option(_) => "这个值可能没有，要处理：let Some(x) = … else { … };",
         _ => "用不上就删掉这一句；要用就用 let 接住",
     };
     Diag::new(span, format!("这里算出了一个 {ty}，却没有用它")).hint(hint)
+}
+
+/// 回执、结论不能放进元组。
+fn in_tuple(span: Span, ty: &Ty) -> Diag {
+    let what = once_name(ty);
+    Diag::new(span, format!("{what}不能放进元组")).hint(format!("{what}要恰好交代一次，只能一份一份地拿在变量里。手里有两份回执，用 a.with(b) 并成一份"))
 }
 
 fn no_such_variant(name: &str, span: Span) -> Diag {
@@ -1181,7 +1204,8 @@ fn pat_mismatch(span: Span, ty: &Ty, what: &str) -> Diag {
         Ty::Result(..) => d.hint("Result 的模式是 Ok(x) 和 Err(e)"),
         Ty::Tuple(items) => d.hint(format!("元组的模式要把 {} 个成员都写出来，用不上的写 `_`", items.len())),
         Ty::Array(..) => d.hint("数组不能用模式拆开。用变量名接住，再按下标取：parts[0]"),
-        Ty::Finding | Ty::Outcome | Ty::Listener | Ty::Proc | Ty::Seq(_) => d.hint("这种值拆不开，只能用变量名或 `_` 接住"),
+        Ty::Finding | Ty::Listener | Ty::Proc | Ty::Seq(_) => d.hint("这种值拆不开，只能用变量名或 `_` 接住"),
+        Ty::Outcome | Ty::Change => d.hint("这种值拆不开，只能用变量名接住"),
         Ty::Param(_) => d.hint(format!("{OPAQUE}。只能用变量名或 `_` 接住")),
         _ => d,
     }
@@ -1248,7 +1272,7 @@ impl<'a> Cx<'a> {
                 ("net" | "http" | "https" | "tcp" | "udp" | "socket" | "dns" | "url" | "curl" | "web", _) => format!("：{who}不能联网"),
                 ("cmd" | "exec" | "process" | "os" | "shell" | "sh" | "command" | "sys" | "proc" | "system", _) => format!("：{who}不能执行命令"),
                 ("env", _) => format!("：{who}看不到环境变量"),
-                ("fs" | "file" | "io", "write" | "append" | "remove" | "delete" | "create" | "rename" | "chmod" | "chown" | "mkdir" | "truncate" | "copy") if self.fix => "：修复能做的动作只有 fs::tighten（去掉一个文件的“其他用户可写”）".to_string(),
+                ("fs" | "file" | "io", "write" | "append" | "remove" | "delete" | "create" | "rename" | "chmod" | "chown" | "mkdir" | "truncate" | "copy") if self.fix => "：修复能做的动作只有 fs::tighten（去掉一个文件的“其他用户可写”）和 fs::demote（去掉一个文件的 SUID、SGID 位）".to_string(),
                 ("fs" | "file" | "io", "write" | "append" | "remove" | "delete" | "create" | "rename" | "chmod" | "chown" | "mkdir" | "truncate" | "copy") => "：检查不能改动任何文件".to_string(),
                 _ => String::new(),
             };
@@ -1454,7 +1478,17 @@ impl<'a> Cx<'a> {
                 [] => Ok(Ty::Unit),
                 [one] => self.resolve(one),
                 many if many.len() > MAX_TUPLE => Err(Diag::new(t.span, format!("元组最多 {MAX_TUPLE} 个成员"))),
-                many => Ok(Ty::Tuple(many.iter().map(|i| self.resolve(i)).collect::<R<_>>()?)),
+                many => {
+                    let mut tys = Vec::new();
+                    for item in many {
+                        let ty = self.resolve(item)?;
+                        if ty.once() {
+                            return Err(in_tuple(item.span, &ty));
+                        }
+                        tys.push(ty);
+                    }
+                    Ok(Ty::Tuple(tys))
+                }
             },
             TypeKind::Array { item, max } => {
                 let inner = self.resolve(item)?;
@@ -1479,6 +1513,7 @@ impl<'a> Cx<'a> {
                     "Str" => (|_| Ty::Str, 0),
                     "Finding" => (|_| Ty::Finding, 0),
                     "Outcome" => (|_| Ty::Outcome, 0),
+                    "Change" => (|_| Ty::Change, 0),
                     "FsError" => (|_| Ty::FsError, 0),
                     "Listener" => (|_| Ty::Listener, 0),
                     "Proc" => (|_| Ty::Proc, 0),
@@ -1502,7 +1537,11 @@ impl<'a> Cx<'a> {
                     let want = if arity == 0 { "不带参数".to_string() } else { format!("要带 {arity} 个类型参数") };
                     return Err(Diag::new(t.span, format!("`{}` {want}，这里写了 {} 个", name.name, args.len())));
                 }
-                Ok(ty(args.iter().map(|a| self.resolve(a)).collect::<R<_>>()?))
+                let inner: Vec<Ty> = args.iter().map(|a| self.resolve(a)).collect::<R<_>>()?;
+                if name.name == "Seq" && inner.iter().any(Ty::once) {
+                    return Err(Diag::new(t.span, format!("一串值里放不了{}", once_name(&inner[0]))).hint("回执和结论都要恰好交代一次，只能一份一份地拿在变量里"));
+                }
+                Ok(ty(inner))
             }
         }
     }
@@ -1539,6 +1578,10 @@ impl<'a> Cx<'a> {
                 if let Some(want) = &want {
                     same(&init_ir.ty, want, value_span(init), "左边写明")?;
                 }
+                if *mutable && init_ir.ty.once() {
+                    let what = once_name(&init_ir.ty);
+                    return Err(Diag::new(pat.span, format!("{what}不能放进可变的变量")).hint(format!("{what}拿到就不变，交出去一次就没有了。去掉 mut")));
+                }
                 if *mutable && init_ir.ty.has_array() {
                     return Err(Diag::new(pat.span, "数组不能放进可变的变量").hint("数组造出来就不变。去掉 mut；要换一组值，另起一个名字"));
                 }
@@ -1554,6 +1597,9 @@ impl<'a> Cx<'a> {
                     None => None,
                 };
                 let pat_ir = self.pattern(pat, &init_ir.ty, *mutable, false, &mut Vec::new())?;
+                if else_.is_some() && !once::complement_clean(&pat_ir, &init_ir.ty) {
+                    return Err(Diag::new(pat.span, "这个模式对不上的时候，值里可能带着回执，else 里却拿不到它").hint("用 match 把每种情况都写出来，带着回执的那一支要交代它。只有对不上的情况里一定没有回执的时候才能用 let … else，比如 let Ok(change) = fs::tighten(\"/路径\") else { … };"));
+                }
                 match (self.missing(&[&pat_ir], &init_ir.ty, pat.span)?, else_) {
                     (Some(gap), None) => {
                         let also = if gap == "_" { "别的值".to_string() } else { format!("`{gap}`") };
@@ -1745,7 +1791,11 @@ impl<'a> Cx<'a> {
                     };
                     let mut out = Vec::new();
                     for (i, item) in items.iter().enumerate() {
-                        out.push(self.value(item, wants.map(|w| &w[i]))?);
+                        let x = self.value(item, wants.map(|w| &w[i]))?;
+                        if x.ty.once() {
+                            return Err(in_tuple(value_span(item), &x.ty));
+                        }
+                        out.push(x);
                     }
                     (Ty::Tuple(out.iter().map(|x| x.ty.clone()).collect()), ir::ExprKind::Tuple(out))
                 }
@@ -1846,6 +1896,15 @@ impl<'a> Cx<'a> {
                 (Ty::Never, kind)
             }
         };
+        // 回执和结论只在修复自己的程序体里：恰好用一次是在那里查的（`once`），别处没有东西看着。
+        if ty.once() && self.ret != Ty::Outcome {
+            let what = once_name(&ty);
+            return Err(if self.fix {
+                Diag::new(e.span, format!("函数里不能有{what}")).hint("动手、交代回执、下结论都只能写在 fix 自己的程序体里。让函数交出 Bool 或 Option<…>，由 fix 决定怎么做")
+            } else {
+                Diag::new(e.span, format!("只有修复里才有{what}（{ty}）")).hint("Change（回执）和 Outcome（结论）是修复（fix）里的东西。检查是只读的，结论是 Finding；探针和函数只算数据")
+            });
+        }
         // 类型只有在这两处会越包越大。
         if matches!(kind, ir::ExprKind::Tuple(_) | ir::ExprKind::Make(..) | ir::ExprKind::Array(_) | ir::ExprKind::Call(Func::SeqCollect, _)) && !ty.fits() {
             return Err(too_big(e.span));
@@ -1959,6 +2018,14 @@ impl<'a> Cx<'a> {
                 },
             };
             let value = self.value(&arg.value, Some(&params[i].ty))?;
+            // 要回执的地方给了别的：多半是照着没有回执的时候的写法写的。
+            if params[i].ty == Ty::Change && value.ty != Ty::Change {
+                let d = Diag::new(value_span(&arg.value), format!("`{}` 的第一个参数要的是一份回执（Change），这里是 {}", f.title(), value.ty));
+                return Err(match &value.ty {
+                    Ty::Option(_) | Ty::Result(..) => d.hint("回执还包在里面。用 match 拆开，真的改了的那一支里才有：Ok(Some(change)) => …"),
+                    _ => d.hint(format!("{usage}。回执是 fs::tighten、fs::demote 真的改了以后交出来的：match fs::tighten(\"/路径\") {{ Ok(Some(change)) => Outcome::done(change, \"说明\"), Ok(None) => Outcome::nothing(\"说明\"), Err(_) => Outcome::failed(\"说明\") }}。没有回执的那几支说不了“改了”")),
+                });
+            }
             same(&value.ty, &params[i].ty, value_span(&arg.value), &format!("`{}` 的参数 `{}` ", f.title(), params[i].name))?;
             slots[i] = Some(value);
         }
@@ -2045,6 +2112,13 @@ impl<'a> Cx<'a> {
     /// `names` 记着这个模式里已经取过的名字；`in_or` 表示在“多选一”里面。
     fn pattern(&mut self, p: &ast::Pat, ty: &Ty, mutable: bool, in_or: bool, names: &mut Vec<String>) -> R<ir::Pat> {
         Ok(match &p.kind {
+            PatKind::Wild if ty.once() => {
+                return Err(match ty {
+                    Ty::Change => Diag::new(p.span, "回执不能用 `_` 丢掉").hint("回执是一处已经做了的改动。用变量名接住它，再交代：留下写 Outcome::done(change, \"说明\")，改回去写 Outcome::reverted(change, \"说明\")"),
+                    Ty::Outcome => Diag::new(p.span, "结论不能用 `_` 丢掉").hint("结论算出来就要交出去：写在最后一行，或者 return 它"),
+                    _ => Diag::new(p.span, format!("这里的值是 {ty}，里面可能有一份回执，不能用 `_` 丢掉")).hint("把有回执和没有回执的情况分开写，有回执的那一支用变量名接住它，比如 Ok(Some(change)) => …, Ok(None) => …, Err(_) => …"),
+                });
+            }
             PatKind::Wild => ir::Pat::Wild,
             PatKind::Bind(id) => {
                 if let Some(v) = ["none", "some", "ok", "err"].iter().position(|n| *n == id.name) {

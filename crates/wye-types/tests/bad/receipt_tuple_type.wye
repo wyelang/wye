@@ -1,0 +1,9 @@
+// 期望 7:16 回执不能放进元组
+fix t() -> Outcome
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    let pair: (Option<Change>, Int) = (None, 1);
+    Outcome::nothing("不用改")
+}

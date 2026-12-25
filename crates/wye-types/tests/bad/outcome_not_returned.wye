@@ -1,0 +1,15 @@
+// 期望 10:13 结论 `outcome` 还没有交代，这条路就到头了
+fix t() -> Outcome
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    match fs::tighten("/etc/a") {
+        Ok(Some(change)) => {
+            let outcome = Outcome::done(change, "改了");
+            Outcome::nothing("不用改")
+        }
+        Ok(None) => Outcome::nothing("本来就不用改"),
+        Err(_) => Outcome::failed("改不了"),
+    }
+}

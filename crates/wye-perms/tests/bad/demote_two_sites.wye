@@ -1,0 +1,18 @@
+// 期望 11:41 "/usr/bin/a" 在前面已经有一处 fs::demote 了
+fix t() -> Outcome
+    demotes "/usr/bin/a"
+    budget steps 200
+    total
+{
+    let Ok(first) = fs::demote("/usr/bin/a") else {
+        return Outcome::failed("改不了");
+    };
+    match first {
+        Some(first) => match fs::demote("/usr/bin/a") {
+            Ok(Some(second)) => Outcome::done(first.with(second), "去掉了两次"),
+            Ok(None) => Outcome::done(first, "去掉了"),
+            Err(_) => Outcome::reverted(first, "第二次改不了，改回去了"),
+        },
+        None => Outcome::nothing("本来就没有"),
+    }
+}

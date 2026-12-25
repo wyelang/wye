@@ -1,0 +1,20 @@
+// 期望 12:13 `change`（Option<Change>，里面可能有回执）还没有交代，这一轮就到头了
+fix t() -> Outcome
+    tightens "/etc/a"
+    budget steps 2000
+    total
+{
+    for i in 0..3 {
+        let Ok(change) = fs::tighten("/etc/a") else {
+            return Outcome::failed("改不了");
+        };
+        if i == 1 {
+            continue;
+        }
+        match change {
+            Some(change) => return Outcome::done(change, "改了"),
+            None => {}
+        }
+    }
+    Outcome::nothing("不用改")
+}

@@ -1,4 +1,4 @@
-// 期望 7:25 Result<Bool, FsError>
+// 期望 7:25 Result<Option<Change>, FsError>
 fix t() -> Outcome
     tightens "/etc/a"
     budget steps 200
@@ -6,7 +6,7 @@ fix t() -> Outcome
 {
     let changed: Bool = fs::tighten("/etc/a");
     if changed {
-        Outcome::done("改了")
+        Outcome::nothing("改了")
     } else {
         Outcome::nothing("不用改")
     }

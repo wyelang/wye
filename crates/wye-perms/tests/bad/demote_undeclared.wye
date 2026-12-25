@@ -1,0 +1,12 @@
+// 期望 7:22 契约里没有声明会去掉 SUID、SGID 位 "/usr/bin/a"
+fix t() -> Outcome
+    tightens "/usr/bin/a"
+    budget steps 200
+    total
+{
+    match fs::demote("/usr/bin/a") {
+        Ok(Some(change)) => Outcome::done(change, "去掉了"),
+        Ok(None) => Outcome::nothing("本来就没有"),
+        Err(_) => Outcome::failed("改不了"),
+    }
+}

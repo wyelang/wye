@@ -90,6 +90,13 @@ fn a_fix_says_what_it_changes() {
         show("fix f() -> Outcome stats \"/etc/a\" tightens \"/etc/a\", \"/etc/b\" budget steps 9 total { Outcome::nothing(\"n\") }"),
         "(fix f (-> Outcome) (stats \"/etc/a\") (tightens \"/etc/a\" \"/etc/b\") (budget (steps 9)) (total) (block (value (call Outcome::nothing \"n\"))))"
     );
+    // 第二种动作写在 demotes 里；两种可以都写。
+    assert_eq!(
+        show("fix f() -> Outcome demotes \"/usr/bin/a\" tightens \"/etc/a\" budget steps 9 total { Outcome::nothing(\"n\") }"),
+        "(fix f (-> Outcome) (demotes \"/usr/bin/a\") (tightens \"/etc/a\") (budget (steps 9)) (total) (block (value (call Outcome::nothing \"n\"))))"
+    );
+    // 回执的写法在语法上没有新东西：两个参数的调用、方法调用、套着的模式。
+    assert_eq!(expr("Outcome::done(a.with(b), \"d\")"), "(call Outcome::done (.with a b) \"d\")");
     // 契约里的几段先后随便写；不写 tightens 在语法上也读得进来，权限那一层再拒。
     assert_eq!(show("fix f() -> Outcome total tightens \"/a\" { x }"), "(fix f (-> Outcome) (total) (tightens \"/a\") (block (value x)))");
     assert_eq!(show("fix f() -> Outcome { x }"), "(fix f (-> Outcome) (block (value x)))");
@@ -97,6 +104,7 @@ fn a_fix_says_what_it_changes() {
     assert_eq!(show("fn a() -> Int { 1 } fix f() -> Outcome { x } fn b() -> Int { 2 }").matches("(fn ").count(), 2);
     // `fix`、`tightens` 只在那两个地方有特别的意思，别处照样能当名字。
     assert_eq!(expr("fix + tightens"), "(+ fix tightens)");
+    assert_eq!(expr("demotes + Change"), "(+ demotes Change)");
     assert_eq!(show("fix fix() -> Outcome tightens \"/a\" { tightens }"), "(fix fix (-> Outcome) (tightens \"/a\") (block (value tightens)))");
     assert_eq!(show("check fix() -> Finding { fix }"), "(check fix (-> Finding) (block (value fix)))");
     let e = |text: &str| {
@@ -106,6 +114,12 @@ fn a_fix_says_what_it_changes() {
     // 只有修复能声明动作；能声明的动作只有这一种。
     assert!(e("check c() -> Finding tightens \"/a\" { x }").contains("只有修复能声明 `tightens`"));
     assert!(e("probe p(a: Str max 1) -> Int tightens \"/a\" { 1 }").contains("只有修复能声明 `tightens`"));
+    assert!(e("check c() -> Finding demotes \"/a\" { x }").contains("只有修复能声明 `demotes`"));
+    assert!(e("probe p(a: Str max 1) -> Int demotes \"/a\" { 1 }").contains("只有修复能声明 `demotes`"));
+    assert!(e("fn f() -> Int demotes \"/a\" { 1 } check c() -> Finding { x }").contains("demotes"));
+    assert!(e("fix f() -> Outcome demotes \"/a\" demotes \"/a\" { x }").contains("demotes 里 \"/a\" 写了两次"));
+    // 同一个文件写在两种动作里，语法上读得进来，权限那一层拒。
+    assert!(show("fix f() -> Outcome tightens \"/a\" demotes \"/a\" { x }").contains("(tightens \"/a\") (demotes \"/a\")"));
     assert!(e("fix f() -> Outcome writes \"/a\" { x }").contains("修复不能声明 `writes`"));
     assert!(e("fix f() -> Outcome tightens \"/a\" tightens \"/a\" { x }").contains("写了两次"));
     assert!(e("fix f(a: Str max 1) -> Outcome { x }").contains("fix 不带参数"));

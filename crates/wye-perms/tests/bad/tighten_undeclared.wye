@@ -1,4 +1,4 @@
-// 期望 10:29 契约里没有声明会改 "/etc/b"
+// 期望 11:38 契约里没有声明会改 "/etc/b"
 fix t() -> Outcome
     tightens "/etc/a"
     budget steps 200
@@ -7,12 +7,12 @@ fix t() -> Outcome
     let Ok(a) = fs::tighten("/etc/a") else {
         return Outcome::failed("改不了");
     };
-    let Ok(b) = fs::tighten("/etc/b") else {
-        return Outcome::failed("改不了");
-    };
-    if a || b {
-        Outcome::done("改了")
-    } else {
-        Outcome::nothing("不用改")
+    match a {
+        Some(a) => match fs::tighten("/etc/b") {
+            Ok(Some(b)) => Outcome::done(a.with(b), "都改了"),
+            Ok(None) => Outcome::done(a, "改了"),
+            Err(_) => Outcome::reverted(a, "改不了 /etc/b，改回去了"),
+        },
+        None => Outcome::nothing("不用改"),
     }
 }

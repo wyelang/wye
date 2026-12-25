@@ -35,6 +35,7 @@ pub fn trust(program: &Program, card: &Card, bounds: &Bounds) -> String {
         out += &if grants.is_empty() { "  什么都不看，只做计算\n".to_string() } else { format!("  能看的就是契约里写的这些，不多不少：{}\n", grants.join("；")) };
         if fix {
             out += &format!("  会改的就是契约里写的这些，每一样最多做一次：{}\n", card.acts().join("；"));
+            out += "  动作交出的每份回执，在每条路上恰好交代一次：说“改了”“改回去了”的时候手里一定有回执、这一次拿到的都在里面；说“不用改”“没改成”的时候一份回执都没有拿到过\n";
         }
         out += &format!("  结论只有 {} 种，说明是写死在程序里的；读到的内容不会出现在结论里\n", card.outcomes().len());
     }
@@ -68,7 +69,7 @@ pub fn trust(program: &Program, card: &Card, bounds: &Bounds) -> String {
             out += &format!("  替程序碰系统的那一层（这个程序用到 {}）：契约里写的是哪个文件，碰的就是哪个文件；不跟符号链接，只读普通文件\n", touched.join("、"));
         }
         if fix {
-            out += "  动手和撤回：动手之前记下原样，只有给出“改了”改动才留下，别的情况都改回去。这是解释器守的规矩，不是核对出来的\n";
+            out += "  动手和撤回：真的改了才交出回执，动手之前记下原样；只有“改了”把改动留下，别的结论、中途停下时已经做的都照原样改回去。这是解释器守的规矩，不是核对出来的\n";
         }
     }
 

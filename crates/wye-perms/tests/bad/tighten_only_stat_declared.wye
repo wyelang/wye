@@ -6,10 +6,11 @@ fix t() -> Outcome
     total
 {
     if fs::exists("/etc/b") {
-        return Outcome::nothing("不用改");
+        return Outcome::nothing("有 /etc/b，不用改");
     }
     match fs::tighten("/etc/b") {
-        Ok(_) => Outcome::done("改了"),
+        Ok(Some(change)) => Outcome::done(change, "改了"),
+        Ok(None) => Outcome::nothing("不用改"),
         Err(_) => Outcome::failed("改不了"),
     }
 }

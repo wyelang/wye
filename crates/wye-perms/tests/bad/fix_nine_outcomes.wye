@@ -14,11 +14,11 @@ fix t() -> Outcome
         3 => return Outcome::nothing("第 4 种"),
         4 => return Outcome::nothing("第 5 种"),
         5 => return Outcome::nothing("第 6 种"),
-        6 => return Outcome::nothing("第 7 种"),
         _ => {}
     }
     match fs::tighten("/etc/a") {
-        Ok(_) => Outcome::done("第 8 种"),
+        Ok(Some(change)) => Outcome::done(change, "第 7 种"),
+        Ok(None) => Outcome::nothing("第 8 种"),
         Err(_) => Outcome::failed("第 9 种"),
     }
 }

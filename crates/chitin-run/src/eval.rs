@@ -5,7 +5,7 @@ use std::rc::Rc;
 use wye_core::cost::{self, GRAIN, MAX_FILES, MAX_FILE_NAME, MAX_LISTENERS, MAX_NAME, MAX_PID, MAX_PROCS, SYSTEM};
 use wye_core::ir::{BinOp, Block, Expr, ExprKind, FnContract, Function, Iter, LocalId, Outside, Pat, Program, Stmt, UnOp};
 use wye_core::rules::MAX_ARRAY;
-use wye_core::stdlib::{Field, Func, Variant};
+use wye_core::stdlib::{Field, Func, Need, Variant};
 use wye_core::ty::Ty;
 
 use crate::system::{Change, FsFail, Hands, Listener, Proc, System};
@@ -85,6 +85,9 @@ pub fn run<'p>(program: &'p Program, system: &dyn System) -> Ran<'p> {
 }
 
 /// 执行一项修复。只有给出“改了”，改动才留下；给出别的结论、或者中途停下，已经做的都倒着改回去。
+///
+/// 结论里带着交给它的回执。几丁核对过每份回执恰好交代一次；这里再对一遍账：
+/// 结论交代的，得正好是这一次做了的全部改动。对不上就当程序坏了，改回去。
 pub fn fix<'p>(program: &'p Program, hands: &mut dyn Hands) -> Fixed<'p> {
     if !program.is_fix() {
         return Fixed { outcome: Err(Stop::Broken("不是修复")), steps: 0, bytes: 0, kept: Vec::new(), undone: 0, stuck: Vec::new() };
@@ -92,7 +95,8 @@ pub fn fix<'p>(program: &'p Program, hands: &mut dyn Hands) -> Fixed<'p> {
     let (outcome, steps, bytes, journal) = {
         let mut vm = Vm::new(program, Sys::Act(&mut *hands));
         let outcome = match vm.body() {
-            Ok(Value::Outcome(o)) => Ok(o),
+            Ok(Value::Outcome(o, receipts)) if receipts == vm.all_changes() => Ok(o),
+            Ok(Value::Outcome(..)) => Err(Stop::Broken("结论交代的回执和做了的改动对不上")),
             Err(s) => Err(s),
             Ok(_) => Err(Stop::Broken("没有给出结论")),
         };
@@ -137,7 +141,7 @@ fn datum(v: &Value) -> Option<Datum> {
         Value::Result(Ok(x)) => Datum::Ok(Box::new(datum(x)?)),
         Value::Result(Err(x)) => Datum::Err(Box::new(datum(x)?)),
         Value::Tuple(items) => Datum::Tuple(items.iter().map(datum).collect::<Option<_>>()?),
-        Value::Unit | Value::Finding(_) | Value::Outcome(_) | Value::FsError(_) | Value::Listener(..) | Value::Proc(..) | Value::Seq(_) | Value::Array(_) => return None,
+        Value::Unit | Value::Finding(_) | Value::Outcome(..) | Value::Change(_) | Value::FsError(_) | Value::Listener(..) | Value::Proc(..) | Value::Seq(_) | Value::Array(_) => return None,
     })
 }
 
@@ -158,9 +162,14 @@ impl<'p, 's> Vm<'p, 's> {
             starts: program.starts().unwrap_or_default(),
             unit: program.funcs.len(),
             journal: Vec::new(),
-            acted: vec![false; c.tightens.len()],
+            acted: vec![false; c.acts().count()],
             axioms: None,
         }
+    }
+
+    /// 这一次做了的全部改动，写成回执的样子：一处一位。
+    fn all_changes(&self) -> u32 {
+        (1u32 << self.journal.len().min(31)) - 1
     }
 
     /// 从头跑到尾，得到最后那个值。
@@ -446,14 +455,24 @@ impl<'p> Vm<'p, '_> {
             },
             ExprKind::Call(f, args) => {
                 let vals = self.all(args)?;
-                match (f, args.first().map(|a| &a.kind)) {
-                    // 结论的说明直接从程序里拿字面量，不从算出来的值里拿：
-                    // `Finding` 装的是程序里的文字（`&'p str`），读进来的内容在类型上就放不进去。
-                    (Func::FindingHit, Some(ExprKind::Str(s))) => Value::Finding(Finding::Hit(s)),
-                    (Func::FindingSkipped, Some(ExprKind::Str(s))) => Value::Finding(Finding::Skipped(s)),
-                    (Func::OutcomeDone, Some(ExprKind::Str(s))) => Value::Outcome(Outcome::Done(s)),
-                    (Func::OutcomeNothing, Some(ExprKind::Str(s))) => Value::Outcome(Outcome::Nothing(s)),
-                    (Func::OutcomeFailed, Some(ExprKind::Str(s))) => Value::Outcome(Outcome::Failed(s)),
+                // 结论的说明直接从程序里拿字面量，不从算出来的值里拿：
+                // `Finding` 装的是程序里的文字（`&'p str`），读进来的内容在类型上就放不进去。
+                // 它是第几个参数，看标准库表（带字面量参数的函数都不是方法）。
+                let said = f.params().iter().position(|p| p.literal).and_then(|i| args.get(i)).and_then(|a| match &a.kind {
+                    ExprKind::Str(s) => Some(s.as_str()),
+                    _ => None,
+                });
+                match (f, said) {
+                    (Func::FindingHit, Some(s)) => Value::Finding(Finding::Hit(s)),
+                    (Func::FindingSkipped, Some(s)) => Value::Finding(Finding::Skipped(s)),
+                    // 这两种结论说的是“什么都没改”，不带回执。
+                    (Func::OutcomeNothing, Some(s)) => Value::Outcome(Outcome::Nothing(s), 0),
+                    (Func::OutcomeFailed, Some(s)) => Value::Outcome(Outcome::Failed(s), 0),
+                    // 这两种要拿一份回执才给得出来：留下，或者改回去。
+                    (Func::OutcomeDone | Func::OutcomeReverted, Some(s)) => match vals.first() {
+                        Some(Value::Change(receipts)) if *receipts != 0 => Value::Outcome(if *f == Func::OutcomeDone { Outcome::Done(s) } else { Outcome::Reverted(s) }, *receipts),
+                        _ => return broken("结论没有拿到回执"),
+                    },
                     _ => self.call(*f, vals)?,
                 }
             }
@@ -620,7 +639,11 @@ impl<'p> Vm<'p, '_> {
                     Err(e) => Err(Rc::new(Value::FsError(e))),
                 })
             }
-            (Func::FsTighten, Some(Value::Str(path)), None) => self.tighten(path.as_str())?,
+            (Func::FsTighten, Some(Value::Str(path)), None) => self.act(Need::Tighten, path.as_str())?,
+            (Func::FsDemote, Some(Value::Str(path)), None) => self.act(Need::Demote, path.as_str())?,
+            // 两份回执并成一份。同一处改动不会在两份里：几丁核对过每份只用一次，这里再看一眼。
+            (Func::ChangeWith, Some(Value::Change(a)), Some(Value::Change(b))) if a & b == 0 => Value::Change(a | b),
+            (Func::ChangeWith, ..) => return broken("同一份回执用了两次"),
             (Func::HostListeners, None, None) => Value::Seq(Seq::Listeners(self.listeners()?)),
             (Func::HostProcs, None, None) => Value::Seq(Seq::Procs(self.procs()?)),
             (Func::FindingPass, None, None) => Value::Finding(Finding::Pass),
@@ -674,20 +697,31 @@ impl<'p> Vm<'p, '_> {
         }
     }
 
-    /// 动手。几丁核对过：路径在契约里，这个动作整个程序里只有一处、不在循环里。出门之前再看一眼。
-    fn tighten(&mut self, path: &str) -> R<'p, Value<'p>> {
-        let Some(i) = self.program.contract.tightens.iter().position(|g| g.path == path) else { return broken("要改的路径不在契约里") };
+    /// 动手。几丁核对过：路径和动作在契约里，这个动作整个程序里只有一处、不在循环里。出门之前再看一眼。
+    ///
+    /// 真的改了，交给程序一份回执：这一次执行里的第几处改动。没改（本来就是好的）就没有回执。
+    fn act(&mut self, need: Need, path: &str) -> R<'p, Value<'p>> {
+        let Some(i) = self.program.contract.acts().position(|(n, g)| n == need && g.path == path) else { return broken("要改的路径不在契约里") };
         if std::mem::replace(&mut self.acted[i], true) {
             return broken("同一个动作做了两次");
         }
+        // 回执一处一位。契约里最多 8 个路径，走不到这里。
+        if self.journal.len() >= 31 {
+            return broken("改动太多了");
+        }
         let Sys::Act(hands) = &mut self.system else { return Err(Exit::Stop(Stop::Unavailable("这里只能看，不能改".into()))) };
-        Ok(Value::Result(match hands.tighten(path) {
+        let done = match need {
+            Need::Demote => hands.demote(path),
+            _ => hands.tighten(path),
+        };
+        Ok(Value::Result(match done {
             Ok(Some(change)) => {
                 // 先记下来再往下走：后面不管怎么停下，都照着它改回去。
+                let receipt = 1u32 << self.journal.len();
                 self.journal.push(change);
-                Ok(Rc::new(Value::Bool(true)))
+                Ok(Rc::new(Value::option(Some(Value::Change(receipt)))))
             }
-            Ok(None) => Ok(Rc::new(Value::Bool(false))),
+            Ok(None) => Ok(Rc::new(Value::option(None))),
             Err(e) => Err(Rc::new(Value::FsError(e))),
         }))
     }
@@ -891,39 +925,87 @@ mod tests {
             (fixed.outcome.map(|o| format!("{o:?}")), fixed.kept.len(), fixed.undone, hands)
         };
         let head = |contract: &str| format!("fix t() -> Outcome {contract} budget steps 10000 total");
+        // 老老实实的一个动作：真的改了才有回执，拿着回执说“改了”。
+        let one = |path: &str| format!("match fs::tighten(\"{path}\") {{ Ok(Some(c)) => Outcome::done(c, \"d\"), Ok(None) => Outcome::nothing(\"n\"), Err(_) => Outcome::failed(\"f\") }}");
+        // 先动一个，回执拿在手里，后面再交代。
+        let first = "let Ok(a) = fs::tighten(\"/etc/a\") else { return Outcome::failed(\"f\"); };";
+        let last = "match a { Some(a) => Outcome::done(a, \"d\"), None => Outcome::nothing(\"n\") }";
         let both = "mode /etc/a 0666\nmode /etc/b 0666\n";
         // 动契约里没写的文件：不动。
-        for contract in ["", "tightens \"/etc/a\"", "stats \"/etc/b\" tightens \"/etc/a\"", "tightens \"/etc/b/\"", "reads \"/etc/\" tightens \"/etc/a\""] {
+        for contract in ["", "tightens \"/etc/a\"", "stats \"/etc/b\" tightens \"/etc/a\"", "tightens \"/etc/b/\"", "reads \"/etc/\" tightens \"/etc/a\"", "demotes \"/etc/b\""] {
             let Ok(_) = wye_types::check_source(&format!("{} {{ Outcome::nothing(\"n\") }}", head(contract))) else { continue };
-            let (outcome, kept, undone, hands) = fix_it(&format!("{} {{ match fs::tighten(\"/etc/b\") {{ _ => Outcome::done(\"d\") }} }}", head(contract)), both);
+            let (outcome, kept, undone, hands) = fix_it(&format!("{} {{ {} }}", head(contract), one("/etc/b")), both);
             assert_eq!((outcome, kept, undone), (Err(Stop::Broken("要改的路径不在契约里")), 0, 0), "{contract}");
             assert_eq!(hands.mode("/etc/b"), Ok(0o666), "{contract}");
         }
+        // 契约里写的是另一种动作：也不动。
+        let (outcome, kept, undone, hands) = fix_it(&format!("{} {{ {} }}", head("tightens \"/etc/s\""), one("/etc/s").replace("fs::tighten", "fs::demote")), "mode /etc/s 4777\n");
+        assert_eq!((outcome, kept, undone, hands.mode("/etc/s")), (Err(Stop::Broken("要改的路径不在契约里")), 0, 0, Ok(0o4777)));
         // 同一个动作写了两处：第二次不做，第一次的改回去。
-        let twice = format!("{} {{ match fs::tighten(\"/etc/a\") {{ _ => {{}} }} match fs::tighten(\"/etc/a\") {{ _ => Outcome::done(\"d\") }} }}", head("tightens \"/etc/a\""));
+        let second = "match fs::tighten(\"/etc/a\") { Ok(Some(b)) => match a { Some(a) => Outcome::done(a.with(b), \"d\"), None => Outcome::done(b, \"d\") }, Ok(None) => match a { Some(a) => Outcome::done(a, \"d\"), None => Outcome::nothing(\"n\") }, Err(_) => match a { Some(a) => Outcome::reverted(a, \"r\"), None => Outcome::failed(\"f\") } }";
+        let twice = format!("{} {{ {first} {second} }}", head("tightens \"/etc/a\""));
         let (outcome, kept, undone, hands) = fix_it(&twice, both);
         assert_eq!((outcome, kept, undone), (Err(Stop::Broken("同一个动作做了两次")), 0, 1));
         assert_eq!(hands.mode("/etc/a"), Ok(0o666));
-        // 写在循环里：转到第二圈就停，第一圈做的改回去。文件本来就是好的也一样——算的是动作，不是改动。
-        let looped = format!("{} {{ for _ in 0..3 {{ match fs::tighten(\"/etc/a\") {{ _ => {{}} }} }} Outcome::done(\"d\") }}", head("tightens \"/etc/a\""));
-        for (system, undone) in [(both, 1), ("mode /etc/a 0644\n", 0)] {
+        // 写在循环里：转到第二圈就停，前面做的改回去。文件本来就是好的也一样——算的是动作，不是改动。
+        let round = "for _ in 0..3 { match fs::tighten(\"/etc/b\") { Ok(Some(b)) => return match a { Some(a) => Outcome::done(a.with(b), \"d\"), None => Outcome::done(b, \"d\") }, Ok(None) => {}, Err(_) => {} } }";
+        let looped = format!("{} {{ {first} {round} {last} }}", head("tightens \"/etc/a\", \"/etc/b\""));
+        for (system, undone) in [("mode /etc/a 0666\nmode /etc/b 0644\n", 1), ("mode /etc/a 0644\nmode /etc/b 0644\n", 0)] {
             let (outcome, kept, got, hands) = fix_it(&looped, system);
             assert_eq!((outcome, kept, got), (Err(Stop::Broken("同一个动作做了两次")), 0, undone), "{system}");
             assert_eq!(hands.files, Sandbox::parse(system).unwrap().files);
         }
         // 步数用完：也改回去。
-        let slow = "fix t() -> Outcome tightens \"/etc/a\" budget steps 500 total { match fs::tighten(\"/etc/a\") { _ => {} } for _ in 0..9000000000000000000 { } Outcome::done(\"d\") }";
-        let (outcome, kept, undone, hands) = fix_it(slow, both);
+        let slow = format!("fix t() -> Outcome tightens \"/etc/a\" budget steps 500 total {{ {first} for _ in 0..9000000000000000000 {{ }} {last} }}");
+        let (outcome, kept, undone, hands) = fix_it(&slow, both);
         assert_eq!((outcome, kept, undone, hands.mode("/etc/a")), (Err(Stop::OutOfSteps), 0, 1, Ok(0o666)));
         // 老老实实的一次：留下。
-        let (outcome, kept, undone, hands) = fix_it(&format!("{} {{ match fs::tighten(\"/etc/a\") {{ _ => Outcome::done(\"d\") }} }}", head("tightens \"/etc/a\"")), both);
+        let honest = format!("{} {{ {} }}", head("tightens \"/etc/a\""), one("/etc/a"));
+        let (outcome, kept, undone, hands) = fix_it(&honest, both);
         assert_eq!((outcome, kept, undone, hands.mode("/etc/a"), hands.mode("/etc/b")), (Ok("Done(\"d\")".into()), 1, 0, Ok(0o664), Ok(0o666)));
         // 执行检查的入口不执行修复，执行修复的入口不执行检查。
-        let program = wye_types::check_source(&format!("{} {{ match fs::tighten(\"/etc/a\") {{ _ => Outcome::done(\"d\") }} }}", head("tightens \"/etc/a\""))).unwrap();
+        let program = wye_types::check_source(&honest).unwrap();
         let system = Sandbox::parse(both).unwrap();
         let ran = run(&program, &system);
         assert!(matches!(ran.outcome, Err(Stop::Unavailable(_))) && ran.steps == 0);
         assert_eq!(system.mode("/etc/a"), Ok(0o666));
+    }
+
+    /// 几丁核对过每份回执恰好交代一次。它要是有错、放过了对不上的程序，解释器自己对一遍账：
+    /// 结论里交代的回执不是这一次做了的全部改动，就当程序坏了，做了的改回去。
+    #[test]
+    fn a_fix_whose_receipts_do_not_add_up_keeps_nothing() {
+        use wye_core::ir::Arm;
+        let text = "fix t() -> Outcome tightens \"/etc/a\" budget steps 10000 total { match fs::tighten(\"/etc/a\") { Ok(Some(c)) => Outcome::done(c, \"d\"), Ok(None) => Outcome::nothing(\"n\"), Err(_) => Outcome::failed(\"f\") } }";
+        // 类型检查器不放行这样的程序，所以从放行的那一个改出来：`change` 改的是“真的改了”的那一支。
+        let broken = |change: &dyn Fn(&mut [Arm])| {
+            let mut program = wye_types::check_source(text).unwrap();
+            let Some(ExprKind::Match(_, arms)) = program.body.tail.as_mut().map(|e| &mut e.kind) else { panic!("不是 match") };
+            change(arms);
+            let mut hands = Sandbox::parse("mode /etc/a 0666\n").unwrap();
+            let fixed = fix(&program, &mut hands);
+            (fixed.outcome.map(|o| format!("{o:?}")), fixed.kept.len(), fixed.undone, hands.mode("/etc/a"))
+        };
+        // 没动过的：留下。
+        assert_eq!(broken(&|_| {}), (Ok("Done(\"d\")".into()), 1, 0, Ok(0o664)));
+        // 改了，却说“不用改”“没改成”：回执没有交代。
+        for other in [1, 2] {
+            let got = broken(&|arms| arms[0].body = arms[other].body.clone());
+            assert_eq!(got, (Err(Stop::Broken("结论交代的回执和做了的改动对不上")), 0, 1, Ok(0o666)), "{other}");
+        }
+        // 同一份回执并了两次。
+        let twice = |arms: &mut [Arm]| {
+            let ExprKind::Call(_, args) = &mut arms[0].body.kind else { panic!("不是调用") };
+            let receipt = args[0].clone();
+            args[0] = Expr { ty: Ty::Change, kind: ExprKind::Call(Func::ChangeWith, vec![receipt.clone(), receipt]), at: args[0].at };
+        };
+        assert_eq!(broken(&twice), (Err(Stop::Broken("同一份回执用了两次")), 0, 1, Ok(0o666)));
+        // 说“改了”，给的却不是回执。
+        let empty = |arms: &mut [Arm]| {
+            let ExprKind::Call(_, args) = &mut arms[0].body.kind else { panic!("不是调用") };
+            args[0] = Expr { ty: Ty::Int, kind: ExprKind::Int(1), at: args[0].at };
+        };
+        assert_eq!(broken(&empty), (Err(Stop::Broken("结论没有拿到回执")), 0, 1, Ok(0o666)));
     }
 
     #[test]

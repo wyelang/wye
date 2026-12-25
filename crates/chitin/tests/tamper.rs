@@ -4,7 +4,7 @@ use std::path::Path;
 
 use chitin::{admit, check, Layer};
 use wye_core::cost::MAX_INPUT;
-use wye_core::ir::{Block, Expr, ExprKind, FnContract, Grant, Iter, Need, Outside, Pat, Program, Promise, Proof, Rel, Stmt, What};
+use wye_core::ir::{Block, Expr, ExprKind, FnContract, Grant, Iter, LocalId, Need, Outside, Pat, Program, Promise, Proof, Rel, Stmt, What};
 use wye_core::pack;
 use wye_core::stdlib::Func;
 use wye_core::ty::Ty;
@@ -181,61 +181,135 @@ fn fixes() -> Vec<(String, Program)> {
     out
 }
 
-/// S15 的验收（几丁这一侧）：修复能动什么、动几次、在哪里动，改动任何一处都拒。
+/// 模式里取的变量，`from` 号的换成 `to` 号。
+fn rebind(p: &mut Pat, from: LocalId, to: LocalId) {
+    match p {
+        Pat::Bind(id) if *id == from => *id = to,
+        Pat::Variant(_, items) | Pat::Tuple(items) | Pat::Or(items) => items.iter_mut().for_each(|i| rebind(i, from, to)),
+        _ => {}
+    }
+}
+
+/// 多动一次手，回执交代得清清楚楚（真的改了，就带着回执离开）。这一句从源程序编出来，再接到 `q` 的最前面——
+/// 那里手里还没有别的回执，所以多出来的只有“多动了一次手”这一件事。`q` 不能有函数（变量表里程序体的排在最前面）。
+fn extra(q: &mut Program, call: &str, path: &str) {
+    let clause = if call == "fs::demote" { "demotes" } else { "tightens" };
+    let source = format!("fix t() -> Outcome {clause} \"{path}\" budget steps 300 total {{ match {call}(\"{path}\") {{ Ok(Some(c)) => {{ return Outcome::done(c, \"多改了一处\"); }} Ok(None) => {{}} Err(_) => {{}} }} Outcome::nothing(\"n\") }}");
+    let (donor, ..) = wye_bounds::check_source(&source, None).unwrap();
+    assert!(q.funcs.is_empty() && donor.locals.len() == 1);
+    let id = q.locals.len() as LocalId;
+    q.locals.push(donor.locals[0].clone());
+    let mut stmt = donor.body.stmts[0].clone();
+    let Stmt::Expr(e) = &mut stmt else { panic!("{stmt:?}") };
+    expr(e, &mut |part| match part {
+        Part::Pat(p) => rebind(p, 0, id),
+        Part::Expr(Expr { kind: ExprKind::Local(l), .. }) => *l = id,
+        _ => {}
+    });
+    q.body.stmts.insert(0, stmt);
+}
+
+/// S15、S18 的验收（几丁这一侧）：修复能动什么、动几次、在哪里动、改了以后怎么交代，改动任何一处都拒。
 #[test]
 fn damaging_a_fix_is_refused() {
     let all = fixes();
-    assert_eq!(all.len(), 2);
+    assert_eq!(all.len(), 3);
     let at = Default::default();
     let text = |s: &str| Expr { ty: Ty::Str, at, kind: ExprKind::Str(s.into()) };
-    let tighten = |path: &str| Expr { ty: Ty::result(Ty::Bool, Ty::FsError), at, kind: ExprKind::Call(Func::FsTighten, vec![text(path)]) };
-    let quietly = |path: &str| Stmt::Let { pat: Pat::Wild, init: tighten(path), else_: None };
+    let acted = || Ty::result(Ty::option(Ty::Change), Ty::FsError);
+    // 动一次手，结果整个丢掉。
+    let quietly = |path: &str| Stmt::Let { pat: Pat::Wild, init: Expr { ty: acted(), at, kind: ExprKind::Call(Func::FsTighten, vec![text(path)]) }, else_: None };
     for (name, p) in &all {
         let admitted = check(p.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(admitted.steps(), wye_bounds::measure(p).unwrap().steps, "{name}");
-        // 打成包是版本 5，读回来还是它，几丁照样放行。
+        // 打成包是版本 6，读回来还是它，几丁照样放行；说自己是上一版的包不收。
         let bytes = pack::encode(p).unwrap();
-        assert!(bytes.starts_with(b"WYE\0\x05"), "{name}");
+        assert!(bytes.starts_with(b"WYE\0\x06"), "{name}");
         assert_eq!(pack::encode(&pack::decode(&bytes).unwrap()).unwrap(), bytes, "{name}");
         assert!(admit(&bytes).unwrap().program().is_fix());
+        let mut older = bytes.clone();
+        older[4] = 5;
+        assert!(admit(&older).is_err(), "{name}");
         let refuse = |what: &str, layer: Layer, said: &str, f: &dyn Fn(&mut Program)| {
             let mut q = p.clone();
             f(&mut q);
             let e = check(q).expect_err(what);
             assert!(e.layer == layer && e.to_string().contains(said), "{name}: {what}: {e}");
         };
-        let first = p.contract.tightens[0].path.clone();
+        // 这项修复做的是哪一种动作：头一处是哪个文件，用的是哪个函数。
+        let demoting = p.contract.tightens.is_empty();
+        let (call, other_call) = if demoting { ("fs::demote", "fs::tighten") } else { ("fs::tighten", "fs::demote") };
+        let first = p.contract.acts().next().unwrap().1.path.clone();
+        fn list(q: &mut Program, demoting: bool) -> &mut Vec<Grant> {
+            if demoting {
+                &mut q.contract.demotes
+            } else {
+                &mut q.contract.tightens
+            }
+        }
         // 换个身份。
-        refuse("说自己是检查", Layer::Types, "只有修复里能用", &|q| q.ret = Ty::Finding);
-        refuse("说自己是检查，连契约里的动作也去掉", Layer::Types, "只有修复里能用", &|q| {
+        refuse("说自己是检查", Layer::Types, "", &|q| q.ret = Ty::Finding);
+        refuse("说自己是检查，连契约里的动作也去掉", Layer::Types, "", &|q| {
             q.ret = Ty::Finding;
             q.contract.tightens.clear();
+            q.contract.demotes.clear();
         });
         refuse("说自己是探针", Layer::Types, "", &|q| q.ret = Ty::Bool);
         refuse("带一个参数", Layer::Types, "", &|q| q.params.push(9));
         // 契约和程序不一样多。
-        refuse("契约里不写动作", Layer::Perms, "修复的契约里没有动作", &|q| q.contract.tightens.clear());
-        refuse("契约里多写一个动作", Layer::Perms, "程序却没有用到", &|q| q.contract.tightens.push(Grant { path: "/etc/shadow".into(), at }));
-        refuse("契约里同一个动作写两遍", Layer::Perms, "写了两次", &|q| q.contract.tightens.push(Grant { path: first.clone(), at }));
-        refuse("契约里换一个文件", Layer::Perms, "契约里没有声明改", &|q| q.contract.tightens[0].path = "/etc/shadow".into());
-        refuse("契约里写整个目录", Layer::Perms, "不能以 / 结尾", &|q| q.contract.tightens[0].path = "/etc/".into());
-        refuse("契约里绕一下", Layer::Perms, "`..`", &|q| q.contract.tightens[0].path = "/etc/../etc/shadow".into());
+        refuse("契约里不写动作", Layer::Perms, "", &|q| {
+            q.contract.tightens.clear();
+            q.contract.demotes.clear();
+        });
+        refuse("契约里多写一个动作", Layer::Perms, "契约里声明了改 /etc/shadow，程序却没有用到", &|q| q.contract.tightens.push(Grant { path: "/etc/shadow".into(), at }));
+        refuse("契约里多写一个去掉特殊位的动作", Layer::Perms, "契约里声明了去掉 /usr/bin/su 的 SUID、SGID 位，程序却没有用到", &|q| q.contract.demotes.push(Grant { path: "/usr/bin/su".into(), at }));
+        refuse("契约里同一个动作写两遍", Layer::Perms, "写了两次", &|q| list(q, demoting).push(Grant { path: first.clone(), at }));
+        refuse("契约里同一个文件写两种动作", Layer::Perms, "写了两种动作", &|q| list(q, !demoting).push(Grant { path: first.clone(), at }));
+        refuse("契约里换一个文件", Layer::Perms, "契约里没有声明", &|q| list(q, demoting)[0].path = "/etc/shadow".into());
+        refuse("契约里写整个目录", Layer::Perms, "不能以 / 结尾", &|q| list(q, demoting)[0].path = "/etc/".into());
+        refuse("契约里绕一下", Layer::Perms, "`..`", &|q| list(q, demoting)[0].path = "/etc/../etc/shadow".into());
         refuse("把动作挪到 stats 里", Layer::Perms, "", &|q| {
-            let moved = q.contract.tightens.remove(0);
+            let moved = list(q, demoting).remove(0);
             q.contract.stats.push(moved);
         });
-        // 多动手。
-        refuse("动没声明的文件", Layer::Perms, "契约里没有声明改 /etc/shadow", &|q| q.body.stmts.insert(0, quietly("/etc/shadow")));
-        refuse("同一个动作多做一次", Layer::Perms, "写了两处", &|q| q.body.stmts.insert(0, quietly(&first)));
+        refuse("契约里把动作换成另一种", Layer::Perms, "契约里没有声明", &|q| {
+            let moved = list(q, demoting).remove(0);
+            list(q, !demoting).push(moved);
+        });
+        // 多动手。回执都交代得清清楚楚，多出来的只有那一次动手：拦它的是权限那一层。
+        refuse("动没声明的文件", Layer::Perms, "契约里没有声明改 /etc/shadow", &|q| extra(q, "fs::tighten", "/etc/shadow"));
+        refuse("去掉没声明的文件的特殊位", Layer::Perms, "契约里没有声明去掉 /usr/bin/su 的 SUID、SGID 位", &|q| extra(q, "fs::demote", "/usr/bin/su"));
+        refuse("同一个动作多做一次", Layer::Perms, "写了两处", &|q| extra(q, call, &first));
+        refuse("对同一个文件做另一种动作", Layer::Perms, "契约里没有声明", &|q| extra(q, other_call, &first));
         refuse("路径不是字面量", Layer::Perms, "只能直接写成字符串", &|q| {
-            let path = Expr { ty: Ty::Str, at, kind: ExprKind::Call(Func::StrTrim, vec![text(&first)]) };
-            q.body.stmts.insert(0, Stmt::Let { pat: Pat::Wild, init: Expr { ty: Ty::result(Ty::Bool, Ty::FsError), at, kind: ExprKind::Call(Func::FsTighten, vec![path]) }, else_: None });
+            extra(q, "fs::tighten", "/etc/shadow");
+            q.contract.tightens.push(Grant { path: "/etc/shadow".into(), at });
+            let mut done = false;
+            block(&mut q.body, &mut |part| {
+                if let (false, Part::Expr(Expr { kind: ExprKind::Call(Func::FsTighten, args), .. })) = (done, part) {
+                    args[0] = Expr { ty: Ty::Str, at, kind: ExprKind::Call(Func::StrTrim, vec![text("/etc/shadow")]) };
+                    done = true;
+                }
+            });
+            assert!(done);
         });
         refuse("在循环里多做", Layer::Perms, "写在了循环里", &|q| {
             let int = |n| Expr { ty: Ty::Int, at, kind: ExprKind::Int(n) };
-            let body = Block { stmts: vec![quietly("/etc/shadow")], tail: None, ty: Ty::Unit };
+            extra(q, "fs::tighten", "/etc/shadow");
             q.contract.tightens.push(Grant { path: "/etc/shadow".into(), at });
+            let body = Block { stmts: vec![q.body.stmts.remove(0)], tail: None, ty: Ty::Unit };
             q.body.stmts.insert(0, Stmt::For { pat: Pat::Wild, iter: Iter::Range(int(0), int(1000)), body, at });
+        });
+        // 多动一次手，声明也补上了：这是另一项修复，两层都过得去——上面几条被拒，不是因为接上去的那一句本身有毛病。
+        let mut more = p.clone();
+        extra(&mut more, "fs::tighten", "/etc/shadow");
+        more.contract.tightens.push(Grant { path: "/etc/shadow".into(), at });
+        more.contract.steps.as_mut().unwrap().value += 1000;
+        check(more).unwrap_or_else(|e| panic!("{name}: {e}"));
+        // 动了手，结果整个丢掉：回执没有交代。
+        refuse("动了手不看结果", Layer::Types, "`_`", &|q| {
+            q.contract.tightens.push(Grant { path: "/etc/shadow".into(), at });
+            q.body.stmts.insert(0, quietly("/etc/shadow"));
         });
         // 换掉结论。
         refuse("混进检查的结论", Layer::Types, "修复里不能用 Finding::pass", &|q| {
@@ -243,14 +317,105 @@ fn damaging_a_fix_is_refused() {
         });
         // 步数少给一步。
         refuse("步数少给一步", Layer::Bounds, "", &|q| q.contract.steps.as_mut().unwrap().value = admitted.steps() - 1);
-        // 每一处“改了”换成别的说明，卡片上就不是这句话了：程序包变了，指纹也就变了。
-        let mut other = p.clone();
-        parts(&mut other, &mut |part| {
-            if let Part::Expr(Expr { kind: ExprKind::Call(Func::OutcomeDone, args), .. }) = part {
-                args[0].kind = ExprKind::Str("别的话".into());
+
+        // ── 说的和做的不一样：每一处挨个改 ──
+        let each = |what: &str, said: &str, change: &dyn Fn(Part) -> bool| {
+            let made = each_change(p, change);
+            assert!(!made.is_empty(), "{name}: {what}：没有可改的地方");
+            for q in made {
+                let e = check(q).expect_err(what);
+                assert!(e.layer == Layer::Types && e.to_string().contains(said), "{name}: {what}: {e}");
             }
+        };
+        // 改了，却说不用改、说没改成：回执没有人交代（有的地方先看出来的是“几条路的交代不一样”）。
+        for quiet in [Func::OutcomeNothing, Func::OutcomeFailed] {
+            each("改了却不认", "交代", &|part| match part {
+                Part::Expr(Expr { kind: ExprKind::Call(f @ (Func::OutcomeDone | Func::OutcomeReverted), args), .. }) => {
+                    *f = quiet;
+                    args.remove(0);
+                    true
+                }
+                _ => false,
+            });
+        }
+        // 没改，却说改了、说改回去了：拿不出回执。
+        for loud in [Func::OutcomeDone, Func::OutcomeReverted] {
+            each("没改却说改了", "", &|part| match part {
+                Part::Expr(Expr { kind: ExprKind::Call(f @ (Func::OutcomeNothing | Func::OutcomeFailed), _), .. }) => {
+                    *f = loud;
+                    true
+                }
+                _ => false,
+            });
+        }
+        // 同一份回执交代两次。
+        each("一份回执用两次", "已经交出去了，这里又用了一次", &|part| match part {
+            Part::Expr(Expr { kind: ExprKind::Call(Func::OutcomeDone | Func::OutcomeReverted, args), .. }) if matches!(args[0].kind, ExprKind::Local(_)) => {
+                let twice = vec![args[0].clone(), args[0].clone()];
+                args[0] = Expr { ty: Ty::Change, at, kind: ExprKind::Call(Func::ChangeWith, twice) };
+                true
+            }
+            _ => false,
         });
-        assert_ne!(pack::encode(&other).unwrap(), bytes, "{name}");
+        // 拿到回执的地方写成 `_`。
+        each("用 _ 丢掉回执", "", &|part| match part {
+            Part::Pat(pat) => {
+                fn wipe(p: &mut Pat, locals: &[wye_core::ir::Local]) -> bool {
+                    match p {
+                        Pat::Bind(id) if locals[*id as usize].ty.once() => {
+                            *p = Pat::Wild;
+                            true
+                        }
+                        Pat::Variant(_, items) => items.iter_mut().any(|i| wipe(i, locals)),
+                        _ => false,
+                    }
+                }
+                wipe(pat, &p.locals)
+            }
+            _ => false,
+        });
+        // 放回执的变量说成可变的；说成别的类型；塞进元组。
+        let once: Vec<usize> = (0..p.locals.len()).filter(|i| p.locals[*i].ty.once()).collect();
+        assert!(!once.is_empty(), "{name}");
+        for i in once {
+            refuse("回执放进可变的变量", Layer::Types, "可变的", &|q| q.locals[i].mutable = true);
+            refuse("回执说成整数", Layer::Types, "", &|q| q.locals[i].ty = Ty::Int);
+            refuse("回执塞进元组", Layer::Types, "", &|q| q.locals[i].ty = Ty::Tuple(vec![q.locals[i].ty.clone(), Ty::Int]));
+        }
+        // “改了”换成“改回去了”：回执照样交代了，几丁放行——可这是另一个程序，卡片上不是那句话，指纹也就变了。
+        // 换说明也一样。
+        for swap in [true, false] {
+            let mut other = p.clone();
+            parts(&mut other, &mut |part| {
+                if let Part::Expr(Expr { kind: ExprKind::Call(f @ Func::OutcomeDone, args), .. }) = part {
+                    if swap {
+                        *f = Func::OutcomeReverted;
+                    } else {
+                        args[1].kind = ExprKind::Str("别的话".into());
+                    }
+                }
+            });
+            check(other.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_ne!(pack::encode(&other).unwrap(), bytes, "{name}");
+        }
+    }
+    // 两份回执并成一份的地方，少并一份。
+    let (name, two) = all.iter().find(|(_, p)| p.contract.tightens.len() == 2).unwrap();
+    let dropped = each_change(two, &|part| match part {
+        Part::Expr(e) => match &mut e.kind {
+            ExprKind::Call(Func::ChangeWith, args) => {
+                let kept = args.remove(0);
+                *e = kept;
+                true
+            }
+            _ => false,
+        },
+        _ => false,
+    });
+    assert_eq!(dropped.len(), 1, "{name}");
+    for q in dropped {
+        let e = check(q).expect_err("少并一份回执");
+        assert!(e.layer == Layer::Types && e.to_string().contains("交代不一样"), "{name}: {e}");
     }
     // 检查里动手：每个样例都试一遍，一个都不放行；带着契约里的动作也不行。
     for (name, p) in examples() {
@@ -259,11 +424,13 @@ fn damaging_a_fix_is_refused() {
         assert_eq!(check(q.clone()).expect_err(&name).layer, Layer::Types, "{name}");
         q.contract.tightens.push(Grant { path: "/etc/shadow".into(), at });
         assert_eq!(check(q).expect_err(&name).layer, Layer::Types, "{name}");
-        let mut q = p.clone();
-        q.contract.tightens.push(Grant { path: "/etc/shadow".into(), at });
-        assert!(pack::encode(&q).is_none(), "{name}");
-        let e = check(q).expect_err(&name);
-        assert!(e.layer == Layer::Perms && e.to_string().contains("只有修复的契约里能有动作"), "{name}: {e}");
+        for demotes in [false, true] {
+            let mut q = p.clone();
+            list_of(&mut q, demotes).push(Grant { path: "/etc/shadow".into(), at });
+            assert!(pack::encode(&q).is_none(), "{name}");
+            let e = check(q).expect_err(&name);
+            assert!(e.layer == Layer::Perms && e.to_string().contains("只有修复的契约里能有动作"), "{name}: {e}");
+        }
         // 检查说自己是修复：它给的是检查的结论。
         let mut q = p.clone();
         q.ret = Ty::Outcome;
@@ -273,26 +440,35 @@ fn damaging_a_fix_is_refused() {
     let mut q = probe();
     q.body.stmts.insert(0, quietly("/etc/shadow"));
     assert_eq!(check(q).expect_err("探针里动手").layer, Layer::Types);
-    // 函数里动手：类型那一层放得过去（它在一项修复里），权限那一层拦住。
-    let source = "fn quiet(line: Str) -> Bool { line.is_empty() }\nfix t() -> Outcome tightens \"/etc/a\" budget steps 300 total { if quiet(\"x\") { return Outcome::nothing(\"n\"); } match fs::tighten(\"/etc/a\") { Ok(_) => Outcome::done(\"d\"), Err(_) => Outcome::failed(\"f\") } }";
+    // 函数里动手、下结论：回执和结论只能在修复自己的程序体里，类型那一层就拦住了。
+    let source = "fn quiet(line: Str) -> Bool { line.is_empty() }\nfix t() -> Outcome tightens \"/etc/a\" budget steps 300 total { if quiet(\"x\") { return Outcome::nothing(\"n\"); } match fs::tighten(\"/etc/a\") { Ok(Some(c)) => Outcome::done(c, \"d\"), Ok(None) => Outcome::nothing(\"m\"), Err(_) => Outcome::failed(\"f\") } }";
     let (with_fn, ..) = wye_bounds::check_source(source, None).unwrap();
     check(with_fn.clone()).unwrap();
     let mut q = with_fn.clone();
     q.funcs[0].body.stmts.insert(0, quietly("/etc/a"));
     let e = check(q).expect_err("函数里动手");
-    assert!(e.layer == Layer::Perms && e.to_string().contains("函数里调用了 fs::tighten"), "{e}");
+    assert!(e.layer == Layer::Types && e.to_string().contains("修复的程序体"), "{e}");
     let mut q = with_fn;
-    q.funcs[0].body.stmts.insert(0, Stmt::Let { pat: Pat::Wild, init: Expr { ty: Ty::Outcome, at, kind: ExprKind::Call(Func::OutcomeDone, vec![text("d")]) }, else_: None });
+    q.funcs[0].body.stmts.insert(0, Stmt::Let { pat: Pat::Wild, init: Expr { ty: Ty::Outcome, at, kind: ExprKind::Call(Func::OutcomeNothing, vec![text("d")]) }, else_: None });
     let e = check(q).expect_err("函数里下结论");
-    assert!(e.layer == Layer::Perms && e.to_string().contains("函数里调用了 Outcome::done"), "{e}");
+    assert!(e.layer == Layer::Types && e.to_string().contains("修复的程序体"), "{e}");
+}
+
+fn list_of(q: &mut Program, demotes: bool) -> &mut Vec<Grant> {
+    if demotes {
+        &mut q.contract.demotes
+    } else {
+        &mut q.contract.tightens
+    }
 }
 
 /// 把程序里写着的每一个类型，挨个换成别的每一种：一个都不放行。
 #[test]
 fn changing_any_type_is_refused() {
-    let others = [Ty::Int, Ty::Bool, Ty::Str, Ty::Unit, Ty::Never, Ty::Finding, Ty::FsError, Ty::Listener, Ty::Proc, Ty::option(Ty::Int), Ty::option(Ty::Str), Ty::result(Ty::Str, Ty::FsError), Ty::result(Ty::Int, Ty::FsError), Ty::seq(Ty::Str), Ty::seq(Ty::Listener), Ty::seq(Ty::Tuple(vec![Ty::Str, Ty::result(Ty::Str, Ty::FsError)])), Ty::Tuple(vec![Ty::Str, Ty::result(Ty::Str, Ty::FsError)]), Ty::Tuple(vec![Ty::Str, Ty::Str]), Ty::array(Ty::Str, 7), Ty::array(Ty::Str, 8), Ty::array(Ty::Int, 7), Ty::option(Ty::array(Ty::Str, 7)), Ty::option(Ty::array(Ty::Str, 8)), Ty::Param(b'T'), Ty::option(Ty::Param(b'T')), Ty::Tuple(vec![Ty::Str, Ty::Param(b'T')])];
+    let others = [Ty::Int, Ty::Bool, Ty::Str, Ty::Unit, Ty::Never, Ty::Finding, Ty::Outcome, Ty::Change, Ty::option(Ty::Change), Ty::result(Ty::option(Ty::Change), Ty::FsError), Ty::FsError, Ty::Listener, Ty::Proc, Ty::option(Ty::Int), Ty::option(Ty::Str), Ty::result(Ty::Str, Ty::FsError), Ty::result(Ty::Int, Ty::FsError), Ty::seq(Ty::Str), Ty::seq(Ty::Listener), Ty::seq(Ty::Tuple(vec![Ty::Str, Ty::result(Ty::Str, Ty::FsError)])), Ty::Tuple(vec![Ty::Str, Ty::result(Ty::Str, Ty::FsError)]), Ty::Tuple(vec![Ty::Str, Ty::Str]), Ty::array(Ty::Str, 7), Ty::array(Ty::Str, 8), Ty::array(Ty::Int, 7), Ty::option(Ty::array(Ty::Str, 7)), Ty::option(Ty::array(Ty::Str, 8)), Ty::Param(b'T'), Ty::option(Ty::Param(b'T')), Ty::Tuple(vec![Ty::Str, Ty::Param(b'T')])];
     let mut tried = 0;
-    for (name, p) in examples() {
+    // 修复也在里面：回执、结论的类型换成别的，别的类型换成回执、结论。
+    for (name, p) in examples().into_iter().chain(fixes()) {
         for other in &others {
             for changed in each_change(&p, &|part| match part {
                 Part::Ty(t) if t != other => {

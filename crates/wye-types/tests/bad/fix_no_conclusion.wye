@@ -1,11 +1,9 @@
-// 期望 11:1 修复走到这里就结束了，还没有给出结论
+// 期望 9:1 修复走到这里就结束了，还没有给出结论
 fix t() -> Outcome
+    stats "/etc/a"
     tightens "/etc/a"
     budget steps 200
     total
 {
-    let Ok(changed) = fs::tighten("/etc/a") else {
-        return Outcome::failed("改不了");
-    };
-    if changed { }
+    if fs::exists("/etc/a") { }
 }

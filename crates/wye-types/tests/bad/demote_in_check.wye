@@ -1,0 +1,10 @@
+// 期望 6:11 只有修复里能用 `fs::demote`
+check t() -> Finding
+    budget steps 200
+    total
+{
+    match fs::demote("/usr/bin/a") {
+        Ok(_) => Finding::pass(),
+        Err(_) => Finding::skipped("改不了"),
+    }
+}
