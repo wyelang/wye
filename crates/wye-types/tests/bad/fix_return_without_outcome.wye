@@ -1,0 +1,15 @@
+// 期望 8:9 return Outcome::nothing("不用改");
+fix t() -> Outcome
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    let Ok(changed) = fs::tighten("/etc/a") else {
+        return;
+    };
+    if changed {
+        Outcome::done("改了")
+    } else {
+        Outcome::nothing("不用改")
+    }
+}

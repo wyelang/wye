@@ -1,4 +1,4 @@
-//! 嵌套到上限的程序，25 种写法。前端和几丁、解释器的栈测试共用。
+//! 嵌套到上限的程序，26 种写法。前端和几丁、解释器的栈测试共用。
 
 const PASS: &str = "Finding::pass()";
 
@@ -56,6 +56,11 @@ pub fn shape(name: &str, n: usize) -> String {
         "index" => format!("let a = [0]; let b = {}0{}; if b > 0 {{ }} {PASS}", "a[".repeat(n), "]".repeat(n)),
         // 数组的成员是一个块，块里又造一个数组：每一层一个数组、一个变量。
         "array" => format!("let a = {}[1]{}; if a[0] > 0 {{ }} {PASS}", "[{ let a = ".repeat(n), "; a[0] }]".repeat(n)),
+        // 一项修复，动作写在一层套一层的判断最里面：权限那一层要一路走到底才数得清它只有一处、不在循环里。
+        "fix" => {
+            let act = "match fs::tighten(\"/etc/a\") { Ok(true) => { return Outcome::done(\"d\"); } Ok(false) => { return Outcome::nothing(\"n\"); } Err(_) => { return Outcome::failed(\"f\"); } }";
+            return format!("fix t() -> Outcome tightens \"/etc/a\" budget steps 100_000 total {{ {}{act}{} Outcome::nothing(\"n\") }}", "if true { ".repeat(n - 1), " }".repeat(n - 1));
+        }
         other => panic!("{other}"),
     };
     let grants = if name == "call" { "stats \"/etc/shadow\" " } else { "" };
@@ -64,7 +69,7 @@ pub fn shape(name: &str, n: usize) -> String {
     format!("check t() -> Finding {grants}budget steps 100_000{bytes} total {{ {body} }}")
 }
 
-pub const SHAPES: [&str; 25] = ["index", "array", "rel", "fn", "contract", "lets", "paren", "block", "not", "chain", "sum", "type", "some", "gap", "tuple", "if", "ifelse", "match", "for", "letelse", "mixed", "call", "lines", "cond", "narrow"];
+pub const SHAPES: [&str; 26] = ["fix", "index", "array", "rel", "fn", "contract", "lets", "paren", "block", "not", "chain", "sum", "type", "some", "gap", "tuple", "if", "ifelse", "match", "for", "letelse", "mixed", "call", "lines", "cond", "narrow"];
 
 /// 这种形状最深能写到几层（再深就被“太深了”拒掉）。
 pub fn deepest(name: &str) -> usize {

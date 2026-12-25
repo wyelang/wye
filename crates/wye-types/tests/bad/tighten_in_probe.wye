@@ -1,0 +1,10 @@
+// 期望 6:11 要改东西，另写一项修复
+probe p(line: Str max 1K) -> Bool
+    budget steps 200
+    total
+{
+    match fs::tighten("/etc/a") {
+        Ok(changed) => changed,
+        Err(_) => line.is_empty(),
+    }
+}

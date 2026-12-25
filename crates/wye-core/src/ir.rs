@@ -19,6 +19,8 @@ pub const VERSION_WITH_FUNCS: u32 = 1;
 pub const VERSION_WITH_CONTRACTS: u32 = 2;
 pub const VERSION_WITH_PROOFS: u32 = 3;
 pub const VERSION_WITH_ARRAYS: u32 = 4;
+/// 5 是修复：会动手改东西的程序（[`Program::is_fix`]）。格式是版本 4 的样子，契约里多一张 `tightens` 的表。
+pub const VERSION_WITH_ACTS: u32 = 5;
 
 pub type LocalId = u32;
 
@@ -172,7 +174,9 @@ impl Program {
     }
 
     pub fn version(&self) -> u32 {
-        if self.uses_arrays() {
+        if self.is_fix() {
+            VERSION_WITH_ACTS
+        } else if self.uses_arrays() {
             VERSION_WITH_ARRAYS
         } else if !self.proofs.is_empty() || self.funcs.iter().any(|f| f.contract.as_ref().is_some_and(FnContract::relational)) {
             VERSION_WITH_PROOFS
@@ -187,7 +191,13 @@ impl Program {
 
     /// 探针：给它文字，还你数据，什么都不碰。它只用来生成 Rust、编进别的程序里；程序包里装不下它，所以下发不了。
     pub fn is_probe(&self) -> bool {
-        self.ret != Ty::Finding
+        !matches!(self.ret, Ty::Finding | Ty::Outcome)
+    }
+
+    /// 修复：会动手改东西的程序。它能做的动作都写在契约里，每一样最多做一次；做之前记下原样，可以撤回。
+    /// 只有专门执行修复的入口才给它“手”；当成检查去跑，它什么都改不了。
+    pub fn is_fix(&self) -> bool {
+        self.ret == Ty::Outcome
     }
 }
 
@@ -201,6 +211,8 @@ pub struct Contract {
     pub reads: Vec<Grant>,
     /// 只能看在不在、权限位是什么的文件。
     pub stats: Vec<Grant>,
+    /// 会被收紧权限的文件（去掉“其他用户可写”）。只有修复能写；检查和探针的这一项是空的。
+    pub tightens: Vec<Grant>,
     /// 可以看监听端口表。
     pub ports: Option<At>,
     /// 可以看进程表。

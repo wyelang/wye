@@ -1,7 +1,8 @@
 //! 标准库的签名：程序能调用的全部函数、方法、变体、字段都在这里，没有别的。
 //!
-//! 这张表就是“不留后门”的落点：表里没有联网、执行命令、写文件的函数，程序也不能自己定义函数，
-//! 所以写不出这些事。碰系统的函数只有六个，每个都写明了要什么权限（[`Func::needs`]）；
+//! 这张表就是“不留后门”的落点：表里没有联网、执行命令、写文件内容的函数，所以写不出这些事。
+//! 碰系统的函数只有七个，每个都写明了要什么权限（[`Func::needs`]）：六个只看，一个动手（[`Func::acts`]）。
+//! 动手的那一个只有修复（`fix`）能调用，只会把权限收紧，做之前记下原样、可以撤回。
 //! 其余的只做计算。要扫文字的函数另外按字节收费（[`Func::scans`]，价目表在 [`crate::cost`]）。
 //! 以后每加一个函数，都要同时写明它要什么权限、扫不扫文字。
 //!
@@ -36,6 +37,10 @@ pub enum Func {
     ListenerLoopback,
     SeqCollect,
     ArrayLen,
+    FsTighten,
+    OutcomeDone,
+    OutcomeNothing,
+    OutcomeFailed,
 }
 
 pub struct Param {
@@ -61,10 +66,12 @@ pub enum Need {
     Ports,
     /// 看节点采集好的进程表：`sees procs`。
     Procs,
+    /// 去掉第一个参数指的那个文件的“其他用户可写”：契约里要有 `tightens "路径"`。只有修复能声明。
+    Tighten,
 }
 
 impl Func {
-    pub const ALL: [Func; 24] = [
+    pub const ALL: [Func; 28] = [
         Func::FsRead,
         Func::FsReadDir,
         Func::FsExists,
@@ -89,6 +96,10 @@ impl Func {
         Func::ListenerLoopback,
         Func::SeqCollect,
         Func::ArrayLen,
+        Func::FsTighten,
+        Func::OutcomeDone,
+        Func::OutcomeNothing,
+        Func::OutcomeFailed,
     ];
 
     /// 核心表示里的名字。函数是 `fs::read`；方法是 `类型.方法`，比如 `Str.trim`。
@@ -118,6 +129,10 @@ impl Func {
             Func::ListenerLoopback => "Listener.loopback",
             Func::SeqCollect => "Seq.collect",
             Func::ArrayLen => "Array.len",
+            Func::FsTighten => "fs::tighten",
+            Func::OutcomeDone => "Outcome::done",
+            Func::OutcomeNothing => "Outcome::nothing",
+            Func::OutcomeFailed => "Outcome::failed",
         }
     }
 
@@ -161,12 +176,27 @@ impl Func {
             Func::ListenerLoopback => "listener.loopback()",
             Func::SeqCollect => "text.split(\":\").collect(max: 8)",
             Func::ArrayLen => "parts.len()",
+            Func::FsTighten => "fs::tighten(\"/路径\")",
+            Func::OutcomeDone => "Outcome::done(\"说明\")",
+            Func::OutcomeNothing => "Outcome::nothing(\"说明\")",
+            Func::OutcomeFailed => "Outcome::failed(\"说明\")",
         }
     }
 
     /// 它给出的是不是结论。
     pub fn concludes(self) -> bool {
-        matches!(self, Func::FindingPass | Func::FindingHit | Func::FindingSkipped)
+        matches!(self, Func::FindingPass | Func::FindingHit | Func::FindingSkipped | Func::OutcomeDone | Func::OutcomeNothing | Func::OutcomeFailed)
+    }
+
+    /// 它会不会动手改东西。会的只有修复能调用，每一处在契约里写明，一次执行里最多做一次。
+    /// 表里每个动手的函数都得有撤回的办法（解释器做之前记下原样）：没有的不许加进来。
+    pub fn acts(self) -> bool {
+        matches!(self, Func::FsTighten)
+    }
+
+    /// 只有修复（`fix`）里能用的：动手的函数，和修复的结论。检查、探针、模块里写了它们，类型那一层就拒。
+    pub fn fix_only(self) -> bool {
+        self.acts() || matches!(self, Func::OutcomeDone | Func::OutcomeNothing | Func::OutcomeFailed)
     }
 
     /// 它要什么权限。`None` 是只做计算、碰不到系统的函数。
@@ -177,6 +207,7 @@ impl Func {
             Func::FsExists | Func::FsMode => Some(Need::Stat),
             Func::HostListeners => Some(Need::Ports),
             Func::HostProcs => Some(Need::Procs),
+            Func::FsTighten => Some(Need::Tighten),
             _ => None,
         }
     }
@@ -192,8 +223,8 @@ impl Func {
             Func::StrLines | Func::StrTrim | Func::StrStartsWith | Func::StrEndsWith | Func::StrContains | Func::StrSplit | Func::StrSplitOnce | Func::StrStripPrefix | Func::StrParseInt | Func::StrEqIgnoreCase | Func::SeqNth | Func::SeqCollect => true,
             // `is_empty`、数组的 `len` 只看长度，不扫。
             Func::StrIsEmpty | Func::ListenerLoopback | Func::ArrayLen => false,
-            Func::FsRead | Func::FsReadDir | Func::FsExists | Func::FsMode | Func::HostListeners | Func::HostProcs => false,
-            Func::FindingPass | Func::FindingHit | Func::FindingSkipped => false,
+            Func::FsRead | Func::FsReadDir | Func::FsExists | Func::FsMode | Func::HostListeners | Func::HostProcs | Func::FsTighten => false,
+            Func::FindingPass | Func::FindingHit | Func::FindingSkipped | Func::OutcomeDone | Func::OutcomeNothing | Func::OutcomeFailed => false,
         }
     }
 
@@ -203,8 +234,8 @@ impl Func {
         let lit = |name: &'static str| Param { name, ty: Ty::Str, named: false, literal: true };
         match self {
             Func::FsRead | Func::FsReadDir => vec![lit("path"), Param { name: "max", ty: Ty::Int, named: true, literal: false }],
-            Func::FsExists | Func::FsMode => vec![lit("path")],
-            Func::FindingHit | Func::FindingSkipped => vec![lit("message")],
+            Func::FsExists | Func::FsMode | Func::FsTighten => vec![lit("path")],
+            Func::FindingHit | Func::FindingSkipped | Func::OutcomeDone | Func::OutcomeNothing | Func::OutcomeFailed => vec![lit("message")],
             Func::StrStartsWith | Func::StrStripPrefix => vec![p("prefix", Ty::Str)],
             Func::StrEndsWith => vec![p("suffix", Ty::Str)],
             Func::StrContains | Func::StrEqIgnoreCase => vec![p("text", Ty::Str)],
@@ -223,10 +254,12 @@ impl Func {
             // 每个文件一项：（文件名，内容）。读不了的那一个，它自己是 `Err`，不影响别的，也不会悄悄少一项。
             Func::FsReadDir => Ty::result(Ty::seq(Ty::Tuple(vec![Ty::Str, Ty::result(Ty::Str, Ty::FsError)])), Ty::FsError),
             Func::FsMode => Ty::result(Ty::Int, Ty::FsError),
+            Func::FsTighten => Ty::result(Ty::Bool, Ty::FsError),
             Func::FsExists | Func::StrStartsWith | Func::StrEndsWith | Func::StrContains | Func::StrIsEmpty | Func::StrEqIgnoreCase | Func::ListenerLoopback => Ty::Bool,
             Func::HostListeners => Ty::seq(Ty::Listener),
             Func::HostProcs => Ty::seq(Ty::Proc),
             Func::FindingPass | Func::FindingHit | Func::FindingSkipped => Ty::Finding,
+            Func::OutcomeDone | Func::OutcomeNothing | Func::OutcomeFailed => Ty::Outcome,
             Func::StrLines | Func::StrSplit => Ty::seq(Ty::Str),
             Func::StrTrim => Ty::Str,
             Func::StrSplitOnce => Ty::option(Ty::Tuple(vec![Ty::Str, Ty::Str])),
@@ -256,9 +289,14 @@ pub fn function(path: &str) -> Option<Func> {
     Func::ALL.into_iter().find(|f| f.method().is_none() && f.name() == path)
 }
 
-/// 全部函数的名字（不含方法）。
+/// 检查里能调用的函数的名字（不含方法）。报错里列给人看的就是它，所以不带只有修复能用的那几个。
 pub fn functions() -> Vec<&'static str> {
-    Func::ALL.into_iter().filter(|f| f.method().is_none()).map(Func::name).collect()
+    Func::ALL.into_iter().filter(|f| f.method().is_none() && !f.fix_only()).map(Func::name).collect()
+}
+
+/// 修复里另外能调用的那几个。
+pub fn fix_functions() -> Vec<&'static str> {
+    Func::ALL.into_iter().filter(|f| f.fix_only()).map(Func::name).collect()
 }
 
 /// `recv` 这种值有没有叫 `name` 的方法。
@@ -410,7 +448,7 @@ mod tests {
         assert!(Variant::of(&Ty::Int).is_empty());
     }
 
-    /// 这张表是后门的反面：里面不该有能改东西、能联网、能执行命令的名字。
+    /// 这张表是后门的反面：里面不该有能写内容、能删东西、能联网、能执行命令的名字。
     #[test]
     fn nothing_in_the_library_can_change_or_reach_out() {
         for f in Func::ALL {
@@ -420,22 +458,37 @@ mod tests {
             }
         }
         assert_eq!(functions(), ["fs::read", "fs::read_dir", "fs::exists", "fs::mode", "host::listeners", "host::procs", "Finding::pass", "Finding::hit", "Finding::skipped"]);
+        assert_eq!(fix_functions(), ["fs::tighten", "Outcome::done", "Outcome::nothing", "Outcome::failed"]);
     }
 
-    /// 碰系统的函数就这六个，每个都要权限；别的函数一个都不要，因为它们碰不到系统。
+    /// 会动手的函数就这一个。它只会去掉权限（所以叫收紧），路径是写死的，交出来的只是“改了没有”或者为什么改不了。
+    /// 往这里加名字之前：它得有撤回的办法，得进契约、进卡片，解释器得在做之前记下原样。
+    #[test]
+    fn the_only_thing_that_acts_is_tighten() {
+        let acting: Vec<_> = Func::ALL.into_iter().filter(|f| f.acts()).map(Func::name).collect();
+        assert_eq!(acting, ["fs::tighten"]);
+        for f in Func::ALL.into_iter().filter(|f| f.acts()) {
+            assert!(f.needs().is_some() && f.method().is_none() && !f.scans() && !f.concludes(), "{}", f.name());
+            assert_eq!(f.ret(None), Ty::result(Ty::Bool, Ty::FsError), "{}", f.name());
+        }
+        // 动手的权限只有动手的函数要；看的函数一个都不要它。
+        assert!(Func::ALL.into_iter().all(|f| f.acts() == (f.needs() == Some(Need::Tighten))));
+    }
+
+    /// 碰系统的函数就这七个（六个看，一个动手），每个都要权限；别的函数一个都不要，因为它们碰不到系统。
     #[test]
     fn every_function_that_touches_the_system_needs_a_permission() {
         let needy: Vec<_> = Func::ALL.into_iter().filter_map(|f| f.needs().map(|n| (f.name(), n))).collect();
-        assert_eq!(needy, [("fs::read", Need::Read), ("fs::read_dir", Need::Dir), ("fs::exists", Need::Stat), ("fs::mode", Need::Stat), ("host::listeners", Need::Ports), ("host::procs", Need::Procs)]);
+        assert_eq!(needy, [("fs::read", Need::Read), ("fs::read_dir", Need::Dir), ("fs::exists", Need::Stat), ("fs::mode", Need::Stat), ("host::listeners", Need::Ports), ("host::procs", Need::Procs), ("fs::tighten", Need::Tighten)]);
         for f in Func::ALL {
             let params = f.params();
             let literal: Vec<_> = params.iter().filter(|p| p.literal).map(|p| p.name).collect();
             match f.needs() {
                 // 要文件权限的函数：第一个参数就是路径，而且只能是字面量。
-                Some(Need::Read | Need::Dir | Need::Stat) => assert!(params[0].name == "path" && params[0].ty == Ty::Str && literal == ["path"], "{}", f.name()),
+                Some(Need::Read | Need::Dir | Need::Stat | Need::Tighten) => assert!(params[0].name == "path" && params[0].ty == Ty::Str && literal == ["path"], "{}", f.name()),
                 Some(Need::Ports | Need::Procs) => assert!(params.is_empty(), "{}", f.name()),
                 // 结论的说明只能是字面量；别的函数没有这种参数。
-                None if matches!(f, Func::FindingHit | Func::FindingSkipped) => assert_eq!(literal, ["message"]),
+                None if matches!(f, Func::FindingHit | Func::FindingSkipped | Func::OutcomeDone | Func::OutcomeNothing | Func::OutcomeFailed) => assert_eq!(literal, ["message"]),
                 None => assert!(literal.is_empty(), "{}", f.name()),
             }
             // 方法都不碰系统：只有 `fs::`、`host::` 开头的函数才碰。

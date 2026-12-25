@@ -221,6 +221,50 @@ fn a_probe_becomes_rust_and_never_a_package() {
     }
 }
 
+/// 修复：检查、卡片、打包都认得它；打出来是版本 5 的包，写不成 Rust。
+#[test]
+fn a_fix_is_checked_and_packed_but_says_it_changes_things() {
+    let source = "examples/fixes/crontab_world_writable.wye";
+    let (code, out, err) = wye(&["check", "--policy", "examples/sample.policy", "examples/fixes"]);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    assert_eq!(out.matches("通过（语法、类型、权限、预算、示例的政策）").count(), 2, "{out}");
+    assert!(out.contains("fix crontab_world_writable　修复；会去掉 /etc/crontab 的“其他用户可写”；看属性 /etc/crontab；5 种结论；最坏 164 步（预算 200）；不读文件；一定终止"), "{out}");
+    let (code, out, _) = wye(&["check", "--card", source]);
+    assert_eq!(code, 0);
+    for line in ["  修复 crontab_world_writable", "  会改的东西（已核对：程序能做的动作就是这些，每一样最多做一次）", "    去掉“其他用户可写”：/etc/crontab", "    改了：/etc/crontab 不再让其他用户写", "  怎么撤回（执行它的程序守的规矩，不是这里核对的）"] {
+        assert!(out.lines().any(|l| l == line), "少了一行「{line}」：\n{out}");
+    }
+    assert!(!out.contains("检查 crontab_world_writable"), "{out}");
+    let (_, out, _) = wye(&["check", "--json", source]);
+    assert!(out.contains("\"ok\":true,\"fix\":\"crontab_world_writable\"") && out.contains("\"worst\":{\"steps\":164,\"bytes\":0}"), "{out}");
+    let (code, out, _) = wye(&["parse", "--ast", source]);
+    assert!(code == 0 && out.contains("\n(fix\n  crontab_world_writable\n") && out.contains("(tightens \"/etc/crontab\")"), "{out}");
+    let (code, out, _) = wye(&["check", "--core", source]);
+    assert!(code == 0 && out.contains("(fix crontab_world_writable)") && out.contains("(tightens \"/etc/crontab\")"), "{out}");
+
+    let out_file = scratch("fix.wyep", b"");
+    let (code, out, err) = wye(&["build", source, "--policy", "examples/sample.policy", "-o", &out_file]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("\n  fix crontab_world_writable　修复；会去掉 /etc/crontab"), "{out}");
+    let package = std::fs::read(&out_file).unwrap();
+    assert_eq!(package[..5], *b"WYE\0\x05");
+    let admitted = chitin::admit(&package).unwrap();
+    assert!(admitted.program().is_fix());
+    assert_eq!((admitted.steps(), admitted.program().contract.tightens.len()), (164, 1));
+    // 政策不让改的打不成包；写不成 Rust。
+    let elsewhere = scratch("fix-elsewhere.wye", std::fs::read_to_string(root().join(source)).unwrap().replace("/etc/crontab", "/boot/crontab").as_bytes());
+    std::fs::remove_file(&out_file).unwrap();
+    let (code, _, err) = wye(&["build", &elsewhere, "--policy", "examples/sample.policy", "-o", &out_file]);
+    assert!(code == 1 && err.contains("不允许改 \"/boot/crontab\"") && !Path::new(&out_file).exists(), "{err}");
+    let (code, _, err) = wye(&["rust", source, "-o", &out_file]);
+    assert!(code == 1 && err.contains("是一项修复，不是探针") && !Path::new(&out_file).exists(), "{err}");
+    // 检查里写了动作：说得出是哪一层、为什么。
+    let (code, out, _) = wye(&["check", "--json", "crates/wye-types/tests/bad/tighten_in_check.wye"]);
+    assert!(code == 1 && out.contains("\"ok\":false,\"layer\":\"types\"") && out.contains("只有修复里能用"), "{out}");
+    let (code, out, _) = wye(&["check", "--json", "crates/wye-perms/tests/bad/tighten_in_loop.wye"]);
+    assert!(code == 1 && out.contains("\"ok\":false,\"layer\":\"perms\"") && out.contains("动作不能写在循环里"), "{out}");
+}
+
 /// 程序用别的文件里的函数：模块是同一个目录下的 `名字.wye`。
 #[test]
 fn a_program_can_use_functions_from_another_file() {

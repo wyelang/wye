@@ -1,0 +1,14 @@
+// 期望 11:9 要用它结束修复，就写 return
+fix t() -> Outcome
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    let Ok(changed) = fs::tighten("/etc/a") else {
+        return Outcome::failed("改不了");
+    };
+    if changed {
+        Outcome::done("改了")
+    }
+    Outcome::nothing("不用改")
+}

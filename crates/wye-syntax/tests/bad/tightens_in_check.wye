@@ -1,0 +1,8 @@
+// 期望 3:5 只有修复能声明 `tightens`
+check t() -> Finding
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    Finding::pass()
+}

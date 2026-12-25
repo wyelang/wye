@@ -14,6 +14,8 @@ type R<T> = Result<T, String>;
 enum Right<'a> {
     Read(&'a str),
     Stat(&'a str),
+    /// 去掉这个文件的“其他用户可写”。只有修复有。
+    Tighten(&'a str),
     Ports,
     Procs,
 }
@@ -23,6 +25,7 @@ impl fmt::Display for Right<'_> {
         match self {
             Right::Read(path) => write!(f, "读 {path}"),
             Right::Stat(path) => write!(f, "看 {path} 的属性"),
+            Right::Tighten(path) => write!(f, "改 {path}"),
             Right::Ports => f.write_str("看监听端口表"),
             Right::Procs => f.write_str("看进程表"),
         }
@@ -44,7 +47,14 @@ pub fn check(p: &Program) -> R<()> {
     if p.is_probe() {
         return pure(p);
     }
-    if c.reads.len() + c.stats.len() > MAX_PATHS {
+    // 动作只有修复能声明，修复至少声明一个。
+    if !p.is_fix() && !c.tightens.is_empty() {
+        return Err("只有修复的契约里能有动作".into());
+    }
+    if p.is_fix() && c.tightens.is_empty() {
+        return Err("修复的契约里没有动作".into());
+    }
+    if c.reads.len() + c.stats.len() + c.tightens.len() > MAX_PATHS {
         return Err(format!("契约里的路径超过了 {MAX_PATHS} 个"));
     }
 
@@ -58,6 +68,14 @@ pub fn check(p: &Program) -> R<()> {
         }
         declared.push(if i < c.reads.len() { Right::Read(&g.path) } else { Right::Stat(&g.path) });
     }
+    // 要改的文件另算一张表：同一个文件可以又看又改。
+    for (i, g) in c.tightens.iter().enumerate() {
+        rules::path(&g.path).map_err(|e| e.msg)?;
+        if c.tightens[..i].iter().any(|h| h.path == g.path) {
+            return Err(format!("契约里要改的 {} 写了两次", g.path));
+        }
+        declared.push(Right::Tighten(&g.path));
+    }
     declared.extend(c.ports.map(|_| Right::Ports));
     declared.extend(c.procs.map(|_| Right::Procs));
 
@@ -65,9 +83,10 @@ pub fn check(p: &Program) -> R<()> {
     let mut used = vec![false; declared.len()];
     let mut outcomes: Vec<(Func, &str)> = Vec::new();
     let mut verdict = Ok(());
-    walk::exprs(p, &mut |e| {
+    // 函数里没有要核对的调用（上面查过了）。程序体里的每个调用，要知道它在不在循环里。
+    walk::exprs_and_loops(&p.body, &mut |e, inside| {
         if let (Ok(()), ExprKind::Call(f, args)) = (&verdict, &e.kind) {
-            verdict = call(*f, args, &declared, &mut used, &mut outcomes);
+            verdict = call(*f, args, inside, &declared, &mut used, &mut outcomes);
         }
     });
     verdict?;
@@ -81,7 +100,7 @@ pub fn check(p: &Program) -> R<()> {
 /// 探针什么都不碰，也不下结论。内存预算只有用了数组的探针才有。
 fn pure(p: &Program) -> R<()> {
     let c = &p.contract;
-    if !c.reads.is_empty() || !c.stats.is_empty() || c.ports.is_some() || c.procs.is_some() || (c.bytes.is_some() && !p.uses_arrays()) {
+    if !c.reads.is_empty() || !c.stats.is_empty() || !c.tightens.is_empty() || c.ports.is_some() || c.procs.is_some() || (c.bytes.is_some() && !p.uses_arrays()) {
         return Err("探针的契约里只能有步数预算和 total（用了数组的还有内存预算）".into());
     }
     let mut bad = None;
@@ -92,7 +111,7 @@ fn pure(p: &Program) -> R<()> {
     bad.map_or(Ok(()), Err)
 }
 
-fn call<'a>(f: Func, args: &'a [Expr], declared: &[Right], used: &mut [bool], outcomes: &mut Vec<(Func, &'a str)>) -> R<()> {
+fn call<'a>(f: Func, args: &'a [Expr], inside: bool, declared: &[Right], used: &mut [bool], outcomes: &mut Vec<(Func, &'a str)>) -> R<()> {
     // 要求写成字面量的参数（路径、结论的说明）确实是字面量。这种函数都不是方法，字面量都是第一个参数。
     let mut text = "";
     if f.params().first().is_some_and(|p| p.literal) {
@@ -103,7 +122,7 @@ fn call<'a>(f: Func, args: &'a [Expr], declared: &[Right], used: &mut [bool], ou
     }
     if let Some(need) = f.needs() {
         match need {
-            Need::Read | Need::Stat => rules::path(text).map_err(|e| e.msg)?,
+            Need::Read | Need::Stat | Need::Tighten => rules::path(text).map_err(|e| e.msg)?,
             Need::Dir => rules::dir(text).map_err(|e| e.msg)?,
             Need::Ports | Need::Procs => {}
         }
@@ -111,17 +130,25 @@ fn call<'a>(f: Func, args: &'a [Expr], declared: &[Right], used: &mut [bool], ou
             // 目录和文件靠结尾的 / 区分，不会混。
             Need::Read | Need::Dir => Right::Read(text),
             Need::Stat => Right::Stat(text),
+            Need::Tighten => Right::Tighten(text),
             Need::Ports => Right::Ports,
             Need::Procs => Right::Procs,
         };
         if let Some(i) = declared.iter().position(|d| *d == right) {
+            // 动作一次执行里最多做一次：不在循环里，整个程序里只有一处。
+            if need == Need::Tighten && inside {
+                return Err(format!("{right}的动作写在了循环里"));
+            }
+            if need == Need::Tighten && used[i] {
+                return Err(format!("{right}的动作写了两处"));
+            }
             used[i] = true;
         } else if !(need == Need::Stat && declared.contains(&Right::Read(text))) {
             // 声明了读内容，就能看属性；但这不算“用到了读内容”。
             return Err(format!("契约里没有声明{right}"));
         }
     }
-    if matches!(f, Func::FindingPass | Func::FindingHit | Func::FindingSkipped) {
+    if f.concludes() {
         if f != Func::FindingPass {
             rules::message(text).map_err(|e| e.msg)?;
         }

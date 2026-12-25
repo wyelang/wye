@@ -60,11 +60,11 @@ pub fn check(p: &Program) -> R<()> {
     for (i, l) in p.locals.iter().enumerate() {
         well_formed(&l.ty).map_err(|e| format!("变量 ${i}：{e}"))?;
     }
-    // 要么是检查：没有参数，给出结论；要么是探针：有参数，给出数据。没有第三种。
+    // 要么是检查：没有参数，给出结论；要么是修复：没有参数，给出修复的结论；要么是探针：有参数，给出数据。没有第四种。
     match (p.params.len(), &p.ret) {
-        (0, Ty::Finding) => {}
+        (0, Ty::Finding | Ty::Outcome) => {}
         (1..=MAX_PARAMS, t) if t.is_data() => well_formed(t).map_err(|e| format!("返回类型：{e}"))?,
-        (n, t) => return Err(format!("{n} 个参数、给出 {t} 的程序，既不是检查也不是探针")),
+        (n, t) => return Err(format!("{n} 个参数、给出 {t} 的程序，不是检查，不是修复，也不是探针")),
     }
     for k in 0..p.funcs.len() {
         cx.function(k)?;
@@ -102,7 +102,7 @@ fn well_formed(t: &Ty) -> R<()> {
             Ty::Array(item, max) if !item.is_data() || !(1..=MAX_ARRAY).contains(max) => Err(format!("数组 {t} 不成样子")),
             Ty::Array(item, _) => parts(item),
             Ty::Result(t, e) => parts(t).and_then(|()| parts(e)),
-            Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Finding | Ty::FsError | Ty::Listener | Ty::Proc => Ok(()),
+            Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc => Ok(()),
         }
     }
     if t.fits() {
@@ -354,6 +354,13 @@ impl Cx<'_> {
             ExprKind::Bool(_) => Ty::Bool,
             ExprKind::Local(id) => self.local(*id)?.ty.clone(),
             ExprKind::Call(f, args) => {
+                // 动手的函数和修复的结论只有修复里能用；检查的结论修复里不能用。
+                if f.fix_only() && !self.program.is_fix() {
+                    return Err(format!("只有修复里能用 {}", f.name()));
+                }
+                if self.program.is_fix() && f.concludes() && !f.fix_only() {
+                    return Err(format!("修复里不能用 {}", f.name()));
+                }
                 args.iter().try_for_each(|a| self.value(a))?;
                 let (recv, args) = match f.method() {
                     None => (None, args.as_slice()),

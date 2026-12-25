@@ -1,0 +1,18 @@
+// 期望 10:34 "/etc/a" 在前面已经有一处 fs::tighten 了
+fix t() -> Outcome
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    let Ok(first) = fs::tighten("/etc/a") else {
+        return Outcome::failed("改不了");
+    };
+    let Ok(second) = fs::tighten("/etc/a") else {
+        return Outcome::failed("改不了");
+    };
+    if first || second {
+        Outcome::done("改了")
+    } else {
+        Outcome::nothing("不用改")
+    }
+}

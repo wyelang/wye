@@ -1,0 +1,9 @@
+// 期望 4:5 能做的动作只有一种
+fix t() -> Outcome
+    tightens "/etc/a"
+    exec "/bin/chmod"
+    budget steps 200
+    total
+{
+    Outcome::nothing("不用改")
+}

@@ -9,7 +9,12 @@ use wye_syntax::Source;
 use wye_types::check_source;
 
 fn examples() -> Vec<(String, String)> {
-    let dir: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    examples_in("")
+}
+
+/// `examples/` 下面某个子目录里的样例。
+fn examples_in(sub: &str) -> Vec<(String, String)> {
+    let dir: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples").join(sub);
     let mut out: Vec<(String, String)> = std::fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -97,6 +102,14 @@ fn all_examples_type_check() {
         // 步数和 total 每个都写；bytes 只有读文件的才写。
         assert!(core.contract.total && core.contract.steps.is_some() && core.contract.bytes.is_some() != core.contract.reads.is_empty(), "{name}");
         assert!(!core.locals.is_empty() || name.starts_with("01_"), "{name}");
+        used.extend(calls(&core));
+    }
+    // 修复放在 examples/fixes/ 里：它们会动手，不和检查混在一起。
+    let fixes = examples_in("fixes");
+    assert_eq!(fixes.len(), 2);
+    for (name, text) in &fixes {
+        let core = check_source(text).unwrap_or_else(|d| panic!("{}", d.render(&Source::new(text), name)));
+        assert!(core.is_fix() && !core.contract.tightens.is_empty() && core.contract.total && core.contract.steps.is_some(), "{name}");
         used.extend(calls(&core));
     }
     // 标准库里的每一个函数，样例里都至少用到了一次：表里没有没人用的东西。

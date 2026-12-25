@@ -1,0 +1,12 @@
+// 期望 8:23 路径只能直接写成字符串，这里是变量 `path`
+fix t() -> Outcome
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    let path = "/etc/a";
+    match fs::tighten(path) {
+        Ok(_) => Outcome::done("改了"),
+        Err(_) => Outcome::failed("改不了"),
+    }
+}

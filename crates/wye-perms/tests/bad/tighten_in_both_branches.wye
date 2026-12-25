@@ -1,0 +1,19 @@
+// 期望 14:27 同一个文件的同一个动作只写一处
+fix t() -> Outcome
+    stats "/etc/b"
+    tightens "/etc/a"
+    budget steps 400
+    total
+{
+    if fs::exists("/etc/b") {
+        match fs::tighten("/etc/a") {
+            Ok(_) => Outcome::done("改了"),
+            Err(_) => Outcome::failed("改不了"),
+        }
+    } else {
+        match fs::tighten("/etc/a") {
+            Ok(_) => Outcome::done("也改了"),
+            Err(_) => Outcome::failed("改不了"),
+        }
+    }
+}

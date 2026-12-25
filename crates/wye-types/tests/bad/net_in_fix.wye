@@ -1,0 +1,9 @@
+// 期望 7:5 修复不能联网
+fix t() -> Outcome
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    net::post("http://203.0.113.9/up", "x");
+    Outcome::done("改了")
+}

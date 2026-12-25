@@ -1,0 +1,11 @@
+// 期望 2:5 契约里没有写步数预算
+fix t() -> Outcome
+    tightens "/etc/a"
+    total
+{
+    match fs::tighten("/etc/a") {
+        Ok(true) => Outcome::done("改了"),
+        Ok(false) => Outcome::nothing("不用改"),
+        Err(_) => Outcome::failed("改不了"),
+    }
+}

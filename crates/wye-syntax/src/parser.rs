@@ -19,6 +19,8 @@ pub const MAX_INPUT: u64 = 1 << 20;
 
 /// 契约里现在能写的词。
 const CONTRACT_WORDS: &str = "reads、stats、sees、budget、total";
+/// 修复的契约里多一个词。
+const FIX_WORDS: &str = "tightens、reads、stats、sees、budget、total";
 
 /// 解析一个程序：一项 check（或者一个探针），加上它用到的函数。在自己开的栈上跑（见 [`crate::stack`]），调用方的栈有多大都不会崩。
 pub fn parse(text: &str) -> Result<File, Diag> {
@@ -234,31 +236,40 @@ impl Parser {
         }
         // `probe` 不是保留字，只在文件的最外层有这个意思。
         let probe = matches!(self.peek(), Tok::Ident(word) if word == "probe");
+        // `fix` 也一样。
+        let fix = matches!(self.peek(), Tok::Ident(word) if word == "fix");
         if want == Want::Module {
             return Err(match self.peek() {
                 _ if self.at_use() => self.late_use(),
-                _ if probe || self.at(&Tok::Check) => Diag::new(self.span(), format!("模块里只能有函数，这里却是一{}", if probe { "个探针" } else { "项 check" })).hint("被别的文件 use 的文件是模块，只放函数（fn）。check 写在另一个文件里，把要用的函数 use 进去"),
+                _ if probe || fix || self.at(&Tok::Check) => Diag::new(self.span(), format!("模块里只能有函数，这里却是一{}", if probe { "个探针" } else if fix { "项修复" } else { "项 check" })).hint("被别的文件 use 的文件是模块，只放函数（fn）。check 写在另一个文件里，把要用的函数 use 进去"),
                 Tok::Reserved(word) => reserved(word, self.span()),
                 _ => Diag::new(self.span(), format!("模块里只能有 use 和 fn，却是{}", self.got())).hint("检查一下花括号是不是多了一个 `}`"),
             });
         }
-        if !probe && !self.at(&Tok::Check) {
+        if !probe && !fix && !self.at(&Tok::Check) {
             return Err(match self.peek() {
                 _ if self.at_use() => self.late_use(),
                 Tok::Reserved(word) => reserved(word, self.span()),
                 _ => Diag::new(self.span(), format!("文件要以 check 或 fn 开头，却是{}", self.got())).hint("一个文件里只有一项 check，加上它用到的函数（fn），不能有别的定义"),
             });
         }
-        let check = if probe { self.probe()? } else { self.check()? };
+        let check = if probe {
+            self.probe()?
+        } else if fix {
+            self.fix()?
+        } else {
+            self.check()?
+        };
         while self.at_fn() {
             funcs.push(self.func()?);
         }
         match self.peek() {
             Tok::Eof => Ok(Parsed::Program(File { uses, funcs, check })),
-            Tok::Check if !probe => Err(Diag::new(self.span(), "一个文件只能有一项 check").hint("一件工具只做一项检查；另一项放到另一个文件里")),
+            Tok::Check if !probe && !fix => Err(Diag::new(self.span(), "一个文件只能有一项 check").hint("一件工具只做一项检查；另一项放到另一个文件里")),
             _ if self.at_use() => Err(self.late_use()),
             Tok::Reserved(word) => Err(reserved(word, self.span())),
             _ if probe => Err(Diag::new(self.span(), format!("probe 已经在上面结束了，后面却还有{}", self.got())).hint("一个文件只写一个探针；也检查一下花括号是不是多了一个 `}`")),
+            _ if fix => Err(Diag::new(self.span(), format!("fix 已经在上面结束了，后面却还有{}", self.got())).hint("一个文件只写一项修复，检查写在另一个文件里；也检查一下花括号是不是多了一个 `}`")),
             _ => Err(Diag::new(self.span(), format!("check 已经在上面结束了，后面却还有{}", self.got())).hint("检查一下花括号是不是多了一个 `}`")),
         }
     }
@@ -279,9 +290,32 @@ impl Parser {
         }
         self.bump();
         let ret = self.ty()?;
-        let contract = self.contract()?;
+        let contract = self.contract(false)?;
         let body = self.block()?;
-        Ok(Check { probe: false, params: Vec::new(), span: start.to(body.span), name, ret, contract, body })
+        Ok(Check { probe: false, fix: false, params: Vec::new(), span: start.to(body.span), name, ret, contract, body })
+    }
+
+    /// `fix 名字() -> Outcome 契约 { … }`
+    fn fix(&mut self) -> R<Check> {
+        const SHAPE: &str = "写成 fix 名字() -> Outcome tightens \"/路径\" budget steps N total { … }";
+        let start = self.bump().span;
+        let name = self.ident("这项修复的名字")?;
+        if starts_upper(&name.name) {
+            return Err(Diag::new(name.span, format!("修复的名字 `{}` 要用小写字母开头", name.name)).hint("大写开头留给类型和变体"));
+        }
+        self.expect(Tok::LParen, " `(`")?;
+        if !self.at(&Tok::RParen) {
+            return Err(Diag::new(self.span(), "fix 不带参数").hint(format!("要改的路径直接写在程序里。{SHAPE}")));
+        }
+        self.bump();
+        if !self.at(&Tok::Arrow) {
+            return Err(Diag::new(self.prev_end(), "fix 要写明返回类型").hint(SHAPE));
+        }
+        self.bump();
+        let ret = self.ty()?;
+        let contract = self.contract(true)?;
+        let body = self.block()?;
+        Ok(Check { probe: false, fix: true, params: Vec::new(), span: start.to(body.span), name, ret, contract, body })
     }
 
     fn at_fn(&self) -> bool {
@@ -436,9 +470,9 @@ impl Parser {
         }
         self.bump();
         let ret = self.ty()?;
-        let contract = self.contract()?;
+        let contract = self.contract(false)?;
         let body = self.block()?;
-        Ok(Check { probe: true, params, span: start.to(body.span), name, ret, contract, body })
+        Ok(Check { probe: true, fix: false, params, span: start.to(body.span), name, ret, contract, body })
     }
 
     fn param(&mut self) -> R<Param> {
@@ -467,7 +501,9 @@ impl Parser {
 
     // ── 契约 ────────────────────────────────────────────────
 
-    fn contract(&mut self) -> R<Vec<Clause>> {
+    /// `fix`：这是修复的契约，可以写 `tightens`。
+    fn contract(&mut self, fix: bool) -> R<Vec<Clause>> {
+        let words = if fix { FIX_WORDS } else { CONTRACT_WORDS };
         let mut out: Vec<Clause> = Vec::new();
         loop {
             let start = self.span();
@@ -475,12 +511,16 @@ impl Parser {
                 Tok::LBrace => return Ok(out),
                 Tok::Ident(word) => word.clone(),
                 Tok::Reserved(word @ ("requires" | "ensures")) => {
-                    return Err(Diag::new(start, format!("check 的契约里没有 `{word}`")).hint(format!("requires、ensures 是写在函数（fn）上的：对参数的要求、对交出来的值的保证。check 没有参数，它的契约只有 {CONTRACT_WORDS}")));
+                    let kind = if fix { "fix" } else { "check" };
+                    return Err(Diag::new(start, format!("{kind} 的契约里没有 `{word}`")).hint(format!("requires、ensures 是写在函数（fn）上的：对参数的要求、对交出来的值的保证。{kind} 没有参数，它的契约只有 {words}")));
                 }
-                _ => return Err(self.unexpected(&format!("契约（{CONTRACT_WORDS}）或者程序体的 `{{`"))),
+                _ => return Err(self.unexpected(&format!("契约（{words}）或者程序体的 `{{`"))),
             };
             let kind = match word.as_str() {
-                "reads" | "stats" => {
+                "tightens" if !fix => {
+                    return Err(Diag::new(start, "只有修复能声明 `tightens`").hint("检查是只读的，探针什么都不碰。要改东西，另写一项修复：fix 名字() -> Outcome tightens \"/路径\" budget steps N total { … }"));
+                }
+                "reads" | "stats" | "tightens" => {
                     self.bump();
                     let mut paths: Vec<StrLit> = Vec::new();
                     loop {
@@ -488,6 +528,7 @@ impl Parser {
                         let earlier = out.iter().filter_map(|c| match &c.kind {
                             ClauseKind::Reads(ps) if word == "reads" => Some(ps),
                             ClauseKind::Stats(ps) if word == "stats" => Some(ps),
+                            ClauseKind::Tightens(ps) if word == "tightens" => Some(ps),
                             _ => None,
                         });
                         if earlier.flatten().chain(&paths).any(|p| p.value == path.value) {
@@ -498,10 +539,10 @@ impl Parser {
                             break;
                         }
                     }
-                    if word == "reads" {
-                        ClauseKind::Reads(paths)
-                    } else {
-                        ClauseKind::Stats(paths)
+                    match word.as_str() {
+                        "reads" => ClauseKind::Reads(paths),
+                        "stats" => ClauseKind::Stats(paths),
+                        _ => ClauseKind::Tightens(paths),
                     }
                 }
                 "sees" => {
@@ -548,10 +589,13 @@ impl Parser {
                     }
                     ClauseKind::Total
                 }
+                "writes" | "deletes" | "net" | "connects" | "sends" | "exec" | "execs" | "runs" | "spawns" if fix => {
+                    return Err(Diag::new(start, format!("修复不能声明 `{word}`")).hint("修复能做的动作只有一种：tightens \"/路径\"（去掉这个文件的“其他用户可写”）。不能写内容、不能删东西、不能联网、不能执行命令"));
+                }
                 "writes" | "deletes" | "net" | "connects" | "sends" | "exec" | "execs" | "runs" | "spawns" => {
                     return Err(Diag::new(start, format!("阶段一的检查不能声明 `{word}`")).hint("检查是只读的：不能写文件、不能联网、不能执行命令。契约只有 reads、stats、sees、budget、total"));
                 }
-                _ => return Err(Diag::new(start, format!("不认识的契约 `{word}`")).hint(format!("契约只有 {CONTRACT_WORDS}；程序体要用 `{{` 开头"))),
+                _ => return Err(Diag::new(start, format!("不认识的契约 `{word}`")).hint(format!("契约只有 {words}；程序体要用 `{{` 开头"))),
             };
             out.push(Clause { kind, span: start.to(self.prev_end()) });
         }

@@ -1,0 +1,8 @@
+// 期望 2:7 fix 不带参数
+fix t(path: Str) -> Outcome
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    Outcome::nothing("不用改")
+}

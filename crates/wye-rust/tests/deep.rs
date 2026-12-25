@@ -11,6 +11,13 @@ fn the_deepest_probes_can_be_written_out() {
     let small = std::thread::Builder::new().stack_size(256 * 1024).spawn(|| {
         let mut done = 0;
         for name in SHAPES {
+            // 修复写不成 Rust：它是节点解释执行的。
+            if name == "fix" {
+                let (program, ..) = wye_bounds::check_source(&shape(name, deepest(name)), None).unwrap();
+                let fix = chitin::check(program).unwrap();
+                assert!(generate(&[Source { file: name, probe: &fix }]).unwrap_err().contains("是一项修复，不是探针"));
+                continue;
+            }
             // 换成探针：给出一个数。故意写错的、碰系统的那两种不算。
             let text = shape(name, deepest(name)).replace("check t() -> Finding", "probe t(line: Str max 1) -> Int").replace("Finding::pass()", "0").replacen("{ ", "{ if line.is_empty() { } ", 1);
             let Ok((program, ..)) = wye_bounds::check_source(&text, None) else { continue };
@@ -20,5 +27,5 @@ fn the_deepest_probes_can_be_written_out() {
         }
         done
     });
-    assert_eq!(small.unwrap().join().unwrap(), SHAPES.len() - 2);
+    assert_eq!(small.unwrap().join().unwrap(), SHAPES.len() - 3);
 }

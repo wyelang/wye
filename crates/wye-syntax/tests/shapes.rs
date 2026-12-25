@@ -61,6 +61,37 @@ fn a_probe_has_parameters_and_a_return_type() {
 }
 
 #[test]
+fn a_fix_says_what_it_changes() {
+    let show = |text: &str| dump::file(&parse(text).unwrap()).compact();
+    assert_eq!(
+        show("fix f() -> Outcome stats \"/etc/a\" tightens \"/etc/a\", \"/etc/b\" budget steps 9 total { Outcome::nothing(\"n\") }"),
+        "(fix f (-> Outcome) (stats \"/etc/a\") (tightens \"/etc/a\" \"/etc/b\") (budget (steps 9)) (total) (block (value (call Outcome::nothing \"n\"))))"
+    );
+    // 契约里的几段先后随便写；不写 tightens 在语法上也读得进来，权限那一层再拒。
+    assert_eq!(show("fix f() -> Outcome total tightens \"/a\" { x }"), "(fix f (-> Outcome) (total) (tightens \"/a\") (block (value x)))");
+    assert_eq!(show("fix f() -> Outcome { x }"), "(fix f (-> Outcome) (block (value x)))");
+    // 函数照样写在前面或者后面。
+    assert_eq!(show("fn a() -> Int { 1 } fix f() -> Outcome { x } fn b() -> Int { 2 }").matches("(fn ").count(), 2);
+    // `fix`、`tightens` 只在那两个地方有特别的意思，别处照样能当名字。
+    assert_eq!(expr("fix + tightens"), "(+ fix tightens)");
+    assert_eq!(show("fix fix() -> Outcome tightens \"/a\" { tightens }"), "(fix fix (-> Outcome) (tightens \"/a\") (block (value tightens)))");
+    assert_eq!(show("check fix() -> Finding { fix }"), "(check fix (-> Finding) (block (value fix)))");
+    let e = |text: &str| {
+        let d = parse(text).unwrap_err();
+        format!("{} {}", d.msg, d.hint.unwrap_or_default())
+    };
+    // 只有修复能声明动作；能声明的动作只有这一种。
+    assert!(e("check c() -> Finding tightens \"/a\" { x }").contains("只有修复能声明 `tightens`"));
+    assert!(e("probe p(a: Str max 1) -> Int tightens \"/a\" { 1 }").contains("只有修复能声明 `tightens`"));
+    assert!(e("fix f() -> Outcome writes \"/a\" { x }").contains("修复不能声明 `writes`"));
+    assert!(e("fix f() -> Outcome tightens \"/a\" tightens \"/a\" { x }").contains("写了两次"));
+    assert!(e("fix f(a: Str max 1) -> Outcome { x }").contains("fix 不带参数"));
+    assert!(e("fix f() { x }").contains("fix 要写明返回类型"));
+    assert!(e("fix f() -> Outcome { x } fix g() -> Outcome { x }").contains("一个文件只写一项修复"));
+    assert!(e("fix f() -> Outcome { x } check c() -> Finding { x }").contains("fix 已经在上面结束了"));
+}
+
+#[test]
 fn calls_methods_fields_and_tuples() {
     assert_eq!(expr("rest.trim().parse_int()"), "(.parse_int (.trim rest))");
     assert_eq!(expr("l.process.starts_with(\"spine\")"), "(.starts_with (field l process) \"spine\")");

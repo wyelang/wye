@@ -23,6 +23,8 @@ Wye lets the model write a real program while keeping the original guarantees. A
 
 **It does not guarantee that the result is right.** Whether the conclusion a program reaches is correct is out of scope for stage one (section 6).
 
+The above is about checks, which look and change nothing. A program that acts is a different kind (a fix, S15, see 4.8): the actions it can take are written in its contract too, and today there is one. For a fix, "within permissions" means that apart from the changes its contract spells out, it can change nothing.
+
 The end goal is a complete systems language. The risk of starting small is ending up with a throwaway configuration language, so four rules have held since day one:
 
 1. **The core is designed as a systems language**: no garbage collector, no runtime, semantics that do not depend on an interpreter. The small language is a strict subset of the full one.
@@ -64,8 +66,9 @@ The surface stays close to Rust: models know it, and nothing has to change when 
 
 ### 3.1 Overall
 
-- A `.wye` file holds exactly one `check` (or exactly one `probe`, see 4.7), plus the functions it uses; at the very top it may have `use` lines that bring in functions from other files. One tool does one check, as in the old forge.
+- A `.wye` file holds exactly one `check` (or exactly one `probe`, see 4.7; or exactly one `fix`, see 4.8), plus the functions it uses; at the very top it may have `use` lines that bring in functions from other files. One tool does one check, as in the old forge.
 - `check name() -> Type contract { body }`. No parameters; the name starts with a lowercase letter.
+- Fixes (S15): `fix name() -> Outcome contract { body }`. It looks like a `check`; the difference is that it acts, and the actions it can take are written in the contract under `tightens` (4.8).
 - Functions: `fn name(param: Type, …) -> Type { body }`. Written before or after the `check`, and only at the top level of the file. A function may carry a contract of its own: `max` after a parameter, `requires` and `ensures` after the return type. What a function can and cannot do is in 4.1.
 - Modules: **a file that holds only functions is a module**, and its name is the file name without `.wye`. Another file writes `use text::{field, key_value};` at the very top (the braces may be dropped when bringing in a single function) and then calls those functions by name, exactly like functions of its own. What follows `use` is a single word (lowercase letters, digits, underscore); a path cannot be written. Whoever calls the checker finds modules by name; the command line looks for `name.wye` in the same directory. There is no `*`, no renaming, no nesting and no `pub`: every function of a module can be brought in, and whatever is brought in must be used. The rules are in 4.1.
 - A source file is at most 64 KB and the syntax tree at most 64 levels deep (each parenthesis, block, pattern or type nesting is a level; so is each link in a chain of operators or method calls). Anything over is rejected. The parser and the later layers are recursive, and this limit is what guarantees no input can overflow the stack. They also do not borrow the caller's stack: each runs on its own 16 MB thread (`wye_syntax::stack`), because an unoptimised build needs nearly 1.5 MB at the depth limit and the Windows main thread has 1 MB.
@@ -80,11 +83,12 @@ It sits between the return type and `{`, in any order. These words are keywords 
 |---|---|
 | `reads "path", "path"` | May read the contents of these files |
 | `stats "path", "path"` | May only see whether these files exist and what their mode bits are; cannot read contents |
+| `tightens "path", "path"` | Only a `fix` may write it (S15): may remove "writable by others" from these files. Nothing else can be changed (4.8) |
 | `sees ports` / `sees procs` | May look at the listener table / process table the node collects each round. The check itself never touches the network or scans `/proc` |
 | `budget steps N, bytes N` | At most this many steps and this many bytes of memory (file content read in, plus arrays). `steps` is mandatory; a check that reads files or uses arrays must also write `bytes` (4.4) |
 | `total` | Does not crash, always terminates. Mandatory (4.3) |
 
-`budget` and `total` may each appear once. The same path twice in `reads` (or `stats`), or the same item twice in `sees`, is rejected. `writes`, `net`, `exec` and the like are rejected with a message saying checks are read-only. `requires` and `ensures` are the contract of a function (4.1) and are rejected on a `check`: a `check` has no parameters and hands back no data.
+`budget` and `total` may each appear once. The same path twice in `reads` (or `stats`), or the same item twice in `sees`, is rejected. `writes`, `net`, `exec` and the like are rejected with a message saying checks are read-only (they are rejected on a `fix` too: the only action a fix can declare is `tightens`); `tightens` on a `check` or a `probe` is rejected. `requires` and `ensures` are the contract of a function (4.1) and are rejected on a `check`: a `check` has no parameters and hands back no data.
 
 How a path must be written, and how exactly the contract and the program must match, is in 4.2.
 
@@ -133,22 +137,23 @@ So `mode & 0o002 != 0` is `(mode & 0o002) != 0`. In C the same line means someth
 
 `struct enum impl trait type mod pub const static while loop unsafe extern as where requires ensures invariant decreases proof axiom ghost linear move ref self Self super crate dyn async await yield try macro effect`
 
-So a v0 program dropped into the full language later will not break on a new keyword. Two of them are in use already: `requires` and `ensures` can be written after the return type of a function, and nowhere else.
+So a v0 program dropped into the full language later will not break on a new keyword. Two of them are in use already: `requires` and `ensures` can be written after the return type of a function, and nowhere else. `linear` is still kept and unused: S15 added programs that act, but did not introduce values that can be used only once (4.8).
 
 ### 3.7 Grammar
 
 ```ebnf
-file    = { use } { fn } ( check | probe ) { fn } ;
+file    = { use } { fn } ( check | probe | fix ) { fn } ;
 module  = { use } fn { fn } ;
 use     = "use" name "::" ( name | "{" name { "," name } "}" ) ";" ;
 check   = "check" name "(" ")" "->" type { clause } block ;
 probe   = "probe" name "(" param { "," param } ")" "->" type { clause } block ;
+fix     = "fix" name "(" ")" "->" type { clause } block ;
 param   = name ":" "Str" "max" int ;
 fn      = "fn" name "(" [ fparam { "," fparam } ] ")" "->" type
           [ "requires" expr ] [ "ensures" expr ] block ;
 fparam  = name ":" type [ "max" int ] ;
 
-clause  = ( "reads" | "stats" ) string { "," string }
+clause  = ( "reads" | "stats" | "tightens" ) string { "," string }
         | "sees" ( "ports" | "procs" ) { "," ( "ports" | "procs" ) }
         | "budget" limit { "," limit }
         | "total" ;
@@ -196,7 +201,7 @@ pat     = "_" | name | [ "-" ] int | string | "true" | "false"
         | "(" [ pattern { "," pattern } ] ")" ;
 ```
 
-`name` starts with a lowercase letter or underscore; `Name` / `Path` start with a capital. A trailing comma is allowed wherever items are comma-separated, with one exception: a single item in parentheses. `(x)` is just `x`, and `(x,)` is rejected (there are no one-element tuples). The comma after the last arm of a `match` may be omitted. An arm that starts with `if`, `match` or `{` ends at its own `}`; its comma may be omitted too, and no operator may follow it (the same rule as for statements, and the same as Rust). As far as the grammar goes an index can follow any expression; what it may follow is for the type layer to say (only a variable, 4.1). `probe` and `max` are not reserved; they mean something special only in the positions above. Neither is `result`, which means "the value handed back" only after `ensures`. What follows `requires` or `ensures` is, as far as the grammar goes, an expression; what it may look like is for the type layer to say (4.1). `file` is a program and `module` is a module; which one a file is depends on whether it has a `check` (or a `probe`). A module name in a `use` cannot contain capital letters (some file systems do not tell upper case from lower), and the names brought in start with a lowercase letter.
+`name` starts with a lowercase letter or underscore; `Name` / `Path` start with a capital. A trailing comma is allowed wherever items are comma-separated, with one exception: a single item in parentheses. `(x)` is just `x`, and `(x,)` is rejected (there are no one-element tuples). The comma after the last arm of a `match` may be omitted. An arm that starts with `if`, `match` or `{` ends at its own `}`; its comma may be omitted too, and no operator may follow it (the same rule as for statements, and the same as Rust). As far as the grammar goes an index can follow any expression; what it may follow is for the type layer to say (only a variable, 4.1). `probe`, `fix` and `max` are not reserved; they mean something special only in the positions above, and `tightens` is like the other words of a contract. Neither is `result`, which means "the value handed back" only after `ensures`. What follows `requires` or `ensures` is, as far as the grammar goes, an expression; what it may look like is for the type layer to say (4.1). `file` is a program and `module` is a module; which one a file is depends on whether it has a `check` (or a `probe`, or a `fix`). As far as the grammar goes `tightens` can be written on any kind of program; only on a `fix` is it not rejected. A module name in a `use` cannot contain capital letters (some file systems do not tell upper case from lower), and the names brought in start with a lowercase letter.
 
 ### 3.8 Diagnostics
 
@@ -234,6 +239,7 @@ The rules in 4.1–4.4 are checked once by the front end (`wye-types`, `wye-perm
 | `[T; max N]` | An array: at most N values of type `T`, N from 1 to 256. See "Arrays" below |
 | `(A, B, …)` | Tuple of 2 to 8 members. `(T)` is `T`; `()` is "no value" |
 | `Finding` | The conclusion of a check. Produced only by `Finding::pass()` / `hit("…")` / `skipped("…")` |
+| `Outcome` | The conclusion of a fix (S15). Produced only by `Outcome::done("…")` / `nothing("…")` / `failed("…")`, usable only in a `fix` (4.8) |
 | `FsError` | `NotFound` `Denied` `TooBig` `NotFile` `Other` |
 | `Listener`, `Proc` | One row of the listener table / the process table |
 
@@ -245,7 +251,8 @@ The rules in 4.1–4.4 are checked once by the front end (`wye-types`, `wye-perm
 - **Types must match, with no implicit conversion.** The condition of `if` must be `Bool` (a number will not do). Both sides of `==` `!=` have the same type, and only `Int`, `Str` and `Bool` can be compared. `<` `<=` `>` `>=`, arithmetic and bit operators take `Int` only. `&&` `||` `!` take `Bool` only.
 - **`match` must be exhaustive.** The diagnostic names the missing case (`missing Err(_)`). An arm with an `if` guard does not count. A pattern too complex to finish checking (there is a step limit) is rejected instead of being computed forever.
 - **The pattern of a `let` must always match**, or it needs an `else`. The `else` must leave (`return` / `break` / `continue`). If the pattern always matches, an `else` is not allowed.
-- **A check must reach a conclusion.** Every path either ends in a `Finding` or has returned one. The return type can only be `Finding`.
+- **A check must reach a conclusion.** Every path either ends in a `Finding` or has returned one. The return type can only be `Finding`. The same goes for a fix, which gives an `Outcome`; the two kinds of conclusion do not mix, and neither is data: they cannot be parameters or return values of functions, or members of arrays.
+- **Only a fix can act** (S15): `fs::tighten` and `Outcome::…` written in a check, a probe or their functions are rejected. Other names that would change things (`fs::write`, `fs::chmod`, …) do not exist in a fix either.
 - **Unreachable code is an error.** Nothing may follow `return`, `break` or `continue`.
 - Only variables declared with `let mut` can be assigned, and the type does not change. `+=` `-=` `*=` are for `Int` only. `break` / `continue` only inside `for`.
 - **Types have a size limit.** A type has at most 256 parts (`Option<(Str, Int)>` has 4) and at most 64 levels. Without a limit, each line of `let b = (a, a, a, a, a, a, a, a);` makes the type eight times larger, and ten lines exhaust the checker's memory (found and fixed during the budget work; see the end).
@@ -367,7 +374,7 @@ let shell = parts[6];          // here parts has exactly 7 members, so index 6 i
 
 - In stage one every value is read-only data: numbers, text, file contents, a row of the listener table. There are no handles, no credentials, nothing that is "gone once used". Requiring such values to be used exactly once would only reject normal programs such as `let line = line.trim(); if line.starts_with(…) && line.ends_with(…)` and buy no guarantee.
 - So "a value used twice" has **no instance** in stage one. It was not built, and we do not pretend it was. What landed is the other half: **a value cannot be dropped, and a binding must be used** (the second and third rules above).
-- Real "exactly once" waits for stage two and arrives with the first resource types (file handles, credentials, locks). The reserved words `linear` and `move` are already taken. Rule one (the small language is a strict subset) is unaffected: every stage-one type is freely copyable in the full language.
+- Real "exactly once" was planned for stage two, to arrive with the first resource types (file handles, credentials, locks). Stage two added programs that act (S15, 4.8) and still did not use it: "at most once" for an action rests on one place and no loop, and what an action hands back is still read-only data. It will buy a guarantee only when the language has things that are really held (handles, locks). The reserved words `linear` and `move` are already taken. Rule one (the small language is a strict subset) is unaffected: every stage-one type is freely copyable in the full language.
 
 **Memory is one region.** A check is one region: what is read in and the lines cut out of it live until the check ends and are freed together. `Str` and `Seq` are read-only views into that memory. There are no references in the language and no borrowing, so no borrow checker is needed. How much is read in is governed by `budget bytes` (4.4).
 
@@ -416,7 +423,7 @@ This is the notation for people. What is sent to nodes is the package (4.6).
 
 `wye-perms`: core representation in, card out. **It looks only at the core representation, never at the source.** Chitin repeats the same check on the node, so every rule here is something that can be read directly off the core representation, with no inference.
 
-**What needs permission.** Of the 24 functions in the standard library only 6 touch the system; the other 18 only compute.
+**What needs permission.** Of the 28 functions in the standard library, 6 look at the system, 1 changes it (usable only in a fix, 4.8), and the other 21 only compute.
 
 | Function | The contract must have |
 |---|---|
@@ -425,6 +432,7 @@ This is the notation for people. What is sent to nodes is the package (4.6).
 | `fs::exists("P")`, `fs::mode("P")` | `stats "P"`, or `reads "P"` (if you may read the content you may see the attributes) |
 | `host::listeners()` | `sees ports` |
 | `host::procs()` | `sees procs` |
+| `fs::tighten("P")` (only in a `fix`) | `tightens "P"`. Declaring `stats` or `reads` does not count |
 
 **Rules** (each pinned by negative cases in `crates/wye-perms/tests/bad/`):
 
@@ -463,8 +471,9 @@ This is the card from the permission layer alone, and its last section says "not
 **Policy.** Whether a file *should* be visible to a check is something the language does not and should not know; it belongs to the place that uses it. So there is a policy layer outside the language (`wye_perms::Policy`, `wye check --policy file`): which directories may be read, which may only be stat-ed, whether the listener and process tables may be seen, and how large a budget may be. Anything not in the policy is not allowed.
 
 - **Policy looks only at the contract, never at the program** (its check function has no program parameter). This is what "neither wider nor narrower" buys.
+- **What may be changed is a line of its own** (`tightens`, S15). The scopes for reading and stat-ing do not count; without this line nothing may be changed.
 - A scope ending in `/` is a whole directory; otherwise it is a single file. Paths have one full spelling, so a prefix comparison is correct and there is no `..` to escape with. `/etc/` does not cover `/etcetera/`.
-- `examples/sample.policy` is a sample. Each deployment writes its own. The language will one day have permissions to write files and use the network; tools from the forge will never be allowed to declare them.
+- `examples/sample.policy` is a sample. Each deployment writes its own. The language will one day have other actions and permission to use the network; whether a deployment allows them is written in its own policy.
 
 **Acceptance test for this layer** (`crates/wye-perms/tests/attacks.rs`): 42 attacks (7 of them, added with functions, try to get around the rules through a function), each of which must be rejected by a specified layer for a specified reason. If the reason is wrong, the attack only failed by accident. A further group of 20 tries to get around the rules through modules (the last five rows of the table).
 
@@ -637,7 +646,7 @@ for i in 1..parts.len() {
 | `.collect(max: N)` | Plus one scan of that text (as in the row above), and 1 step per member collected |
 | `fs::read` | Plus 1 step per 64 bytes read in |
 | `for` over a sequence of cut pieces stored in a variable (as opposed to writing `.lines()` / `.split()` directly) | Plus one more scan of that text, 1 step per 64 bytes |
-| The six functions that touch the system (`fs::read` `fs::read_dir` `fs::exists` `fs::mode` `host::listeners` `host::procs`) | Plus 64 steps per call |
+| The seven functions that touch the system (`fs::read` `fs::read_dir` `fs::exists` `fs::mode` `host::listeners` `host::procs`, and `fs::tighten` in a fix) | Plus 64 steps per call |
 | `fs::read_dir` | Plus 64 steps per file in the directory (worst case 256 files), and 1 step per 64 bytes read in |
 
 "Node" means a node of the core representation (what `wye check --core` prints). So a step is either one action of the interpreter or scanning 64 bytes, and the step count is roughly proportional to real time.
@@ -726,7 +735,7 @@ For a check that uses arrays the memory line gives the two parts separately ("re
 
 **Stopped again at run time.** The interpreter counts with the same price table while executing and stops when the budget is reached, reporting "cannot check". So even if this layer is wrong (a bound that is too low), the consequence is a check being cut off on a node, not a runaway.
 
-**Compared against real execution.** Two million random programs, each with three sets of deliberately nasty files (all newlines, all separators, not UTF-8, exactly at `max:`), 5.4 million real executions in total: none used more steps or read more bytes than the computed bound, and 120 thousand used exactly the bound. So the bound is not only correct; on those programs it is tight. The program in section 2, fed the nastiest file, needs 3,153,994 steps, 56% of the bound. In these tests the budget is set exactly to the bound, so an interpreter that spent one step too many would stop and be noticed. After directory listing was added the run was repeated: two million programs, 4.8 million executions, same result. After functions were added it was repeated again: two million programs, 930 thousand of them with functions, 4.69 million executions, same result. And once more after contracts on functions: two million programs, 360 thousand of the 1.8 million admitted ones having a function with a contract, 4.45 million executions, same result. And again after relations between variables: two million programs, 540 thousand of the 1.52 million admitted ones carrying reasons, 3.85 million executions, same result. And once more after arrays: two million programs, 990 thousand of the 1.44 million admitted ones using arrays, 3.75 million executions, same result.
+**Compared against real execution.** Two million random programs, each with three sets of deliberately nasty files (all newlines, all separators, not UTF-8, exactly at `max:`), 5.4 million real executions in total: none used more steps or read more bytes than the computed bound, and 120 thousand used exactly the bound. So the bound is not only correct; on those programs it is tight. The program in section 2, fed the nastiest file, needs 3,153,994 steps, 56% of the bound. In these tests the budget is set exactly to the bound, so an interpreter that spent one step too many would stop and be noticed. After directory listing was added the run was repeated: two million programs, 4.8 million executions, same result. After functions were added it was repeated again: two million programs, 930 thousand of them with functions, 4.69 million executions, same result. And once more after contracts on functions: two million programs, 360 thousand of the 1.8 million admitted ones having a function with a contract, 4.45 million executions, same result. And again after relations between variables: two million programs, 540 thousand of the 1.52 million admitted ones carrying reasons, 3.85 million executions, same result. And once more after arrays: two million programs, 990 thousand of the 1.44 million admitted ones using arrays, 3.75 million executions, same result. And again after fixes: two million programs, 170 thousand of the 1.44 million admitted ones being fixes, 3.75 million executions (240 thousand of them executions of fixes), same result.
 
 **What the interpreter does accordingly** (continuing the list at the end of 4.2):
 
@@ -739,7 +748,7 @@ For a check that uses arrays the memory line gives the two parts separately ("re
 
 ### 4.5 Standard library
 
-This is all of it. `stdlib.rs` in `wye-core` is the only table: type checking, Chitin and the interpreter all look names up there. A name that is not in the table cannot be written in a program. So "can it use the network, can it run a command" does not depend on reviewing each program; it depends on there being no such function in this table (a unit test pins the names). Each call costs 1 step; those that touch the system cost 64 more; `Str` methods other than `is_empty` scan text and are charged per byte (4.4).
+This is all of it. `stdlib.rs` in `wye-core` is the only table: type checking, Chitin and the interpreter all look names up there. A name that is not in the table cannot be written in a program. So "can it use the network, can it run a command" does not depend on reviewing each program; it depends on there being no such function in this table (a unit test pins the names). The only one that changes the system is the last, `fs::tighten`, usable only in a fix (another test pins this: it is the only function that acts). Each call costs 1 step; those that touch the system cost 64 more; `Str` methods other than `is_empty` scan text and are charged per byte (4.4).
 
 | Name | Type |
 |---|---|
@@ -753,6 +762,8 @@ This is all of it. `stdlib.rs` in `wye-core` is the only table: type checking, C
 | `Str` methods | `lines() -> Seq<Str>`, `split(sep) -> Seq<Str>`, `trim() -> Str`, `starts_with` / `ends_with` / `contains` / `eq_ignore_case` / `is_empty` `-> Bool`, `split_once(sep) -> Option<(Str, Str)>`, `strip_prefix(p) -> Option<Str>`, `parse_int() -> Option<Int>` |
 | `Seq<T>` methods | `nth(n) -> Option<T>`, `collect(max: N) -> Option<[T; max N]>` |
 | Array `[T; max N]` methods | `len() -> Int` |
+| `fs::tighten(path)` (S15, only in a `fix`) | `Result<Bool, FsError>`. Removes "writable by others" from this file: `Ok(true)` just removed, `Ok(false)` was not there, `Err` could not change it (4.8) |
+| `Outcome::done("…")` / `nothing("…")` / `failed("…")` (S15, only in a `fix`) | `Outcome`: changed / nothing to change / could not change. Changes stay only on `done` |
 
 Details (all tested in `crates/chitin-run/tests/run.rs`):
 
@@ -765,6 +776,7 @@ Details (all tested in `crates/chitin-run/tests/run.rs`):
 - Bytes in a file that are not UTF-8 are each replaced by one `?`: the length is unchanged and the text around them can still be searched.
 - `fs::read`: a file longer than `max:` is `TooBig`; never a partial read. The size the file reports is not consulted; one extra byte is actually read to decide.
 - `fs::read_dir`: gives file names without the directory in front; a missing directory is `NotFound`, an empty one is zero entries. Non-UTF-8 bytes in file names are replaced by `?` too.
+- `fs::tighten` (its details are tested in `crates/chitin-run/tests/fix.rs` and `src/linux.rs`): removes only `0o002` from the mode bits and leaves the others as they are; a symbolic link (one in the middle of the path counts too), a directory or a pipe is `NotFile`; a missing file is `NotFound`; a refusal by the system is `Denied`.
 
 ### 4.6 The package (implemented)
 
@@ -777,6 +789,7 @@ Details (all tested in `crates/chitin-run/tests/run.rs`):
 - **A program with a contract on a function is version 2**: each function in the function table gains a contract section (a single 0 when it has none). A version 2 package must have at least one function that really has a contract; if none does, it has to be written as version 1, so there is still one encoding per program. A program without contracts on functions packs to exactly the bytes it did before; a checker that does not know version 2 rejects the package outright, and the order of upgrading is as above.
 - **A program that carries reasons is version 3**: every contract in the function table is followed by two tables of relations, and the package ends with a table of reasons, in ascending order of "which expression, what it shows", with no duplicates. A version 3 package must have at least one reason, or one contract that states a relation; with neither it has to be written as whichever of versions 0, 1 and 2 it should be, so there is still one encoding per program. A program without functions can be version 3. A program that needs no relations packs to exactly the bytes it did before; a checker that does not know version 3 rejects the package outright, and the order of upgrading is as above.
 - **A program that uses arrays is version 4**: the format is that of version 3 with one more type (the array), two more expressions (an array written out, an index) and one more kind of reason (an index). A version 4 package must contain at least one array type; without one it has to be written as whichever earlier version it should be. Its table of reasons may be empty. `collect` and `len` can only appear in version 4. A program without arrays packs to exactly the bytes it did before; a checker that does not know version 4 rejects the package outright, and the order of upgrading is as above.
+- **A fix is version 5** (S15): the format is that of version 4 with one more table in the contract after `stats` (`tightens`) and one more type (`Outcome`). A version 5 package is a fix and has at least one action in its contract; `fs::tighten` and `Outcome::…` can only appear in version 5, and the contract of any other version has nowhere to write an action, so what is read out of a check's package cannot act. Checks and probes pack to exactly the bytes they did before; a checker that does not know version 5 rejects the whole package.
 - **There are no modules in a package**, and no function names. Imported functions are linked into the program before it is packed; what the package holds is a function table (version 1, or version 2 or 3 with contracts), the same as when the functions are written in the program's file. Modules changed nothing in the format and added no version.
 - At most 1 MB and at most 256 levels of nesting. The reader checks limits before allocating; any byte string fed to it is either read or reported as an error.
 - Before writing the file, `wye build` has Chitin check the package it just made, and does not write it if Chitin's numbers differ from the front end's.
@@ -797,7 +810,7 @@ probe auth_line(line: Str max 4K) -> Option<Result<(Str, Str, Str), Str>>
 - **The maximum input length is part of the contract.** `max` is mandatory, from 1 byte to 1M. The worst-case step count is computed from it; longer input is not handed to the probe at all and is answered with "too long".
 - **Parameters must be used too**, and cannot be modified. All other rules are exactly those for checks: the same four layers, and Chitin checks everything again from scratch.
 - **Probes can use functions too**, bring them in from modules, give them contracts, rely on relations between variables, and use arrays, under the same rules as checks; only, an array cannot be handed back, so what a probe returns to its caller is still the same few kinds of data. Contracts do not show up in the generated Rust: they are for checking.
-- **Probes are not sent to nodes.** The package format has nowhere to put parameters or a return type, `wye build` refuses a probe, and what a node reads out of a package can only be a check. So probes add nothing to what a node has to trust.
+- **Probes are not sent to nodes.** The package format has nowhere to put parameters or a return type, `wye build` refuses a probe, and what a node reads out of a package can only be a check or a fix. So probes add nothing to what a node has to trust.
 
 **`wye rust probe.wye -o probe.rs` writes it as Rust** (`crates/wye-rust`), to be compiled into the program that uses it. It accepts only programs Chitin has admitted. The output is a single file that compiles on its own, with no dependencies and no `unsafe`. The translation is statement by statement with no optimisation, and is readable. Each probe is one function:
 
@@ -813,6 +826,109 @@ Each function a probe defines becomes one private Rust function named "probe__fu
 
 What a probe does not guarantee is the same as for a check: **it does not guarantee that it reads the text correctly.** It guarantees that whatever text is fed in, it will not crash, its steps are bounded, and it cannot reach anything else.
 
+### 4.8 Fixes (S15, implemented)
+
+A check looks and changes nothing. What it finds has to be fixed by someone, and that step used to lie outside the language: a piece of code written into some program, or a command typed by a person. `fix` brings the simplest kind of it inside: **a program that acts, with the actions it can take written in its contract as well.**
+
+`examples/fixes/crontab_world_writable.wye` (messages translated here; the file itself is in Chinese):
+
+```rust
+fix crontab_world_writable() -> Outcome
+    stats    "/etc/crontab"
+    tightens "/etc/crontab"
+    budget steps 200
+    total
+{
+    let mode = match fs::mode("/etc/crontab") {
+        Ok(mode) => mode,
+        Err(FsError::NotFound) => return Outcome::nothing("there is no /etc/crontab"),
+        Err(_) => return Outcome::failed("cannot see the mode of /etc/crontab"),
+    };
+    // The last octal digit of the mode is for other users; 2 in it is "may write".
+    if mode & 0o002 == 0 {
+        return Outcome::nothing("/etc/crontab is already not writable by others");
+    }
+    match fs::tighten("/etc/crontab") {
+        Ok(true) => Outcome::done("/etc/crontab is no longer writable by others"),
+        Ok(false) => Outcome::nothing("/etc/crontab is already not writable by others"),
+        Err(_) => Outcome::failed("cannot change the mode of /etc/crontab"),
+    }
+}
+```
+
+**There is one action today**: `fs::tighten("path")`, which removes the "writable by others" bit of a regular file. No other bit is touched, nor the content; it can only tighten, never loosen. It was chosen as the first because it is small: the state before is a single number, and putting it back is deterministic. There is no writing files, deleting files, changing owners or restarting services: write any of those names and the type layer rejects it.
+
+**Rules** (written once in the front end and once in Chitin, like the earlier sections):
+
+- **Only a fix can act.** `fs::tighten` and `Outcome::…` written in a `check`, a `probe` or their functions are rejected by the type layer; a fix cannot use `Finding::…` either. A fix takes no parameters and its return type can only be `Outcome`.
+- **Which file is acted on is written in the contract under `tightens`, neither wider nor narrower**: acting on something undeclared is rejected, and so is declaring something and not acting on it; a fix declares at least one. Paths follow the rules of 4.2: a string literal, written in full, a single file (not a directory). One file may be under both `stats` and `tightens`: looking and changing are declared separately, and being allowed to look is not being allowed to change. A contract has at most 8 paths, those looked at and those changed counted together.
+- **Each action is taken at most once per execution**: `fs::tighten` for one file can be written in only one place in the program, not inside a loop, not inside a function. So "how many changes can this fix make at most" needs no computing: it is the number of paths under `tightens`.
+- **The action hands back `Result<Bool, FsError>`**: `Ok(true)` means the bit was just removed, `Ok(false)` that it was not there, `Err` that the change could not be made (no such file, not a regular file, the system refused). Like any other value it cannot be dropped.
+- **Three conclusions**: `Outcome::done("…")` changed, `Outcome::nothing("…")` nothing to change, `Outcome::failed("…")` could not change. Messages follow the rules for `Finding` (a string literal, one line of ordinary text), and a fix has at most 8 conclusions. Only the `fix` itself can conclude; a function cannot hand back an `Outcome`.
+- **A fix can still look**: everything in the standard library that a check can use, it can use, and not one rule of permissions, termination or budget is relaxed. Acting once costs the same as looking once: 64 extra steps.
+- **Policy has a separate `tightens` line**: under which directories, or which files, changes are allowed. The scopes for reading and stat-ing do not count; a policy without this line allows no change at all.
+
+**The card** gains two sections: what is changed, and how it is undone (translated here; the tool prints Chinese):
+
+```
+fix crontab_world_writable
+
+What it changes (checked: these are all the actions the program can take, each at most once)
+  remove "writable by others": /etc/crontab
+
+What it can look at (checked: exactly what the program uses, no more, no less)
+  attributes: /etc/crontab
+
+What it cannot do
+  look at or change any other file; change content, delete anything, loosen a mode, use the network, run a command
+
+How it is undone (rules kept by the program that executes it, not checked here)
+  The state before is recorded before acting. Changes stay only if the conclusion is "changed", and a credential for undoing them is handed over; on any other conclusion, or if execution stops half way, whatever was done is put back
+
+Conclusions it can reach (checked: only these 5; what it reads does not appear in a conclusion)
+  changed: /etc/crontab is no longer writable by others
+  nothing to change: there is no /etc/crontab
+  nothing to change: /etc/crontab is already not writable by others
+  could not change: cannot see the mode of /etc/crontab
+  could not change: cannot change the mode of /etc/crontab
+
+Limits (checked: not exceeded even in the worst case)
+  steps: worst case 164, budget 200
+  memory: reads no files
+  always terminates: every loop is bounded; no division by zero, no arithmetic overflow
+```
+
+**The rules the executing program keeps** (`chitin-run`). These are what the "how it is undone" section of the card refers to. They are obligations of the interpreter, not results of the checker, and the card says so:
+
+- **A fix goes through a different entry.** The system handed to the entry that executes checks has, by its type, no hands: the six ways of looking are in `System`, the one way of acting is in a separate `Hands`. Give a fix to the entry for checks and it runs not one step; the entry for fixes does not execute checks either.
+- **The state before is recorded before acting**: the path, the mode bits before and after, and the device and inode numbers of the file.
+- **Changes stay only if the conclusion is "changed".** On "nothing to change" or "could not change", or if execution stops half way (steps used up, the listener table unavailable), the changes already made in this execution are put back in reverse order. So in a fix with two actions, the first does not stay when the second fails (`examples/fixes/account_files_world_writable.wye`). What cannot be put back is said out loud, not passed over: the command line exits with 5.
+- **Every change that stays has a credential**, one line of text: `tighten|666|664|device|inode|/etc/crontab`. With it the change can be put back (`chitin undo`). Before putting it back the interpreter looks: is the file at that place still the one that was fixed, and are its mode bits still what the fix left; if not, it leaves the file alone and says why. A credential covers only this one action and can only put that one bit back.
+- **As when looking, no symbolic link is followed and only regular files count**; the change is made through the very handle that was checked, so swapping the path half way cannot redirect it.
+- **Checked once more on the way out**: is the path under `tightens` in the contract, and has this action already been taken in this execution. Chitin has checked both; this is the second line.
+
+**What was not done, and what is not guaranteed:**
+
+- **No "use exactly once" values were introduced.** The plan called this sprint "resource types": an action would hand back a linear value and the type system would guarantee that it is dealt with exactly once. That is not how it was built. "At most once" rests on a rule that can be seen at a glance (one place, not in a loop), and what an action hands back is ordinary data. The reason is the one behind "paths must be string literals" in 4.2: Chitin has to be able to check it without inference. The price is rigidity: "tighten every file in this directory" cannot be written; to change several files, write several calls.
+- **A fix should not be executed automatically.** The language cannot control who presses the button: a system that uses it should have a person read the card before execution, and keep the credentials for that person afterwards.
+- **It does not guarantee that the change is right**, or that the system still works afterwards, just as a check is not guaranteed to find the right thing.
+- **Undoing is not going back in time.** Only that one bit is put back; whatever else was done to the file after the fix is not its business, and a file that has been replaced, or whose mode was changed again, is left alone.
+
+**The S15 acceptance** (a second table in `crates/wye-perms/tests/attacks.rs`, 32 attacks, each to be rejected by the named layer for the named reason):
+
+| Attack | Stopped by |
+|---|---|
+| Acting in a check, a probe or their functions; a check giving a fix's conclusion | Types (only a fix may use it) |
+| Declaring `tightens` in the contract of a check | Syntax |
+| Writing a file, loosening a mode, deleting a file, running a command, using the network in a fix | Types (not in the standard library) |
+| Declaring `writes` or `exec` in the contract of a fix | Syntax |
+| Acting on an undeclared file; changing a file declared only under `stats` | Permissions |
+| Going around with `..`, a whole directory, a wildcard, look-alike foreign letters; the path in a variable, or read out of a file | Permissions (the spelling of paths; string literals only) |
+| The same action in two places; in a loop; hidden in a function | Permissions |
+| Having a function conclude for it; using what was read as the conclusion; a newline inside a conclusion; giving a check's conclusion | Same layer and same rule as for checks |
+| A contract that says more than is done, kept for later; not saying what is changed | Permissions |
+| Changing a file the policy does not allow; a file the policy only allows looking at | Policy |
+
 ## 5. Chitin and the interpreter (first version implemented)
 
 One trade-off decides the whole design: **the side that finds proofs may be untrusted; the side that checks them must be small.**
@@ -822,7 +938,7 @@ One trade-off decides the whole design: **the side that finds proofs may be untr
 | Where it runs | Where programs are written | On every node |
 | What it does | Parses, type-checks, computes permissions and bounds, finds reasons, produces the package | Starting from the bytes of the package, checks types, permissions, termination and budget again, and executes only what it admits |
 | Trusted? | No. It may be slow, wrong, or rewritten wholesale | It is the trusted base. It must be small enough to read line by line |
-| Dependencies | Anything | None of the front end's code, no third-party dependencies; statically linked with musl, about 680 KB |
+| Dependencies | Anything | None of the front end's code, no third-party dependencies; statically linked with musl, about 720 KB |
 
 - **An unchecked program cannot be handed to the interpreter; the types forbid it.** The interpreter accepts only `chitin::Admitted`, a value that can only be obtained from Chitin and whose program can be looked at but not changed.
 - **Two independent pieces of code.** Chitin and the front end share only `wye-core`: the definitions of types and of the core representation, the standard-library table, the price table, the rules for paths and messages, and the package reader. The checks of types, permissions and bounds are written separately on each side and compared by differential testing. If a *rule* is wrong (both sides faithfully implementing the same wrong rule), differential testing will not find it. That takes reading section 4.
@@ -831,6 +947,7 @@ One trade-off decides the whole design: **the side that finds proofs may be untr
 - **Chitin does not care whether a program is well written.** An unused variable or an `else` that can never be reached is rejected by the front end and ignored by Chitin: they do not affect "within permissions, stops, within budget".
 - A bug in the front end should not cause a permission violation: at worst it produces a package Chitin does not admit.
 - And a bug in Chitin? Permissions have a second line (the interpreter compares the path with the contract on the way out), steps and bytes have a second line (the interpreter counts and stops), arithmetic has a second line (checked operations). Types have no second line, but values are distinguishable by type at run time and execution stops on a mismatch.
+- **A program that acts goes through a different entry** (S15, 4.8). The system handed to the entry that executes checks can only look; by its type it lacks the one thing that acts. A fix is executed only when given to its own entry, which records the state before and is responsible for putting it back. So on the path "a node executes a check", adding fixes added nothing that can be done.
 - Nodes **interpret** the core representation Chitin admitted; no Rust is generated for checks (generating Rust is only for probes, 4.7). Reasons: a node has no Rust compiler and should not have one; compiling a binary elsewhere and sending it would make the node trust that place, which is exactly the trust Chitin exists to remove; counting steps and bytes in an interpreter is a few lines, so the budget is also enforced at run time; and adding a Rust back end later changes none of the earlier layers. The price is that the interpreter is part of the trusted base.
 
 The command line on a node:
@@ -839,9 +956,12 @@ The command line on a node:
 chitin check <package>...                 check, do not execute
 chitin run --facts <file> <package>       check, then execute on this machine (Linux)
 chitin run --sandbox <file> <package>     check, then execute in a staged environment
+chitin fix <package>                      check, then execute a fix on this machine: it really changes things (Linux)
+chitin fix --sandbox <file> <package>     check, then execute a fix in a staged environment
+chitin undo <credential>...               put back the changes a fix left
 ```
 
-Exit codes: 0 nothing found, 1 hit, 3 cannot check, 4 not admitted by Chitin, 2 usage error.
+Exit codes: 0 nothing found (fix: changed, or nothing to change; undo: everything put back), 1 hit, 3 cannot check (fix: could not change, or stopped half way), 4 not admitted by Chitin, 5 a change could not be put back, 2 usage error. `run` does not execute a fix, and `fix` does not execute a check.
 
 - What has to be trusted is listed item by item in `TRUSTED_BASE.en.md`: how many lines each, and the known holes.
 
@@ -853,6 +973,7 @@ Exit codes: 0 nothing found, 1 hit, 3 cannot check, 4 not admitted by Chitin, 2 
 - **How long it ran.** Running time is information too, and stage one ignores it. The budget governs "how much at most", not "how much, unobservably".
 - **Exact time.** Steps are bounded; time is not sealed. A step took at most 90 ns on the machine we measured (4.4); slower machines and slower disks take longer.
 - **A compromised build machine.** A malicious build environment is not defended against.
+- **Whether a fix changes the right thing, or should change it at all** (S15). What is checked is "only the changes written in the contract, each at most once"; whether the system is better for it is up to whoever wrote and approved the fix. The rules for undoing are kept by the executing program, not established by the checker (4.8).
 
 ## 7. First use
 
@@ -888,9 +1009,9 @@ The repository is <https://github.com/wyelang/wye>. It does not include the comm
 
 ## Current state
 
-As of 2026-12-24, stage one is done: the four layers of checking (syntax, types, permissions, budget), the package, Chitin, the interpreter. Stage two has begun: probes, and the back end that writes them as Rust; the first probe (reading one line of an sshd log) is compiled into a program in real use. After that, programs can define their own functions; then came modules (one file using functions from another) contracts on functions (a function with a contract is checked once by itself, and its callers look only at the contract), and relations between variables (where the separate ranges of the numbers are not enough, the front end finds a reason and attaches it to the program, and Chitin checks it; a function's contract can also relate its parameters to each other and its result to its parameters), and arrays with indexing (a group of values with a bounded count; whether an index can go out of range is settled by checking). **Programs run**: write a `.wye`, `wye build` makes a package, and `chitin run` on a node checks again from the bytes and executes only what it admits.
+As of 2026-12-25, stage one is done: the four layers of checking (syntax, types, permissions, budget), the package, Chitin, the interpreter. Stage two has begun: probes, and the back end that writes them as Rust; the first probe (reading one line of an sshd log) is compiled into a program in real use. After that, programs can define their own functions; then came modules (one file using functions from another) contracts on functions (a function with a contract is checked once by itself, and its callers look only at the contract), and relations between variables (where the separate ranges of the numbers are not enough, the front end finds a reason and attaches it to the program, and Chitin checks it; a function's contract can also relate its parameters to each other and its result to its parameters), and arrays with indexing (a group of values with a bounded count; whether an index can go out of range is settled by checking), and fixes (programs that act, with the actions they can take written in the contract as well; there is one action today, and what was done can be undone). **Programs run**: write a `.wye`, `wye build` makes a package, and `chitin run` on a node checks again from the bytes and executes only what it admits.
 
-**It is connected to its first real system** (section 7); the integration code is not in this repository. This is a first version: tested, and not audited by anyone outside the project. Programs with functions have been sent to nodes too: the nodes of that system were first all upgraded to understand version 1 packages (4.6), and only then was the model that writes the programs told that functions exist. Modules are a matter for the side where programs are written, and nothing changed on the nodes; that system now has exactly one module available, a small library of functions that have been read and tested (section 7); any other module name is rejected. Programs whose functions carry contracts have been sent to nodes as well: nodes have to understand version 2 packages, and the order was the same as when functions were added: every node was upgraded first, and only then were contracts allowed. The model that writes the programs has not been taught contracts: what it writes are small functions used once or twice in one check, where the computed bound is the same number with or without a contract; when the request spells a contract out, it can write one. Programs that carry reasons have been sent to nodes as well: nodes have to understand version 3 packages, and the order was the same again. The model that writes the programs has not been taught relations either; when a request spelled out the one comparison, the checker found the reason for the program it wrote without being told. Programs that use arrays have been sent to nodes as well: nodes have to understand version 4 packages, and the order was the same once more. The model has not been taught arrays either, and the lines in its prompt saying there are no arrays and no indexing were left alone, since for the model that is still the safe way to write; when a request spelled the syntax out, it wrote a program with arrays, including the length test an index needs in front of it.
+**It is connected to its first real system** (section 7); the integration code is not in this repository. This is a first version: tested, and not audited by anyone outside the project. Programs with functions have been sent to nodes too: the nodes of that system were first all upgraded to understand version 1 packages (4.6), and only then was the model that writes the programs told that functions exist. Modules are a matter for the side where programs are written, and nothing changed on the nodes; that system now has exactly one module available, a small library of functions that have been read and tested (section 7); any other module name is rejected. Programs whose functions carry contracts have been sent to nodes as well: nodes have to understand version 2 packages, and the order was the same as when functions were added: every node was upgraded first, and only then were contracts allowed. The model that writes the programs has not been taught contracts: what it writes are small functions used once or twice in one check, where the computed bound is the same number with or without a contract; when the request spells a contract out, it can write one. Programs that carry reasons have been sent to nodes as well: nodes have to understand version 3 packages, and the order was the same again. The model that writes the programs has not been taught relations either; when a request spelled out the one comparison, the checker found the reason for the program it wrote without being told. Programs that use arrays have been sent to nodes as well: nodes have to understand version 4 packages, and the order was the same once more. The model has not been taught arrays either, and the lines in its prompt saying there are no arrays and no indexing were left alone, since for the model that is still the safe way to write; when a request spelled the syntax out, it wrote a program with arrays, including the length test an index needs in front of it. Fixes are connected too (4.8), by a different road: that system already had one fix that is only done when a person clicks, "remove other-writable from one file", and it is now a Wye fix written from a fixed template. Only the path is filled in; the writing side runs the four layers, and the confirmation box shows the checked card. Only after the person confirms is it sent to that one node, where Chitin checks it again before anything is touched; it hands back a credential, and the change can be undone with it. Fixes do not travel in signed directives, and the model that writes programs has not been taught fixes: a fix that turns up on the road for checks is refused by the writing side and by the node. A path that cannot be written in Wye (one with spaces or non-ASCII characters) still uses the old built-in action. On real machines it has only been tried on files we created ourselves: changed, nothing to change, and undone, once each.
 
 ```
 wye/
@@ -911,14 +1032,16 @@ wye/
     tests/agree.rs           what the front end admits or rejects, Chitin concludes the same
     tests/tamper.rs          change any one thing in an admitted program and it must be rejected
   crates/chitin-run/         the interpreter, and the node command line chitin
-    src/eval.rs (does what the program says and keeps the account)  value.rs  system.rs (the six things that touch the system)  linux.rs (the real system)
+    src/eval.rs (does what the program says and keeps the account)  value.rs  system.rs (the six ways of looking at the system, and the one way of acting)  linux.rs (the real system)
     tests/random.rs          differential test on random programs: front end, Chitin and real execution reconcile
     tests/run.rs             standard-library details, the interpreter's obligations, the 17 examples in various environments
+    tests/fix.rs             fixes: changes stay only on "changed", everything else is put back; what cannot be put back is reported
     tests/stack.rs           the deepest programs checked and executed on a quarter-size stack
     tests/speed.rs           how long a step is (not run by default)
   examples/*.wye             17 examples
   examples/probes/*.wye      sample probes: making sense of one line of an sshd log, of one line of fstab (with a function), and of one line of passwd (with an array)
   examples/modules/*.wye     module examples: three modules, and three checks that use them
+  examples/fixes/*.wye       sample fixes: two
   examples/sample.policy     a sample policy
 ```
 
@@ -948,12 +1071,13 @@ wye/
 
   The ones that process a file line by line are in the millions because the worst file is 256K of newlines. On a real server `07` took 1,951 steps and 0.15 ms; `13` took around 5,000 steps and about half a millisecond on each of several servers. `14` needs over six million steps for only 16K: every line is cut by spaces and then by tabs, twice, to find two fields, which comes to about four hundred steps per byte. It has not been run on a real server yet. `15` also cuts every line twice, and 32K comes to over eight million steps. `16` cuts every line only once, and 64K comes to 2.8 million steps. `17` cuts every line once, collects it once and scans two of its fields a few times each, and 64K comes to over seven million steps.
 - **6 module examples** (`examples/modules/`): the module `text` (three functions that cut text) and the module `mount`, which uses it; the check `tmp_mount_options` imports both, is the same check as `14`, and produces a package identical to it byte for byte; the check `weak_password_hash` (does `/etc/login.defs` still have new passwords stored with MD5 or DES) uses another function of `text`: worst case 7,747,291 steps, budget 8,000,000, reads 32 KB, and it reaches the expected finding in 6 staged environments. The two functions of the module `login_defs` have contracts: `wye check` on the module alone prints how many steps one call of each costs at most (1,606,693 and 1,607,243); the check `password_warn_age` imports it, is the same check as `15`, and its package is identical byte for byte as well.
-- **401 negative cases** (syntax 84, types 172, permissions 59, budget 77, policy 9), each specifying the token the diagnostic must point at and what it must say. 21 of the 172 type cases are about modules; where the fault is inside an imported module, the case also specifies which file the diagnostic must point at. The 136 permission and budget cases are also handed directly to Chitin, bypassing the front end, and are rejected at the same layer.
-- **Change any one thing and Chitin rejects it**: replacing the type of every expression in the 16 examples with another, removing or widening each permission or changing its path, lowering the step and byte budgets by one, removing `total`, raising the `max:` of a read. All rejected. Structural tampering (a call with one argument fewer, a `match` with one arm fewer, a changed variable number, `return` replaced by `break`), any single bit flipped in a package and truncation at any position can only lead to admitting a program that keeps the rules or to rejection, never to a crash. The same goes for functions: pointing a call at another function, swapping two functions, changing the number of variables or parameters by one, removing or adding an entry of the function table, putting a system call or a finding inside a function. All rejected. And for contracts on functions: a malformed one (requirements not matching the parameters in number, a text parameter with no maximum length, a range that is empty or limits nothing) is rejected; one that does not hold (`ensures` narrower than what is computed, `requires` narrower than what a call gives, `max` shorter than the text given) is rejected; one that was widened and still holds, or removing the contracts altogether, gives a different program that keeps the rules, and it is admitted with the bound unchanged to the step. And for reasons: remove one, move it to another expression or make it show something else, and the program can no longer be computed and is rejected; a malformed one (a multiplier of 0, pointing at a relation not yet known, out of order, one more than is needed) is rejected; one with a larger multiplier that still shows the bound, or a whole reason doubled, is another correct reason, and the program is admitted with the bound unchanged to the step. A malformed relation in a contract, and one that does not hold at a call or inside the function, are rejected as well. And for arrays: an index raised by one or made negative; the reason that shows an index removed, moved, or made to show something else; the memory budget of the arrays lowered by one byte; the variable holding an array made mutable; one more member put into an array, or a member of another type; an array inside an array; an array passed to a function as an argument; an index put on a variable that is not an array. All rejected.
-- **Random differential testing** (rerun after arrays): of two million random programs, for the 1.44 million the front end admits (580 thousand with functions, 240 thousand having a function with a contract, 520 thousand carrying reasons, 990 thousand using arrays, 180 thousand of those with an index that only a reason gets through), Chitin independently computes exactly the same steps and bytes and rejects a budget that is one step short; the 550 thousand the front end rejects (310 thousand having a function with a contract, 170 thousand with a relation in a contract, since a contract written at random mostly does not hold; 460 thousand using arrays), Chitin rejects too. 3.75 million real executions: none over the bound, none reaching a "should not happen" case (an index out of range counts as one, and there was not a single one), 35 thousand spending exactly the bound. Each admitted program that carries reasons then has its reasons damaged at random a few times (one removed, one moved to another expression, a multiplier changed, one made to show something else, and so on) and is handed to both sides: of 1.94 million such attempts, both sides rejected 1.61 million; both still admitted 330 thousand, where the damaged reason happened to be another correct one, with the same computed bound and real execution within it; and in no attempt did one side admit while the other rejected. A second test is for modules: among the same two million, 740 thousand have their functions spread at random over one to three modules and are compared with the copy that keeps every function in the program's file. Admitted or rejected, the layer that rejects, and the computed bounds are the same; the 420 thousand admitted both ways were executed 730 thousand times each way, with the same findings and the same step counts. The everyday test run uses three thousand programs.
+- **2 sample fixes** (`examples/fixes/`): `crontab_world_writable` (the one printed in 4.8; worst case 164 steps, budget 200) and `account_files_world_writable` (two actions, on `/etc/passwd` and `/etc/group`; worst case 153 steps, budget 300; when the second cannot be changed, the change to the first does not stay either). Both are within the sample policy, each reaches its three kinds of conclusion in staged environments, and the changes that stay can be put back with their credentials.
+- **459 negative cases** (syntax 98, types 194, permissions 77, budget 79, policy 11), each specifying the token the diagnostic must point at and what it must say. 21 of the 194 type cases are about modules; where the fault is inside an imported module, the case also specifies which file the diagnostic must point at. The 156 permission and budget cases are also handed directly to Chitin, bypassing the front end, and are rejected at the same layer.
+- **Change any one thing and Chitin rejects it**: replacing the type of every expression in the 16 examples with another, removing or widening each permission or changing its path, lowering the step and byte budgets by one, removing `total`, raising the `max:` of a read. All rejected. Structural tampering (a call with one argument fewer, a `match` with one arm fewer, a changed variable number, `return` replaced by `break`), any single bit flipped in a package and truncation at any position can only lead to admitting a program that keeps the rules or to rejection, never to a crash. The same goes for functions: pointing a call at another function, swapping two functions, changing the number of variables or parameters by one, removing or adding an entry of the function table, putting a system call or a finding inside a function. All rejected. And for contracts on functions: a malformed one (requirements not matching the parameters in number, a text parameter with no maximum length, a range that is empty or limits nothing) is rejected; one that does not hold (`ensures` narrower than what is computed, `requires` narrower than what a call gives, `max` shorter than the text given) is rejected; one that was widened and still holds, or removing the contracts altogether, gives a different program that keeps the rules, and it is admitted with the bound unchanged to the step. And for reasons: remove one, move it to another expression or make it show something else, and the program can no longer be computed and is rejected; a malformed one (a multiplier of 0, pointing at a relation not yet known, out of order, one more than is needed) is rejected; one with a larger multiplier that still shows the bound, or a whole reason doubled, is another correct reason, and the program is admitted with the bound unchanged to the step. A malformed relation in a contract, and one that does not hold at a call or inside the function, are rejected as well. And for arrays: an index raised by one or made negative; the reason that shows an index removed, moved, or made to show something else; the memory budget of the arrays lowered by one byte; the variable holding an array made mutable; one more member put into an array, or a member of another type; an array inside an array; an array passed to a function as an argument; an index put on a variable that is not an array. All rejected. And for fixes: a fix's package rewritten as a check's version, or a check's as a fix's; an action in the contract removed, added, or given another path; the same action taken once more; an undeclared file acted on; an action moved into a loop; the path replaced by a variable; a check's conclusion given in a fix; the budget lowered by one. All rejected, and so is putting an action into every sample check, probe and function.
+- **Random differential testing** (rerun after fixes): of two million random programs, for the 1.44 million the front end admits (580 thousand with functions, 240 thousand having a function with a contract, 520 thousand carrying reasons, 990 thousand using arrays, 190 thousand of those with an index that only a reason gets through; 170 thousand being fixes), Chitin independently computes exactly the same steps and bytes and rejects a budget that is one step short; the 550 thousand the front end rejects (310 thousand having a function with a contract, 170 thousand with a relation in a contract, since a contract written at random mostly does not hold; 460 thousand using arrays), Chitin rejects too. 3.75 million real executions (240 thousand of them executions of fixes): none over the bound, none reaching a "should not happen" case (an index out of range, acting on a file outside the contract and taking the same action twice all count, and there was not a single one), 30 thousand spending exactly the bound. Each admitted program that carries reasons then has its reasons damaged at random a few times (one removed, one moved to another expression, a multiplier changed, one made to show something else, and so on) and is handed to both sides: of 1.94 million such attempts, both sides rejected 1.61 million; both still admitted 340 thousand, where the damaged reason happened to be another correct one, with the same computed bound and real execution within it; and in no attempt did one side admit while the other rejected. A second test is for modules: among the same two million, 740 thousand have their functions spread at random over one to three modules and are compared with the copy that keeps every function in the program's file. Admitted or rejected, the layer that rejects, and the computed bounds are the same; the 420 thousand admitted both ways were executed 730 thousand times each way, with the same findings and the same step counts. Fixes have an account of their own: the 170 thousand admitted fixes (together with those still admitted after their reasons were damaged) were executed 480 thousand times, each time handed first to the entry that executes checks, which ran not one step, and then to the entry that executes fixes. 240 thousand concluded "changed", 74 thousand of them really leaving a change; "nothing to change" and "could not change" came to 120 thousand each; in 74 thousand something was done and then put back. Every execution was checked: the changes that stay are all on files named in the contract, all different, with only that one bit gone and no other file changed; when the conclusion is not "changed", everything is exactly as before execution; and after undoing with the credentials it is exactly as before as well. The everyday test run uses three thousand programs.
 - **Checks made when connecting the forge**: the six old-format checks and their Wye versions agree in 219 staged environments (the only intended differences are symbolic links and directories, where Wye says "cannot check"). A 32-question evaluation (26 that should be written, 20 of which the old format cannot express; 6 that should be declined) was given to a real model; after the prompt was finalised it was run three times, 96 of 96 correct, 1.07 attempts on average. After the model was taught functions the set grew to 34 questions (28 that should be written, 22 of which the old format cannot express) and the prompt changed in two places; finalised again, it was run five times: 169 of 170 correct, 1.2 attempts on average, and about ten of the 28 tools in each run used functions. The one miss was a function the model got wrong: it passed all four layers and gave the wrong finding. Later the model was given a library of functions that had been read (section 7); on the same 34 questions, finalised again and run five times: 168 of 170 correct, 1.1 attempts on average, and about ten of the 28 tools in each run used the library. Of the two misses, one was again a function of the model's own that cut a line in the wrong place, and one reported "cannot check" where a directory simply did not exist. We wrote the questions and tuned the prompt against them, so this is not an outside result. On our own servers, the findings of 5 tools agree item by item with what ordinary commands show; later, for one tool with a function, the findings on each server agree as well; and later still, the same for one tool that uses a library function.
-- **No crashes**: 25 shapes nested to the limit (two of them are functions calling one another in a chain, one with contracts and one without; one needs relations between variables, so the front end has to find reasons; two are arrays: an index inside an index, and a block inside a member of an array) complete all four layers, packaging, Chitin and execution on a quarter-size stack; a hand-assembled package nested a hundred thousand levels deep is rejected cleanly. Sixteen modules with five hundred and eleven functions in a single chain (the longest that can be read in) are put in order on a quarter-size stack as well.
-- About 23,200 lines of Rust (including comments and blank lines), 222 tests.
+- **No crashes**: 26 shapes nested to the limit (two of them are functions calling one another in a chain, one with contracts and one without; one needs relations between variables, so the front end has to find reasons; two are arrays: an index inside an index, and a block inside a member of an array; one is a fix with its action at the innermost level) complete all four layers, packaging, Chitin and execution on a quarter-size stack; a hand-assembled package nested a hundred thousand levels deep is rejected cleanly. Sixteen modules with five hundred and eleven functions in a single chain (the longest that can be read in) are put in order on a quarter-size stack as well.
+- About 25,000 lines of Rust (including comments and blank lines), 239 tests.
 
 ```bash
 cargo test                                         # all tests
@@ -968,6 +1092,10 @@ cargo wye build examples/05_port_listening.wye -o port.wyep   # make a package
 cargo wye rust examples/probes/auth_line.wye -o auth_line.rs  # write a probe as Rust
 printf 'port 23 any telnetd\n' > facts.txt
 cargo run -q -p chitin-run -- run --sandbox facts.txt port.wyep     # check, then execute in a staged environment
+cargo wye check --card examples/fixes/crontab_world_writable.wye    # the card of a fix: what it changes, how it is undone
+cargo wye build examples/fixes/crontab_world_writable.wye -o fix.wyep
+printf 'mode /etc/crontab 0666\n' > facts.txt
+cargo run -q -p chitin-run -- fix --sandbox facts.txt fix.wyep      # check, then execute the fix in a staged environment and print the credential for undoing
 
 WYE_RANDOM=2000000 cargo test --release -p chitin-run --test random -- --nocapture   # more random differential testing
 WYE_RANDOM=1500 cargo test --release -p wye-rust --test same -- --nocapture          # more comparison of generated Rust with the interpreter
@@ -991,7 +1119,8 @@ Known loose ends:
 - **The search for reasons is plain** (4.3). Only linear expressions, only immutable variables; division, remainder and products of two variables are not recorded; and there are no relations between quantities that change from round to round of a loop (loop invariants). Not finding a reason does not mean the program is wrong: the diagnostic is the same sentence as with ranges alone, and so is the way to rewrite: pin the number first, or split the condition.
 - **A function's contract can only speak of ranges, lengths and linear relations.** What a returned text looks like cannot be written; neither can a relation that is not linear (`result == a * b`), or an "or". The range of the number handed back is fixed once from the contract and not narrowed by the arguments of a call: in `twice(twice(n))` the inner call receives 0 to 50, yet the outer one still sees the widest thing `twice` can hand back, 0 to 200, which fails its own `requires n <= 100`. With `ensures result == n + n` and the inner result put in a `let` (`let a = twice(n); twice(a)`) it passes; written without the name it still does not: a number without a name has nowhere to hang a relation. A text parameter is charged by the length actually given only when it is a plain `Str`; text passed inside an `Option` or a tuple is charged at the full `max`. A function without a contract is still recomputed at every call, and one called very often or nested very deep runs into "too large when expanded": give it a contract.
 - **Arrays are small and rigid.** At most 256 members, unchanging once made, not nested, not passed to functions (a contract cannot say how long an array is), not held in mutable variables. Walking an array is not shared out in the account: every round is charged for the longest member. Memory is computed on the high side from the `max` of the type, once for every place that mentions an array. A relation such as "these two arrays are equally long" has nowhere to be written.
+- **Fixes have one action and are rigid** (S15). All that can be done is to remove "writable by others" from a regular file; changing a line of configuration or stopping a service does not exist yet. Each action can be written in one place only and not in a loop, so "tighten every file under this directory" cannot be written. "Use exactly once" values were not built (4.8). Undoing rests on the program that executes the fix, not on the checker; the state before is kept in memory only, and if the process is killed half way the changes made stay while no credential is handed over (`TRUSTED_BASE.en.md`).
 - **Modules only put functions in another file.** There is no visibility (every function of a module can be imported), no versions and no package management; the command line looks for modules in the same directory only. When a module changes, the programs that use it change with it, and a module file has no fingerprint of its own: what counts is the package that comes out and the card printed from it, not the source files.
 - The items listed in `TRUSTED_BASE.en.md`.
 
-Next: the rest of stage two: resource types and actions that change the system, then generics and recording outside code as axioms.
+Next: the rest of stage two: generics, and recording outside code as axioms. More kinds of action have to be added one at a time: for each, what the state before is and how it is put back must be clear first.

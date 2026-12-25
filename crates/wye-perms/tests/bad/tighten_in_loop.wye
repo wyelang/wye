@@ -1,0 +1,16 @@
+// 期望 9:19 动作不能写在循环里
+fix t() -> Outcome
+    tightens "/etc/a"
+    budget steps 2000
+    total
+{
+    for i in 0..3 {
+        if i == 2 {
+            match fs::tighten("/etc/a") {
+                Ok(_) => return Outcome::done("改了"),
+                Err(_) => return Outcome::failed("改不了"),
+            }
+        }
+    }
+    Outcome::nothing("不用改")
+}

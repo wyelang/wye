@@ -1,0 +1,11 @@
+// 期望 10:5 fix 最后要给出一个 Outcome，这里是 Bool
+fix t() -> Outcome
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    let Ok(changed) = fs::tighten("/etc/a") else {
+        return Outcome::failed("改不了");
+    };
+    changed
+}

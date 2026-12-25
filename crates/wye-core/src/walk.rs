@@ -10,8 +10,8 @@ use crate::ty::Ty;
 
 /// 对程序里的每个表达式调用一次 `f`：先是各个函数里的，再是程序体里的。
 pub fn exprs<'a>(program: &'a Program, f: &mut dyn FnMut(&'a Expr)) {
-    program.funcs.iter().for_each(|func| block(&func.body, f, &mut |_| {}));
-    block(&program.body, f, &mut |_| {});
+    program.funcs.iter().for_each(|func| block(&func.body, false, &mut |e, _| f(e), &mut |_| {}));
+    block(&program.body, false, &mut |e, _| f(e), &mut |_| {});
 }
 
 /// 对程序里每个表达式、每个块的类型调用一次 `f`（变量的类型、函数的返回类型不在里面）。
@@ -19,8 +19,8 @@ pub fn types<'a>(program: &'a Program, f: &mut dyn FnMut(&'a Ty)) {
     let mut seen: Vec<&'a Ty> = Vec::new();
     {
         let mut of_block = |b: &'a Block| seen.push(&b.ty);
-        program.funcs.iter().for_each(|func| block(&func.body, &mut |_| {}, &mut of_block));
-        block(&program.body, &mut |_| {}, &mut of_block);
+        program.funcs.iter().for_each(|func| block(&func.body, false, &mut |_, _| {}, &mut of_block));
+        block(&program.body, false, &mut |_, _| {}, &mut of_block);
     }
     exprs(program, &mut |e| seen.push(&e.ty));
     seen.into_iter().for_each(f);
@@ -40,65 +40,72 @@ pub fn numbering(program: &Program) -> HashMap<*const Expr, u32> {
 
 /// 只走这一段代码（调用到的函数不跟进去）。
 pub fn exprs_in<'a>(body: &'a Block, f: &mut dyn FnMut(&'a Expr)) {
-    block(body, f, &mut |_| {});
+    block(body, false, &mut |e, _| f(e), &mut |_| {});
 }
 
-/// `g` 是每个块都要过一遍的。
-fn block<'a>(b: &'a Block, f: &mut dyn FnMut(&'a Expr), g: &mut dyn FnMut(&'a Block)) {
+/// 和 [`exprs_in`] 一样，另外告诉 `f` 这个表达式在不在某个循环的里面。
+/// `for x in 式子 { … }` 的那个式子只算一次，不在这个循环里面；花括号里的才在。
+/// “动作不能写在循环里”（一次执行里每个动作最多做一次）就是照它核对的。
+pub fn exprs_and_loops<'a>(body: &'a Block, f: &mut dyn FnMut(&'a Expr, bool)) {
+    block(body, false, f, &mut |_| {});
+}
+
+/// `g` 是每个块都要过一遍的。`inside`：这个块在不在某个循环里面。
+fn block<'a>(b: &'a Block, inside: bool, f: &mut dyn FnMut(&'a Expr, bool), g: &mut dyn FnMut(&'a Block)) {
     g(b);
     for s in &b.stmts {
         match s {
             Stmt::Let { init, else_, .. } => {
-                expr(init, f, g);
+                expr(init, inside, f, g);
                 if let Some(b) = else_ {
-                    block(b, f, g);
+                    block(b, inside, f, g);
                 }
             }
             Stmt::For { iter, body, .. } => {
                 match iter {
                     Iter::Range(lo, hi) => {
-                        expr(lo, f, g);
-                        expr(hi, f, g);
+                        expr(lo, inside, f, g);
+                        expr(hi, inside, f, g);
                     }
-                    Iter::Each(e) => expr(e, f, g),
+                    Iter::Each(e) => expr(e, inside, f, g),
                 }
-                block(body, f, g);
+                block(body, true, f, g);
             }
-            Stmt::Assign { value, .. } => expr(value, f, g),
-            Stmt::Expr(e) => expr(e, f, g),
+            Stmt::Assign { value, .. } => expr(value, inside, f, g),
+            Stmt::Expr(e) => expr(e, inside, f, g),
         }
     }
     if let Some(tail) = &b.tail {
-        expr(tail, f, g);
+        expr(tail, inside, f, g);
     }
 }
 
-fn expr<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr), g: &mut dyn FnMut(&'a Block)) {
+fn expr<'a>(e: &'a Expr, inside: bool, f: &mut dyn FnMut(&'a Expr, bool), g: &mut dyn FnMut(&'a Block)) {
     match &e.kind {
-        ExprKind::Call(_, items) | ExprKind::Invoke(_, items) | ExprKind::Make(_, items) | ExprKind::Tuple(items) | ExprKind::Array(items) => items.iter().for_each(|i| expr(i, f, g)),
-        ExprKind::Field(inner, _) | ExprKind::Unary(_, inner) | ExprKind::Return(inner) | ExprKind::Index(_, inner) => expr(inner, f, g),
+        ExprKind::Call(_, items) | ExprKind::Invoke(_, items) | ExprKind::Make(_, items) | ExprKind::Tuple(items) | ExprKind::Array(items) => items.iter().for_each(|i| expr(i, inside, f, g)),
+        ExprKind::Field(inner, _) | ExprKind::Unary(_, inner) | ExprKind::Return(inner) | ExprKind::Index(_, inner) => expr(inner, inside, f, g),
         ExprKind::Binary(_, a, b) => {
-            expr(a, f, g);
-            expr(b, f, g);
+            expr(a, inside, f, g);
+            expr(b, inside, f, g);
         }
-        ExprKind::Block(b) => block(b, f, g),
+        ExprKind::Block(b) => block(b, inside, f, g),
         ExprKind::If(cond, then, other) => {
-            expr(cond, f, g);
-            block(then, f, g);
+            expr(cond, inside, f, g);
+            block(then, inside, f, g);
             if let Some(other) = other {
-                expr(other, f, g);
+                expr(other, inside, f, g);
             }
         }
         ExprKind::Match(subject, arms) => {
-            expr(subject, f, g);
+            expr(subject, inside, f, g);
             for arm in arms {
                 if let Some(guard) = &arm.guard {
-                    expr(guard, f, g);
+                    expr(guard, inside, f, g);
                 }
-                expr(&arm.body, f, g);
+                expr(&arm.body, inside, f, g);
             }
         }
         ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Local(_) | ExprKind::Break | ExprKind::Continue => {}
     }
-    f(e);
+    f(e, inside);
 }

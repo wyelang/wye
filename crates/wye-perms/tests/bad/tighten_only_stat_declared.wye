@@ -1,0 +1,15 @@
+// 期望 11:23 在契约里加上 tightens "/etc/b"
+fix t() -> Outcome
+    stats "/etc/b"
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    if fs::exists("/etc/b") {
+        return Outcome::nothing("不用改");
+    }
+    match fs::tighten("/etc/b") {
+        Ok(_) => Outcome::done("改了"),
+        Err(_) => Outcome::failed("改不了"),
+    }
+}

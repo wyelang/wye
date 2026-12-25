@@ -6,7 +6,7 @@
 mod deep;
 
 use chitin::stack::{with_stack, STACK};
-use chitin_run::{run_on_this_stack, Finding, Sandbox};
+use chitin_run::{fix_on_this_stack, run_on_this_stack, Finding, Outcome, Sandbox};
 use deep::{deepest, shape, SHAPES};
 use wye_core::pack;
 
@@ -26,6 +26,14 @@ fn the_deepest_programs_are_checked_and_run_in_a_quarter_of_the_stack() {
             let package = pack::encode(&program).ok_or("装不进程序包")?;
             drop(program);
             let admitted = chitin::admit_on_this_stack(&package).map_err(|e| format!("{e}"))?;
+            // 修复走修复的入口：最里面那个动作真的做了，改动留下。
+            if admitted.program().is_fix() {
+                let mut sandbox = Sandbox::parse("mode /etc/a 0666\n").unwrap();
+                let fixed = fix_on_this_stack(&admitted, &mut sandbox);
+                assert_eq!((fixed.outcome, fixed.kept.len()), (Ok(Outcome::Done("d")), 1));
+                assert!(fixed.steps <= admitted.steps());
+                return Ok(fixed.steps);
+            }
             let sandbox = Sandbox::default();
             let ran = run_on_this_stack(&admitted, &sandbox);
             assert_eq!(ran.outcome, Ok(Finding::Pass));

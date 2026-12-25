@@ -82,6 +82,9 @@ pub struct Gen {
     dir: bool,
     ports: bool,
     procs: bool,
+    /// 造的是修复的话：它给的是修复的结论，程序体里（不在循环里、不在函数里）对这几个文件各动一次手。
+    fix: bool,
+    tightens: [bool; 3],
 }
 
 impl Gen {
@@ -385,7 +388,40 @@ impl Gen {
         if let Some(ty) = self.probe {
             return self.expr(ty, 2);
         }
+        if self.fix {
+            return self.rng.pick(&["Outcome::done(\"甲\")", "Outcome::done(\"丁\")", "Outcome::nothing(\"乙\")", "Outcome::failed(\"丙\")"]).into();
+        }
         self.rng.pick(&["Finding::pass()", "Finding::hit(\"甲\")", "Finding::hit(\"乙\")", "Finding::skipped(\"丙\")"]).into()
+    }
+
+    /// 对第 i 个文件动一次手。只在程序体的最外面一层叫它：每个文件一处，不在循环里。
+    fn act(&mut self, i: usize) -> String {
+        let f = FILES[i];
+        self.tightens[i] = true;
+        match self.rng.below(5) {
+            // 改不了就离开；改了没有，留在一个变量里。
+            0 | 1 => {
+                let (v, bail) = (self.fresh(), self.finding());
+                self.declare(&v, T::Bool, false, false);
+                format!("let Ok({v}) = fs::tighten(\"{f}\") else {{ return {bail}; }}; ")
+            }
+            // 三种结果各走各的；改不了有时接着往下走。
+            2 => {
+                let bail = if self.rng.chance(70) { format!("return {};", self.finding()) } else { String::new() };
+                format!("match fs::tighten(\"{f}\") {{ Ok(true) => {{}}, Ok(false) => {{}}, Err(_) => {{ {bail} }} }} ")
+            }
+            // 有条件才动手：这一次执行里可能根本没做。
+            3 => {
+                let (c, bail) = (self.expr(T::Bool, 2), self.finding());
+                format!("if {c} {{ match fs::tighten(\"{f}\") {{ Ok(_) => {{}}, Err(_) => {{ return {bail}; }} }} }} ")
+            }
+            // 改不了当成没改。
+            _ => {
+                let v = self.fresh();
+                self.declare(&v, T::Bool, false, false);
+                format!("let {v} = match fs::tighten(\"{f}\") {{ Ok(changed) => changed, Err(_) => false }}; ")
+            }
+        }
     }
 
     /// 一对花括号里的几句话。里面声明的变量，出去之前保证都用过。
@@ -667,7 +703,7 @@ impl Gen {
     }
 
     fn new(seed: u64) -> Gen {
-        let mut g = Gen { probe: None, answers: Vec::new(), helpers: Vec::new(), rng: Rng(seed | 1), vars: Vec::new(), count: 0, loops: 0, reads: [false; 3], stats: [false; 3], dir: false, ports: false, procs: false };
+        let mut g = Gen { probe: None, answers: Vec::new(), helpers: Vec::new(), rng: Rng(seed | 1), vars: Vec::new(), count: 0, loops: 0, reads: [false; 3], stats: [false; 3], dir: false, ports: false, procs: false, fix: false, tightens: [false; 3] };
         (0..20).for_each(|_| _ = g.rng.below(2));
         g
     }
@@ -736,12 +772,27 @@ impl Gen {
         (flat, files, format!("{}{own}", uses(&own, modules)))
     }
 
-    /// 一项检查的源文本；前面造的函数都会被调用到。
+    /// 一项检查的源文本；前面造的函数都会被调用到。八个里有一个是修复：对一到三个文件各动一次手，夹在别的话中间。
     fn check(&mut self) -> String {
         let g = self;
         let mut body = String::new();
-        for _ in 0..2 + g.rng.below(5) {
-            body += &g.stmt(3);
+        g.fix = g.rng.chance(12);
+        let count = 2 + g.rng.below(5);
+        // 第 i 个文件的那一次动手，排在第几句话前面（排到最后的放在所有话后面）。
+        let mut acts: Vec<(usize, usize)> = Vec::new();
+        if g.fix {
+            let first = g.rng.below(FILES.len());
+            for k in 0..1 + g.rng.below(FILES.len()) {
+                acts.push(((first + k) % FILES.len(), g.rng.below(count + 1)));
+            }
+        }
+        for at in 0..=count {
+            for (i, _) in acts.clone().into_iter().filter(|(_, when)| *when == at) {
+                body += &g.act(i);
+            }
+            if at < count {
+                body += &g.stmt(3);
+            }
         }
         body += &g.call_the_rest();
         body += &g.close(0);
@@ -759,6 +810,10 @@ impl Gen {
         }
         contract += if g.ports { "sees ports " } else { "" };
         contract += if g.procs { "sees procs " } else { "" };
+        if g.fix {
+            let tightens: Vec<String> = FILES.iter().enumerate().filter(|(i, _)| g.tightens[*i]).map(|(_, f)| format!("\"{f}\"")).collect();
+            return format!("fix t() -> Outcome {contract}tightens {} budget steps 1 total {{ {body} }}", tightens.join(", "));
+        }
         format!("check t() -> Finding {contract}budget steps 1 total {{ {body} }}")
     }
 }

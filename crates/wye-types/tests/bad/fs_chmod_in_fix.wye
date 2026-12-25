@@ -1,0 +1,9 @@
+// 期望 7:5 标准库里没有 `fs::chmod`：修复能做的动作只有 fs::tighten
+fix t() -> Outcome
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    fs::chmod("/etc/a", 0o777);
+    Outcome::done("改了")
+}

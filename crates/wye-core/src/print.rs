@@ -18,7 +18,7 @@ pub fn program(p: &Program) -> S {
     let head = if p.is_probe() {
         S::list("probe", [S::atom(&p.name), S::list("params", p.params.iter().map(|max| S::atom(max.to_string()))), ty(&p.ret)])
     } else {
-        S::list("check", [S::atom(&p.name)])
+        S::list(if p.is_fix() { "fix" } else { "check" }, [S::atom(&p.name)])
     };
     let starts = p.starts().unwrap_or_default();
     let funcs = p.funcs.iter().enumerate().map(|(k, f)| {
@@ -70,6 +70,9 @@ fn contract(c: &Contract) -> S {
     }
     if !c.stats.is_empty() {
         items.push(S::list("stats", c.stats.iter().map(|g| S::quoted(&g.path))));
+    }
+    if !c.tightens.is_empty() {
+        items.push(S::list("tightens", c.tightens.iter().map(|g| S::quoted(&g.path))));
     }
     if c.ports.is_some() || c.procs.is_some() {
         items.push(S::list("sees", c.ports.map(|_| S::atom("ports")).into_iter().chain(c.procs.map(|_| S::atom("procs")))));

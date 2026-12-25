@@ -29,6 +29,9 @@ fn callable() -> String {
 }
 const TYPES: &str = "类型有：Int、Bool、Str、Option<T>、Result<T, E>、Seq<T>、Finding、FsError、Listener、Proc，元组，和数组 [T; max N]";
 
+/// 修复的结论怎么写。
+const OUTCOMES: &str = "修复的结论用 Outcome::done(\"说明\")（改了）、Outcome::nothing(\"说明\")（不用改）或 Outcome::failed(\"说明\")（没改成，已经改的会撤回）来写";
+
 /// 数组的成员只能是什么。
 const ITEMS: &str = "数组的成员只能是数据：Int、Bool、Str，和由它们拼成的 Option、Result、元组";
 
@@ -116,7 +119,7 @@ fn program(file: &ast::File, modules: &[ast::Module], available: bool) -> R<ir::
 /// 第 0 个文件是要查的那个（程序，或者单独查的模块），它的函数排在总表的最前面。
 /// 给出的 `Cx` 里，看得见的是第 0 个文件的那些。
 fn prepare(files: &[Source], check: Option<&ast::Check>, available: bool) -> R<(Cx, Vec<usize>)> {
-    let mut cx = Cx { locals: Vec::new(), vars: Vec::new(), scopes: Vec::new(), loops: 0, fuel: exhaust::FUEL, ret: Ty::Finding, sigs: Vec::new(), calls: Vec::new(), params: 0, visible: Vec::new(), waiting: Vec::new(), modules: files.iter().filter_map(|f| f.module.map(str::to_string)).collect() };
+    let mut cx = Cx { locals: Vec::new(), vars: Vec::new(), scopes: Vec::new(), loops: 0, fuel: exhaust::FUEL, ret: Ty::Finding, fix: check.is_some_and(|c| c.fix), sigs: Vec::new(), calls: Vec::new(), params: 0, visible: Vec::new(), waiting: Vec::new(), modules: files.iter().filter_map(|f| f.module.map(str::to_string)).collect() };
     let mut first = Vec::new();
     for (i, file) in files.iter().enumerate() {
         first.push(cx.sigs.len());
@@ -186,7 +189,7 @@ fn imports(files: &[Source], first: &[usize], i: usize, check: Option<&ast::Chec
                 return Err(Diag::new(name.span, msg).hint(hint));
             }
             if let Some(c) = check.filter(|c| c.name.name == name.name) {
-                return Err(Diag::new(name.span, format!("引入的函数不能和{}同名：`{}`", if c.probe { "探针" } else { "检查" }, name.name)).hint(format!("给{}换一个名字", if c.probe { "探针" } else { "检查" })));
+                return Err(Diag::new(name.span, format!("引入的函数不能和{}同名：`{}`", kind(c), name.name)).hint(format!("给{}换一个名字", kind(c))));
             }
             scope.push(Visible { name: name.name.clone(), k, imported: Some(name.span), used: false });
         }
@@ -194,26 +197,53 @@ fn imports(files: &[Source], first: &[usize], i: usize, check: Option<&ast::Chec
     Ok(scope)
 }
 
-/// 文件里的那一项检查或者探针。
+/// 报错里怎么称呼它。
+fn kind(c: &ast::Check) -> &'static str {
+    if c.probe {
+        "探针"
+    } else if c.fix {
+        "修复"
+    } else {
+        "检查"
+    }
+}
+
+/// 文件里的那一项检查、探针或者修复。
 fn main(cx: &mut Cx, c: &ast::Check) -> R<ir::Program> {
     let ret = cx.resolve(&c.ret)?;
     if c.probe {
         return probe(cx, c, ret);
     }
-    cx.ret = Ty::Finding;
-    if ret != Ty::Finding {
-        return Err(Diag::new(c.ret.span, format!("阶段一的 check 只能返回 Finding，这里写的是 {ret}")).hint("写成 check 名字() -> Finding"));
+    // 检查给出 Finding，修复给出 Outcome。
+    let want = if c.fix { Ty::Outcome } else { Ty::Finding };
+    cx.ret = want.clone();
+    if ret != want {
+        return Err(if c.fix {
+            Diag::new(c.ret.span, format!("fix 只能返回 Outcome，这里写的是 {ret}")).hint("写成 fix 名字() -> Outcome")
+        } else {
+            Diag::new(c.ret.span, format!("阶段一的 check 只能返回 Finding，这里写的是 {ret}")).hint("写成 check 名字() -> Finding")
+        });
     }
-    let body = cx.block(&c.body, Some(&Ty::Finding))?;
+    let body = cx.block(&c.body, Some(&want))?;
     match &body.ty {
-        Ty::Finding | Ty::Never => {}
+        Ty::Never => {}
+        got if *got == want => {}
         Ty::Unit => {
             let end = c.body.span.end;
-            return Err(Diag::new(Span { start: end.saturating_sub(1), end }, "检查走到这里就结束了，还没有给出结论").hint("在最后写上结论，比如 Finding::pass()（没发现问题）"));
+            let span = Span { start: end.saturating_sub(1), end };
+            return Err(if c.fix {
+                Diag::new(span, "修复走到这里就结束了，还没有给出结论").hint("在最后写上结论，比如 Outcome::nothing(\"本来就是好的\")（什么都没改）")
+            } else {
+                Diag::new(span, "检查走到这里就结束了，还没有给出结论").hint("在最后写上结论，比如 Finding::pass()（没发现问题）")
+            });
         }
         other => {
             let span = c.body.tail.as_ref().map_or(c.body.span, |e| value_span(e));
-            return Err(Diag::new(span, format!("check 最后要给出一个 Finding，这里是 {other}")).hint("结论用 Finding::pass()、Finding::hit(\"说明\") 或 Finding::skipped(\"说明\") 来写"));
+            return Err(if c.fix {
+                Diag::new(span, format!("fix 最后要给出一个 Outcome，这里是 {other}")).hint(OUTCOMES)
+            } else {
+                Diag::new(span, format!("check 最后要给出一个 Finding，这里是 {other}")).hint("结论用 Finding::pass()、Finding::hit(\"说明\") 或 Finding::skipped(\"说明\") 来写")
+            });
         }
     }
     let locals = cx.finish()?;
@@ -232,7 +262,7 @@ fn signatures(cx: &Cx, file: &Source, check: Option<&ast::Check>) -> R<Vec<Sig>>
     for f in file.funcs {
         let name = &f.name.name;
         if let Some(c) = check.filter(|c| c.name.name == *name) {
-            return Err(Diag::new(f.name.span, format!("函数不能和{}同名：`{name}`", if c.probe { "探针" } else { "检查" })).hint("给函数换一个名字"));
+            return Err(Diag::new(f.name.span, format!("函数不能和{}同名：`{name}`", kind(c))).hint("给函数换一个名字"));
         }
         if out.iter().any(|s| s.name == *name) {
             return Err(Diag::new(f.name.span, format!("函数 `{name}` 定义了两次")).hint("两个函数不能同名；内容一样的话删掉一个"));
@@ -265,6 +295,7 @@ fn signatures(cx: &Cx, file: &Source, check: Option<&ast::Check>) -> R<Vec<Sig>>
         if !ret.is_data() {
             return Err(Diag::new(f.ret.span, format!("函数交不出 {ret}")).hint(match ret {
                 Ty::Finding => "结论只能由 check 自己下。让函数交出 Bool 或 Option<…>，由 check 决定写哪一个 Finding".to_string(),
+                Ty::Outcome => "结论只能由 fix 自己下。让函数交出 Bool 或 Option<…>，由 fix 决定写哪一个 Outcome".to_string(),
                 Ty::Unit => "函数碰不了系统，什么都不交出来就等于什么都没做。写明它交出什么，比如 -> Bool".to_string(),
                 _ if ret.has_array() => "函数交不出数组。要几个值就交一个元组：-> (Str, Str)".to_string(),
                 _ => format!("交出来的{DATA}"),
@@ -743,6 +774,7 @@ fn contract(clauses: &[ast::Clause]) -> ir::Contract {
                 let list = if matches!(clause.kind, ClauseKind::Reads(_)) { &mut out.reads } else { &mut out.stats };
                 list.extend(paths.iter().map(|p| ir::Grant { path: p.value.clone(), at: at(p.span) }));
             }
+            ClauseKind::Tightens(paths) => out.tightens.extend(paths.iter().map(|p| ir::Grant { path: p.value.clone(), at: at(p.span) })),
             ClauseKind::Sees(facts) => {
                 for fact in facts {
                     let slot = if fact.name == "ports" { &mut out.ports } else { &mut out.procs };
@@ -781,6 +813,8 @@ struct Cx {
     fuel: u32,
     /// `return` 后面要的类型。
     ret: Ty,
+    /// 要查的是一项修复：只有它里面能动手、能给出修复的结论。
+    fix: bool,
     /// 总表：程序自己定义的函数排在最前面，后面是读进来的各个模块里的。
     sigs: Vec<Sig>,
     /// 现在查的这个文件里看得见的函数：它自己定义的，加上引入的。
@@ -908,6 +942,7 @@ fn unreachable(span: Span) -> Diag {
 fn dropped(span: Span, ty: &Ty) -> Diag {
     let hint = match ty {
         Ty::Finding => "要用它结束检查，就写 return …;",
+        Ty::Outcome => "要用它结束修复，就写 return …;",
         Ty::Result(..) => "这一步可能失败，结果必须处理：let Ok(x) = … else { … };",
         Ty::Option(_) => "这个值可能没有，要处理：let Some(x) = … else { … };",
         _ => "用不上就删掉这一句；要用就用 let 接住",
@@ -926,7 +961,7 @@ fn pat_mismatch(span: Span, ty: &Ty, what: &str) -> Diag {
         Ty::Result(..) => d.hint("Result 的模式是 Ok(x) 和 Err(e)"),
         Ty::Tuple(items) => d.hint(format!("元组的模式要把 {} 个成员都写出来，用不上的写 `_`", items.len())),
         Ty::Array(..) => d.hint("数组不能用模式拆开。用变量名接住，再按下标取：parts[0]"),
-        Ty::Finding | Ty::Listener | Ty::Proc | Ty::Seq(_) => d.hint("这种值拆不开，只能用变量名或 `_` 接住"),
+        Ty::Finding | Ty::Outcome | Ty::Listener | Ty::Proc | Ty::Seq(_) => d.hint("这种值拆不开，只能用变量名或 `_` 接住"),
         _ => d,
     }
 }
@@ -957,24 +992,52 @@ impl Cx {
         }
     }
 
+    /// 这个函数在这里能不能用：动手的和修复的结论只有修复里能用，检查的结论修复里不能用。
+    fn usable(&self, f: Func, span: Span) -> R<()> {
+        if f.fix_only() && !self.fix {
+            let hint = if f.acts() {
+                "检查是只读的，探针和函数什么都不碰。要改东西，另写一项修复：fix 名字() -> Outcome tightens \"/路径\" budget steps N total { … }"
+            } else {
+                "Outcome 是修复（fix）的结论。检查的结论是 Finding::pass()、Finding::hit(\"说明\")、Finding::skipped(\"说明\")"
+            };
+            return Err(Diag::new(span, format!("只有修复里能用 `{}`", f.name())).hint(hint));
+        }
+        if self.fix && f.concludes() && !f.fix_only() {
+            return Err(Diag::new(span, format!("修复里不能用 `{}`", f.name())).hint(format!("Finding 是检查的结论。{OUTCOMES}")));
+        }
+        Ok(())
+    }
+
+    /// 这里能调用的函数，列给人看。
+    fn callable(&self) -> String {
+        if self.fix {
+            format!("{}；修复里另有：{}", callable(), stdlib::fix_functions().join("、"))
+        } else {
+            callable()
+        }
+    }
+
     fn no_such_fn(&self, callee: &[ast::Ident], span: Span) -> Diag {
         let name = join(callee);
+        let who = if self.fix { "修复" } else { "检查" };
         let [single] = callee else {
             let space = callee.first().map_or("", |s| s.name.as_str());
             let last = callee.last().map_or("", |s| s.name.as_str());
             let why = match (space, last) {
-                ("net" | "http" | "https" | "tcp" | "udp" | "socket" | "dns" | "url" | "curl" | "web", _) => "：检查不能联网",
-                ("cmd" | "exec" | "process" | "os" | "shell" | "sh" | "command" | "sys" | "proc" | "system", _) => "：检查不能执行命令",
-                ("env", _) => "：检查看不到环境变量",
-                ("fs" | "file" | "io", "write" | "append" | "remove" | "delete" | "create" | "rename" | "chmod" | "chown" | "mkdir" | "truncate" | "copy") => "：检查不能改动任何文件",
-                _ => "",
+                ("net" | "http" | "https" | "tcp" | "udp" | "socket" | "dns" | "url" | "curl" | "web", _) => format!("：{who}不能联网"),
+                ("cmd" | "exec" | "process" | "os" | "shell" | "sh" | "command" | "sys" | "proc" | "system", _) => format!("：{who}不能执行命令"),
+                ("env", _) => format!("：{who}看不到环境变量"),
+                ("fs" | "file" | "io", "write" | "append" | "remove" | "delete" | "create" | "rename" | "chmod" | "chown" | "mkdir" | "truncate" | "copy") if self.fix => "：修复能做的动作只有 fs::tighten（去掉一个文件的“其他用户可写”）".to_string(),
+                ("fs" | "file" | "io", "write" | "append" | "remove" | "delete" | "create" | "rename" | "chmod" | "chown" | "mkdir" | "truncate" | "copy") => "：检查不能改动任何文件".to_string(),
+                _ => String::new(),
             };
             if let ([module, func], true) = (callee, self.modules.iter().any(|m| m == space)) {
                 return Diag::new(span, format!("`{}` 是模块：它的函数要先引入，再直接用名字调用", module.name)).hint(format!("在文件的最前面写 use {}::{{{}}}; 调用的地方写 {}(…)", module.name, func.name, func.name));
             }
-            let same_space: Vec<&str> = stdlib::functions().into_iter().filter(|f| f.split("::").next() == Some(space)).collect();
+            let all = stdlib::functions().into_iter().chain(if self.fix { stdlib::fix_functions() } else { Vec::new() });
+            let same_space: Vec<&str> = all.filter(|f| f.split("::").next() == Some(space)).collect();
             let d = Diag::new(span, format!("标准库里没有 `{name}`{why}"));
-            return if why.is_empty() && !same_space.is_empty() { d.hint(format!("{space} 里有：{}", same_space.join("、"))) } else { d.hint(callable()) };
+            return if why.is_empty() && !same_space.is_empty() { d.hint(format!("{space} 里有：{}", same_space.join("、"))) } else { d.hint(self.callable()) };
         };
         if self.lookup(&single.name).is_some() {
             return Diag::new(span, format!("`{name}` 是变量，不能当函数调用"));
@@ -983,7 +1046,7 @@ impl Cx {
         if let Some(module) = self.sigs.iter().find(|s| s.name == name).and_then(|s| s.module.as_deref()) {
             return Diag::new(span, format!("没有 `{name}` 这个函数")).hint(format!("模块 {module} 里有一个 `{name}`，这个文件没有引入它。在文件的最前面写 use {module}::{{{name}}};"));
         }
-        Diag::new(span, format!("没有 `{name}` 这个函数")).hint(format!("要自己定义的话写在 check 的外面：fn {name}(…) -> 类型 {{ … }}。标准库里{}", callable()))
+        Diag::new(span, format!("没有 `{name}` 这个函数")).hint(format!("要自己定义的话写在 check 的外面：fn {name}(…) -> 类型 {{ … }}。标准库里{}", self.callable()))
     }
 
     /// 一个函数：参数是最前面的几个变量，最后给出一份数据。
@@ -1093,6 +1156,7 @@ impl Cx {
                     "Bool" => (|_| Ty::Bool, 0),
                     "Str" => (|_| Ty::Str, 0),
                     "Finding" => (|_| Ty::Finding, 0),
+                    "Outcome" => (|_| Ty::Outcome, 0),
                     "FsError" => (|_| Ty::FsError, 0),
                     "Listener" => (|_| Ty::Listener, 0),
                     "Proc" => (|_| Ty::Proc, 0),
@@ -1289,6 +1353,7 @@ impl Cx {
                     self.invoke(seen, args, e.span, span_of(callee, e.span))?
                 } else {
                     let Some(f) = stdlib::function(&join(callee)) else { return Err(self.no_such_fn(callee, span_of(callee, e.span))) };
+                    self.usable(f, span_of(callee, e.span))?;
                     (f.ret(None), ir::ExprKind::Call(f, self.args(f, args, e.span)?))
                 }
             }
@@ -1382,7 +1447,11 @@ impl Cx {
                     None => {
                         if !matches!(then_ir.ty, Ty::Unit | Ty::Never) {
                             let span = then.tail.as_ref().map_or(then.span, |t| value_span(t));
-                            let hint = if then_ir.ty == Ty::Finding { "要用它结束检查，就写 return …;；否则补上 else { … }" } else { "补上 else { … }，让两边都有值；用不上这个值就删掉它" };
+                            let hint = if then_ir.ty == Ty::Finding {
+                                "要用它结束检查，就写 return …;；否则补上 else { … }"
+                            } else if then_ir.ty == Ty::Outcome {
+                                "要用它结束修复，就写 return …;；否则补上 else { … }"
+                            } else { "补上 else { … }，让两边都有值；用不上这个值就删掉它" };
                             return Err(Diag::new(span, format!("这个 if 没有 else，可是它里面留下了一个 {}", then_ir.ty)).hint(hint));
                         }
                         (Ty::Unit, ir::ExprKind::If(Box::new(cond_ir), then_ir, None))
@@ -1435,6 +1504,8 @@ impl Cx {
                 let Some(value) = value else { 
                     return Err(if self.ret == Ty::Finding {
                         Diag::new(e.span, "return 后面要写结论").hint("比如 return Finding::pass();")
+                    } else if self.ret == Ty::Outcome {
+                        Diag::new(e.span, "return 后面要写结论").hint("比如 return Outcome::nothing(\"不用改\");")
                     } else {
                         Diag::new(e.span, format!("return 后面要写一个 {}", self.ret))
                     });

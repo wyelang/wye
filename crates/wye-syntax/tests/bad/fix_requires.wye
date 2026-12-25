@@ -1,0 +1,9 @@
+// 期望 4:5 fix 的契约里没有 `requires`
+fix t() -> Outcome
+    tightens "/etc/a"
+    requires 1 > 0
+    budget steps 200
+    total
+{
+    Outcome::nothing("不用改")
+}

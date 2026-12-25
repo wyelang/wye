@@ -1,0 +1,9 @@
+// 期望 7:5 修复能做的动作只有 fs::tighten
+fix t() -> Outcome
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    fs::write("/etc/a", "x");
+    Outcome::done("改了")
+}

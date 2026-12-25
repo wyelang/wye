@@ -1,0 +1,12 @@
+// 期望 10:1 一个文件只写一项修复
+fix t() -> Outcome
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    Outcome::nothing("不用改")
+}
+
+fix u() -> Outcome tightens "/etc/b" budget steps 10 total {
+    Outcome::nothing("不用改")
+}

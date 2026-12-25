@@ -7,9 +7,9 @@ use wye_core::ir::{BinOp, Block, Expr, ExprKind, Iter, LocalId, Pat, Program, St
 use wye_core::rules::MAX_ARRAY;
 use wye_core::stdlib::{Field, Func, Variant};
 
-use crate::system::{FsFail, Listener, Proc, System};
+use crate::system::{Change, FsFail, Hands, Listener, Proc, System};
 use crate::value::{Seq, Text, Value};
-use crate::{Datum, Finding, Ran, Stop};
+use crate::{Datum, Finding, Fixed, Outcome, Ran, Stop};
 
 /// 不往下走了：离开循环、给出结论，或者停下。
 enum Exit<'p> {
@@ -26,9 +26,24 @@ fn broken<'p, T>(what: &'static str) -> R<'p, T> {
     Err(Exit::Stop(Stop::Broken(what)))
 }
 
+/// 解释器手里的系统。执行检查和探针时只能看；执行修复时另外能动手。
+enum Sys<'s> {
+    Look(&'s dyn System),
+    Act(&'s mut dyn Hands),
+}
+
+impl Sys<'_> {
+    fn look(&self) -> &dyn System {
+        match self {
+            Sys::Look(system) => *system,
+            Sys::Act(hands) => hands.look(),
+        }
+    }
+}
+
 struct Vm<'p, 's> {
     program: &'p Program,
-    system: &'s dyn System,
+    system: Sys<'s>,
     locals: Vec<Option<Value<'p>>>,
     steps: u64,
     max_steps: u64,
@@ -46,10 +61,18 @@ struct Vm<'p, 's> {
     /// 现在在第几个函数里（程序体算排在所有函数后面的那一个）。只能调用排在前面的：
     /// 几丁核对过，这里再看一眼，所以就算几丁有错，也不会一层层调用到栈用光。
     unit: usize,
+    /// 这一次执行里做了的改动，按先后。修复没有给出“改了”就照着它倒着改回去。
+    journal: Vec<Change>,
+    /// 契约里的第几个动作已经做过了。每个最多做一次：几丁核对过，这里再看一眼。
+    acted: Vec<bool>,
 }
 
 pub fn run<'p>(program: &'p Program, system: &dyn System) -> Ran<'p> {
-    let mut vm = Vm::new(program, system);
+    // 修复不当检查跑：这里没有手，跑了也改不了，干脆不跑。
+    if program.is_fix() {
+        return Ran { outcome: Err(Stop::Unavailable("这是一项修复：它会改东西，只有专门执行修复的入口才执行它".into())), steps: 0, bytes: 0 };
+    }
+    let mut vm = Vm::new(program, Sys::Look(system));
     let outcome = match vm.body() {
         Ok(Value::Finding(f)) => Ok(f),
         Err(s) => Err(s),
@@ -58,9 +81,35 @@ pub fn run<'p>(program: &'p Program, system: &dyn System) -> Ran<'p> {
     Ran { outcome, steps: vm.steps, bytes: vm.bytes }
 }
 
+/// 执行一项修复。只有给出“改了”，改动才留下；给出别的结论、或者中途停下，已经做的都倒着改回去。
+pub fn fix<'p>(program: &'p Program, hands: &mut dyn Hands) -> Fixed<'p> {
+    if !program.is_fix() {
+        return Fixed { outcome: Err(Stop::Broken("不是修复")), steps: 0, bytes: 0, kept: Vec::new(), undone: 0, stuck: Vec::new() };
+    }
+    let (outcome, steps, bytes, journal) = {
+        let mut vm = Vm::new(program, Sys::Act(&mut *hands));
+        let outcome = match vm.body() {
+            Ok(Value::Outcome(o)) => Ok(o),
+            Err(s) => Err(s),
+            Ok(_) => Err(Stop::Broken("没有给出结论")),
+        };
+        (outcome, vm.steps, vm.bytes, std::mem::take(&mut vm.journal))
+    };
+    if let Ok(Outcome::Done(_)) = outcome {
+        return Fixed { outcome, steps, bytes, kept: journal, undone: 0, stuck: Vec::new() };
+    }
+    let stuck = undo(hands, &journal);
+    Fixed { outcome, steps, bytes, kept: Vec::new(), undone: journal.len() - stuck.len(), stuck }
+}
+
+/// 把改动改回去，后做的先改回去。交回来的是没能改回去的，和为什么。
+pub fn undo(hands: &mut dyn Hands, changes: &[Change]) -> Vec<(Change, String)> {
+    changes.iter().rev().filter_map(|c| hands.restore(c).err().map(|why| (c.clone(), why))).collect()
+}
+
 /// 拿这几段文字调用一个探针。
 pub fn call(program: &Program, inputs: &[&str], system: &dyn System) -> (Result<Datum, Stop>, u64) {
-    let mut vm = Vm::new(program, system);
+    let mut vm = Vm::new(program, Sys::Look(system));
     if !program.is_probe() || inputs.len() != program.params.len() {
         return (Err(Stop::Broken("不是探针，或者给的文字的段数不对")), 0);
     }
@@ -84,12 +133,12 @@ fn datum(v: &Value) -> Option<Datum> {
         Value::Result(Ok(x)) => Datum::Ok(Box::new(datum(x)?)),
         Value::Result(Err(x)) => Datum::Err(Box::new(datum(x)?)),
         Value::Tuple(items) => Datum::Tuple(items.iter().map(datum).collect::<Option<_>>()?),
-        Value::Unit | Value::Finding(_) | Value::FsError(_) | Value::Listener(..) | Value::Proc(..) | Value::Seq(_) | Value::Array(_) => return None,
+        Value::Unit | Value::Finding(_) | Value::Outcome(_) | Value::FsError(_) | Value::Listener(..) | Value::Proc(..) | Value::Seq(_) | Value::Array(_) => return None,
     })
 }
 
 impl<'p, 's> Vm<'p, 's> {
-    fn new(program: &'p Program, system: &'s dyn System) -> Self {
+    fn new(program: &'p Program, system: Sys<'s>) -> Self {
         let c = &program.contract;
         Vm {
             program,
@@ -104,6 +153,8 @@ impl<'p, 's> Vm<'p, 's> {
             procs: None,
             starts: program.starts().unwrap_or_default(),
             unit: program.funcs.len(),
+            journal: Vec::new(),
+            acted: vec![false; c.tightens.len()],
         }
     }
 
@@ -330,6 +381,9 @@ impl<'p> Vm<'p, '_> {
                     // `Finding` 装的是程序里的文字（`&'p str`），读进来的内容在类型上就放不进去。
                     (Func::FindingHit, Some(ExprKind::Str(s))) => Value::Finding(Finding::Hit(s)),
                     (Func::FindingSkipped, Some(ExprKind::Str(s))) => Value::Finding(Finding::Skipped(s)),
+                    (Func::OutcomeDone, Some(ExprKind::Str(s))) => Value::Outcome(Outcome::Done(s)),
+                    (Func::OutcomeNothing, Some(ExprKind::Str(s))) => Value::Outcome(Outcome::Nothing(s)),
+                    (Func::OutcomeFailed, Some(ExprKind::Str(s))) => Value::Outcome(Outcome::Failed(s)),
                     _ => self.call(*f, vals)?,
                 }
             }
@@ -484,15 +538,16 @@ impl<'p> Vm<'p, '_> {
             (Func::FsReadDir, Some(Value::Str(path)), Some(Value::Int(max))) => self.read_dir(path.as_str(), max)?,
             (Func::FsExists, Some(Value::Str(path)), None) => {
                 self.allowed(path.as_str(), true)?;
-                Value::Bool(self.system.exists(path.as_str()).map_err(unavailable)?)
+                Value::Bool(self.system.look().exists(path.as_str()).map_err(unavailable)?)
             }
             (Func::FsMode, Some(Value::Str(path)), None) => {
                 self.allowed(path.as_str(), true)?;
-                Value::Result(match self.system.mode(path.as_str()) {
+                Value::Result(match self.system.look().mode(path.as_str()) {
                     Ok(mode) => Ok(Rc::new(Value::Int(i64::from(mode & 0o7777)))),
                     Err(e) => Err(Rc::new(Value::FsError(e))),
                 })
             }
+            (Func::FsTighten, Some(Value::Str(path)), None) => self.tighten(path.as_str())?,
             (Func::HostListeners, None, None) => Value::Seq(Seq::Listeners(self.listeners()?)),
             (Func::HostProcs, None, None) => Value::Seq(Seq::Procs(self.procs()?)),
             (Func::FindingPass, None, None) => Value::Finding(Finding::Pass),
@@ -546,6 +601,24 @@ impl<'p> Vm<'p, '_> {
         }
     }
 
+    /// 动手。几丁核对过：路径在契约里，这个动作整个程序里只有一处、不在循环里。出门之前再看一眼。
+    fn tighten(&mut self, path: &str) -> R<'p, Value<'p>> {
+        let Some(i) = self.program.contract.tightens.iter().position(|g| g.path == path) else { return broken("要改的路径不在契约里") };
+        if std::mem::replace(&mut self.acted[i], true) {
+            return broken("同一个动作做了两次");
+        }
+        let Sys::Act(hands) = &mut self.system else { return Err(Exit::Stop(Stop::Unavailable("这里只能看，不能改".into()))) };
+        Ok(Value::Result(match hands.tighten(path) {
+            Ok(Some(change)) => {
+                // 先记下来再往下走：后面不管怎么停下，都照着它改回去。
+                self.journal.push(change);
+                Ok(Rc::new(Value::Bool(true)))
+            }
+            Ok(None) => Ok(Rc::new(Value::Bool(false))),
+            Err(e) => Err(Rc::new(Value::FsError(e))),
+        }))
+    }
+
     /// 要读最多 `max` 字节、碰最多 `files` 个文件：额度够不够，先看好再去读。不会读完了才发现付不起。
     fn book(&mut self, path: &str, max: i64, files: u64) -> R<'p, u64> {
         self.allowed(path, false)?;
@@ -562,7 +635,7 @@ impl<'p> Vm<'p, '_> {
 
     fn read_dir(&mut self, path: &str, max: i64) -> R<'p, Value<'p>> {
         let max = self.book(path, max, MAX_FILES)?;
-        let all = match self.system.read_dir(path, max, MAX_FILES as usize) {
+        let all = match self.system.look().read_dir(path, max, MAX_FILES as usize) {
             Ok(all) => all,
             Err(e) => return Ok(Value::Result(Err(Rc::new(Value::FsError(e))))),
         };
@@ -594,7 +667,7 @@ impl<'p> Vm<'p, '_> {
 
     fn read(&mut self, path: &str, max: i64) -> R<'p, Value<'p>> {
         let max = self.book(path, max, 0)?;
-        Ok(Value::Result(match self.system.read(path, max) {
+        Ok(Value::Result(match self.system.look().read(path, max) {
             Ok(raw) if raw.len() as u64 <= max => {
                 self.bytes += raw.len() as u64;
                 self.scan(raw.len())?;
@@ -609,7 +682,7 @@ impl<'p> Vm<'p, '_> {
         if let Some(all) = &self.listeners {
             return Ok(all.clone());
         }
-        let mut all = self.system.listeners().map_err(unavailable)?;
+        let mut all = self.system.look().listeners().map_err(unavailable)?;
         // 节点自己的诱捕端口不给程序看：不然每项检查都会把它们报成问题。
         all.retain(|l| !l.decoy);
         too_long("监听端口表", all.len(), MAX_LISTENERS)?;
@@ -621,7 +694,7 @@ impl<'p> Vm<'p, '_> {
         if let Some(all) = &self.procs {
             return Ok(all.clone());
         }
-        let mut all = self.system.procs().map_err(unavailable)?;
+        let mut all = self.system.look().procs().map_err(unavailable)?;
         too_long("进程表", all.len(), MAX_PROCS)?;
         if all.iter().any(|p| i64::from(p.pid) > MAX_PID) {
             return Err(Exit::Stop(Stop::Unavailable("节点给的进程表不对：进程号超出了范围".into())));
@@ -732,6 +805,52 @@ mod tests {
         assert_eq!(go(&text(", bytes 32")), (Ok("Pass".into()), 12));
         assert_eq!(go(&text(", bytes 31")), (Err(Stop::OutOfBytes), 0));
         assert_eq!(go(&text("")), (Err(Stop::OutOfBytes), 0));
+    }
+
+    /// 几丁核对过：动的都在契约里、每个动作只有一处、不在循环里。没有经过几丁的修复，解释器自己再拦一遍，
+    /// 拦住的时候已经做的改回去。
+    #[test]
+    fn a_fix_that_was_never_checked_still_cannot_do_more() {
+        let fix_it = |text: &str, system: &str| {
+            let program = wye_types::check_source(text).unwrap();
+            let mut hands = Sandbox::parse(system).unwrap();
+            let fixed = fix(&program, &mut hands);
+            (fixed.outcome.map(|o| format!("{o:?}")), fixed.kept.len(), fixed.undone, hands)
+        };
+        let head = |contract: &str| format!("fix t() -> Outcome {contract} budget steps 10000 total");
+        let both = "mode /etc/a 0666\nmode /etc/b 0666\n";
+        // 动契约里没写的文件：不动。
+        for contract in ["", "tightens \"/etc/a\"", "stats \"/etc/b\" tightens \"/etc/a\"", "tightens \"/etc/b/\"", "reads \"/etc/\" tightens \"/etc/a\""] {
+            let Ok(_) = wye_types::check_source(&format!("{} {{ Outcome::nothing(\"n\") }}", head(contract))) else { continue };
+            let (outcome, kept, undone, hands) = fix_it(&format!("{} {{ match fs::tighten(\"/etc/b\") {{ _ => Outcome::done(\"d\") }} }}", head(contract)), both);
+            assert_eq!((outcome, kept, undone), (Err(Stop::Broken("要改的路径不在契约里")), 0, 0), "{contract}");
+            assert_eq!(hands.mode("/etc/b"), Ok(0o666), "{contract}");
+        }
+        // 同一个动作写了两处：第二次不做，第一次的改回去。
+        let twice = format!("{} {{ match fs::tighten(\"/etc/a\") {{ _ => {{}} }} match fs::tighten(\"/etc/a\") {{ _ => Outcome::done(\"d\") }} }}", head("tightens \"/etc/a\""));
+        let (outcome, kept, undone, hands) = fix_it(&twice, both);
+        assert_eq!((outcome, kept, undone), (Err(Stop::Broken("同一个动作做了两次")), 0, 1));
+        assert_eq!(hands.mode("/etc/a"), Ok(0o666));
+        // 写在循环里：转到第二圈就停，第一圈做的改回去。文件本来就是好的也一样——算的是动作，不是改动。
+        let looped = format!("{} {{ for _ in 0..3 {{ match fs::tighten(\"/etc/a\") {{ _ => {{}} }} }} Outcome::done(\"d\") }}", head("tightens \"/etc/a\""));
+        for (system, undone) in [(both, 1), ("mode /etc/a 0644\n", 0)] {
+            let (outcome, kept, got, hands) = fix_it(&looped, system);
+            assert_eq!((outcome, kept, got), (Err(Stop::Broken("同一个动作做了两次")), 0, undone), "{system}");
+            assert_eq!(hands.files, Sandbox::parse(system).unwrap().files);
+        }
+        // 步数用完：也改回去。
+        let slow = "fix t() -> Outcome tightens \"/etc/a\" budget steps 500 total { match fs::tighten(\"/etc/a\") { _ => {} } for _ in 0..9000000000000000000 { } Outcome::done(\"d\") }";
+        let (outcome, kept, undone, hands) = fix_it(slow, both);
+        assert_eq!((outcome, kept, undone, hands.mode("/etc/a")), (Err(Stop::OutOfSteps), 0, 1, Ok(0o666)));
+        // 老老实实的一次：留下。
+        let (outcome, kept, undone, hands) = fix_it(&format!("{} {{ match fs::tighten(\"/etc/a\") {{ _ => Outcome::done(\"d\") }} }}", head("tightens \"/etc/a\"")), both);
+        assert_eq!((outcome, kept, undone, hands.mode("/etc/a"), hands.mode("/etc/b")), (Ok("Done(\"d\")".into()), 1, 0, Ok(0o664), Ok(0o666)));
+        // 执行检查的入口不执行修复，执行修复的入口不执行检查。
+        let program = wye_types::check_source(&format!("{} {{ match fs::tighten(\"/etc/a\") {{ _ => Outcome::done(\"d\") }} }}", head("tightens \"/etc/a\""))).unwrap();
+        let system = Sandbox::parse(both).unwrap();
+        let ran = run(&program, &system);
+        assert!(matches!(ran.outcome, Err(Stop::Unavailable(_))) && ran.steps == 0);
+        assert_eq!(system.mode("/etc/a"), Ok(0o666));
     }
 
     #[test]

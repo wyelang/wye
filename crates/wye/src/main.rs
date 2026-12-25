@@ -28,6 +28,9 @@ Wye（Y 语言）命令行
   只放函数的文件是模块，单独 check 它查语法、类型、权限；带契约的函数（参数上写了 max，或者写了 requires、ensures）
   在这里就单独核对预算，别的函数花多少步，在用到它的程序里算
 
+  文件里写的可以是一项检查（check，只看不改）、一个探针（probe，什么都不碰）或者一项修复（fix，会改东西：
+  能做的动作写在契约的 tightens 里，每一样最多做一次，卡片上列的就是全部）
+
 现在做到语法、类型、权限、预算这四层。通过说明：写法合语法、类型对得上、只调用了标准库里有的函数、
 程序碰的文件和事实来源都写在契约里、结论只有卡片上列出的那几种；
 每个循环都有上界、不会除以零、算术不会溢出，算出来的最坏步数和读进的字节数不超过契约里的预算。
@@ -150,7 +153,13 @@ fn inspect(mode: Mode, sources: &mut Sources, options: &Options) -> Outcome {
             }
         };
         let check = file.check.name.name.clone();
-        let kind = if file.check.probe { "probe" } else { "check" };
+        let kind = if file.check.probe {
+            "probe"
+        } else if file.check.fix {
+            "fix"
+        } else {
+            "check"
+        };
         if mode == Mode::Parse {
             return Ok(Passed { kind, check, line: summary(&file), card: None, worst: None, proofs: 0, tree: options.tree.then(|| dump::file(&file).pretty(100)) });
         }
@@ -204,7 +213,7 @@ fn build(args: &[String]) -> ExitCode {
         // 引入的函数接进程序里再打包：包里没有“模块”，节点看到的和把函数写在这个文件里是一样的。
         let (program, card, bounds) = wye_bounds::check_sources(&mut sources, &beside(input), policy.as_ref()).map_err(|d| d.render_in(&sources))?;
         if program.is_probe() {
-            return Err(format!("{} 是探针，打不成程序包：程序包是下发给节点的，里面只能是 check。探针用 wye rust 写成 Rust，编进程序里", program.name));
+            return Err(format!("{} 是探针，打不成程序包：程序包是下发给节点的，里面只能是 check 或 fix。探针用 wye rust 写成 Rust，编进程序里", program.name));
         }
         let package = wye_core::pack::encode(&program).ok_or(format!("程序太大：打出来的包超过了 {} KB", wye_core::pack::MAX_PACK / 1024))?;
         let admitted = chitin::admit(&package).map_err(|e| format!("前端放行了，几丁却没有。这是检查器的错，不是程序的错，请报告：{e}"))?;
@@ -212,7 +221,7 @@ fn build(args: &[String]) -> ExitCode {
             return Err(format!("前端和几丁算出来的上限不一样（{} 步和 {} 步）。这是检查器的错，请报告", bounds.steps(), admitted.steps()));
         }
         std::fs::write(output, &package).map_err(|e| format!("写不了 {output}：{e}"))?;
-        println!("打包  {input} → {output}（{} 字节）\n  check {}　{}", package.len(), program.name, wye_bounds::line(&card, &bounds));
+        println!("打包  {input} → {output}（{} 字节）\n  {} {}　{}", package.len(), if program.is_fix() { "fix" } else { "check" }, program.name, wye_bounds::line(&card, &bounds));
         Ok(())
     })();
     match done {
@@ -407,6 +416,7 @@ fn summary(file: &File) -> String {
         parts.push(match &clause.kind {
             ClauseKind::Reads(paths) => format!("读 {}", paths.iter().map(|p| p.value.as_str()).collect::<Vec<_>>().join("、")),
             ClauseKind::Stats(paths) => format!("看属性 {}", paths.iter().map(|p| p.value.as_str()).collect::<Vec<_>>().join("、")),
+            ClauseKind::Tightens(paths) => format!("会去掉 {} 的“其他用户可写”", paths.iter().map(|p| p.value.as_str()).collect::<Vec<_>>().join("、")),
             ClauseKind::Sees(facts) => format!("看事实 {}", facts.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join("、")),
             ClauseKind::Budget(items) => items
                 .iter()

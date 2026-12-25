@@ -73,7 +73,7 @@ fn ty(t: &Ty) -> R<String> {
         Ty::Array(item, _) => format!("Vec<{}>", ty(item)?),
         // 探针里的一串值只可能是从文字里切出来的。
         Ty::Seq(item) if **item == Ty::Str => "rt::Pieces<'a>".into(),
-        Ty::Never | Ty::Finding | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Seq(_) => return Err(format!("生成的 Rust 里没有 {t} 这种值")),
+        Ty::Never | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Seq(_) => return Err(format!("生成的 Rust 里没有 {t} 这种值")),
     })
 }
 

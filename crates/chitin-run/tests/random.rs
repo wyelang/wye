@@ -6,11 +6,15 @@
 //! - 算不出来、要靠变量之间的关系的地方，前端找出理由挂在程序上，几丁照着核对。理由不是可信的：
 //!   把它们随便改一改，两边还得说一样的话；改过以后两边都还放行的，照样跑，照样不许超。
 //!
+//! - 造出来的程序八个里有一个是修复（S15）：它在一套摆出来的环境里真的动手。只有给出“改了”才留下改动，
+//!   留下的每一处都是契约里写的文件、只少了“其他用户可写”那一位，拿着凭据改得回去；给出别的结论，环境和动手之前一模一样。
+//!
 //! 程序是照着语法造的源文本，走完整的一条路：解析、类型、权限、预算、打包、几丁、执行。
 //! 想多跑一些：`WYE_RANDOM=200000 cargo test --release -p chitin-run --test random`。
 
 use chitin::Layer;
-use chitin_run::{run_on_this_stack, Finding, Listener, Proc, Sandbox};
+use chitin::Admitted;
+use chitin_run::{fix_on_this_stack, run_on_this_stack, undo, Finding, Listener, Outcome, Proc, Sandbox, Stop, OTHERS_WRITE};
 use wye_core::ir::{Limit, Program, Proof, What};
 use wye_core::pack;
 
@@ -95,6 +99,83 @@ struct Tally {
     /// 实际步数正好等于上界的次数，和离上界最近的比例。
     exact: u32,
     closest: f64,
+    /// 放行的里面是修复的；执行修复的次数；各种结局；留下了改动的、做了又改回去的。
+    fixes: u32,
+    fix_runs: u32,
+    done: u32,
+    nothing: u32,
+    failed: u32,
+    kept: u32,
+    undone: u32,
+}
+
+/// 跑完一次的样子：两种程序都能比。
+#[derive(Debug, PartialEq)]
+struct Went {
+    outcome: Result<String, Stop>,
+    steps: u64,
+    bytes: u64,
+}
+
+/// 跑一遍。检查只看；修复在这套环境的一份抄本上动手，顺便核对它守不守规矩。
+fn go(admitted: &Admitted, system: &Sandbox, rng: &mut Rng, tally: &mut Tally, shown: &dyn Fn() -> String) -> Went {
+    if !admitted.program().is_fix() {
+        let ran = run_on_this_stack(admitted, system);
+        match &ran.outcome {
+            Ok(Finding::Pass) => tally.pass += 1,
+            Ok(Finding::Hit(_)) => tally.hit += 1,
+            Ok(Finding::Skipped(_)) => tally.skipped += 1,
+            Err(_) => {}
+        }
+        return Went { outcome: ran.outcome.map(|f| format!("{f:?}")), steps: ran.steps, bytes: ran.bytes };
+    }
+    // 执行检查的入口不执行它，也就碰不到这套环境。
+    let ran = run_on_this_stack(admitted, system);
+    assert!(matches!(ran.outcome, Err(Stop::Unavailable(_))) && ran.steps == 0, "{}", shown());
+    let mut hands = system.clone();
+    // 有的文件不让改权限。
+    for f in FILES {
+        if rng.chance(20) {
+            hands.frozen.insert(f.into());
+        }
+    }
+    let before = hands.files.clone();
+    let fixed = fix_on_this_stack(admitted, &mut hands);
+    tally.fix_runs += 1;
+    assert!(fixed.stuck.is_empty(), "改不回去：{:?}\n{}", fixed.stuck, shown());
+    let allowed: Vec<&str> = admitted.program().contract.tightens.iter().map(|g| g.path.as_str()).collect();
+    if let Ok(Outcome::Done(_)) = fixed.outcome {
+        tally.done += 1;
+        tally.kept += u32::from(!fixed.kept.is_empty());
+        assert_eq!(fixed.undone, 0, "{}", shown());
+        // 留下的每一处：契约里写的文件，各最多一处，只少了那一位。
+        let mut expect = before.clone();
+        for (n, change) in fixed.kept.iter().enumerate() {
+            assert!(allowed.contains(&change.path.as_str()) && !hands.frozen.contains(&change.path), "{change:?}\n{}", shown());
+            assert!(fixed.kept[..n].iter().all(|c| c.path != change.path), "同一个文件改了两回\n{}", shown());
+            assert!(change.before & OTHERS_WRITE != 0 && change.after == change.before & !OTHERS_WRITE, "{change:?}\n{}", shown());
+            let file = expect.get_mut(&change.path).unwrap();
+            assert_eq!(file.1, change.before, "{}", shown());
+            file.1 = change.after;
+        }
+        // 别的什么都没动：内容一个字节不差，别的文件的权限位也不差。
+        assert_eq!(hands.files, expect, "{}", shown());
+        // 拿着凭据改得回去；凭据写成字再读回来也一样。
+        let tokens: Vec<_> = fixed.kept.iter().map(|c| chitin_run::Change::parse(&c.token()).unwrap()).collect();
+        assert_eq!(tokens, fixed.kept);
+        assert!(undo(&mut hands, &tokens).is_empty(), "{}", shown());
+    } else {
+        match &fixed.outcome {
+            Ok(Outcome::Nothing(_)) => tally.nothing += 1,
+            Ok(Outcome::Failed(_)) => tally.failed += 1,
+            _ => {}
+        }
+        tally.undone += u32::from(fixed.undone > 0);
+        assert!(fixed.kept.is_empty(), "{}", shown());
+    }
+    // 没有给出“改了”的、改回去以后的：和动手之前一模一样。
+    assert_eq!(hands.files, before, "{}", shown());
+    Went { outcome: fixed.outcome.map(|o| format!("{o:?}")), steps: fixed.steps, bytes: fixed.bytes }
 }
 
 /// 上界超过这么多步的不跑：没开优化时一秒大约只有几千万步。
@@ -190,7 +271,7 @@ fn tampered(program: &Program, seed: u64, tally: &mut Tally, text: &str) {
         changed.contract.bytes = Some(Limit { value: worst.bytes, at });
         let admitted = chitin::check_on_this_stack(changed.clone()).unwrap();
         let system = sandbox(&mut rng);
-        let ran = run_on_this_stack(&admitted, &system);
+        let ran = go(&admitted, &system, &mut rng, tally, &shown);
         assert!(ran.outcome.is_ok(), "理由改过以后还放行，跑起来却停了：{:?}，花了 {} 步，上界 {}
 {}
 {system:?}", ran.outcome, ran.steps, worst.steps, shown());
@@ -247,8 +328,13 @@ fn round(seed: u64, tally: &mut Tally) {
     tally.with_relations += u32::from(related);
     tally.with_arrays += u32::from(arrays);
     tally.with_index_proofs += u32::from(program.proofs.iter().any(|p| p.what == What::Index));
-    // 用了数组的是版本 4 的包，没用的还是原来的版本。
-    assert_eq!(package.get(4) == Some(&4), arrays, "{text}");
+    // 修复是版本 5 的包；别的里面，用了数组的是版本 4，没用的还是原来的版本。
+    let fix = program.is_fix();
+    assert_eq!(text.starts_with("fix ") || text.contains(" fix t()"), fix, "{text}");
+    assert_eq!(package.get(4) == Some(&5), fix, "{text}");
+    assert!(fix || (package.get(4) == Some(&4)) == arrays, "{text}");
+    assert!(admitted.program().is_fix() == fix && admitted.program().contract.tightens.len() == program.contract.tightens.len(), "{text}");
+    tally.fixes += u32::from(fix);
     if !program.proofs.is_empty() {
         tampered(&program, seed, tally, &text);
     }
@@ -264,13 +350,10 @@ fn round(seed: u64, tally: &mut Tally) {
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     for _ in 0..3 {
         let system = sandbox(&mut rng);
-        let ran = run_on_this_stack(&admitted, &system);
+        let ran = go(&admitted, &system, &mut rng, tally, &|| text.clone());
         tally.runs += 1;
-        match &ran.outcome {
-            Ok(Finding::Pass) => tally.pass += 1,
-            Ok(Finding::Hit(_)) => tally.hit += 1,
-            Ok(Finding::Skipped(_)) => tally.skipped += 1,
-            Err(stop) => panic!("不该停：{stop:?}，花了 {} 步，上界 {}\n{text}\n{system:?}", ran.steps, worst.steps),
+        if let Err(stop) = &ran.outcome {
+            panic!("不该停：{stop:?}，花了 {} 步，上界 {}\n{text}\n{system:?}", ran.steps, worst.steps);
         }
         assert!(ran.steps <= worst.steps && ran.bytes <= worst.bytes, "{text}");
         tally.exact += u32::from(ran.steps == worst.steps);
@@ -318,8 +401,10 @@ fn moved(seed: u64, tally: &mut [u32; 4]) {
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     for _ in 0..2 {
         let system = sandbox(&mut rng);
-        let (a, b) = (run_on_this_stack(&together, &system), run_on_this_stack(&apart, &system));
-        assert_eq!((&a.outcome, a.steps, a.bytes), (&b.outcome, b.steps, b.bytes), "{}\n{system:?}", shown());
+        // 修复动手的那份环境两边要一样：各用一个从同一处出发的随机数。
+        let (mut one, mut two, mut unused) = (Rng(rng.0), Rng(rng.0), Tally::default());
+        let (a, b) = (go(&together, &system, &mut one, &mut unused, &shown), go(&apart, &system, &mut two, &mut unused, &shown));
+        assert_eq!(a, b, "{}\n{system:?}", shown());
         tally[3] += 1;
     }
 }
@@ -378,6 +463,7 @@ fn front_end_chitin_and_the_real_run_agree() {
     println!("带契约的函数：放行的里面 {} 个有，拒绝的里面 {} 个有", sum(|t| t.with_contracts), sum(|t| t.refused_with_contracts));
     println!("靠关系算出来的：放行的里面 {} 个带着理由（{} 个的契约里写了关系），拒绝的里面 {} 个带着理由（{} 个的契约里写了关系）", sum(|t| t.with_proofs), sum(|t| t.with_relations), sum(|t| t.refused_with_proofs), sum(|t| t.refused_with_relations));
     println!("数组：放行的里面 {} 个用了（{} 个的下标靠理由才过），拒绝的里面 {} 个用了", sum(|t| t.with_arrays), sum(|t| t.with_index_proofs), sum(|t| t.refused_with_arrays));
+    println!("修复：放行的里面 {} 个是；执行 {} 次：改了 {}（{} 次真的留下了改动），不用改 {}，没改成 {}；做了又改回去 {} 次", sum(|t| t.fixes), sum(|t| t.fix_runs), sum(|t| t.done), sum(|t| t.kept), sum(|t| t.nothing), sum(|t| t.failed), sum(|t| t.undone));
     println!("把理由改坏 {} 回：两边都拒 {} 回，两边都还放行 {} 回", sum(|t| t.tampered), sum(|t| t.tampered_refused), sum(|t| t.tampered_still_fine));
     println!("放行 {admitted}（其中 {} 个带函数，{} 个太长没跑），拒绝 {refused}，造坏了 {}；执行 {} 次：没发现 {}，命中 {}，查不了 {}；正好花到上界 {} 次，最接近的到了 {:.1}%", sum(|t| t.with_functions), sum(|t| t.too_long), sum(|t| t.discarded), sum(|t| t.runs), sum(|t| t.pass), sum(|t| t.hit), sum(|t| t.skipped), sum(|t| t.exact), closest * 100.0);
     // 造出来的程序不能一边倒，不然等于没测。
@@ -387,5 +473,6 @@ fn front_end_chitin_and_the_real_run_agree() {
     assert!(sum(|t| t.with_proofs) as u64 * 30 > count && sum(|t| t.with_relations) as u64 * 60 > count, "带理由的太少");
     assert!(sum(|t| t.with_arrays) as u64 * 20 > count && sum(|t| t.refused_with_arrays) as u64 * 50 > count && sum(|t| t.with_index_proofs) as u64 * 300 > count, "用数组的太少");
     assert!(sum(|t| t.tampered_refused) > 0 && sum(|t| t.tampered_still_fine) > 0, "改坏的理由没有测到两头");
+    assert!(sum(|t| t.fixes) as u64 * 40 > count && sum(|t| t.kept) > 0 && sum(|t| t.nothing) > 0 && sum(|t| t.failed) > 0 && sum(|t| t.undone) > 0, "修复没有测到各种结局");
     assert!(sum(|t| t.pass) > 0 && sum(|t| t.hit) > 0 && sum(|t| t.skipped) > 0 && sum(|t| t.exact) > 0);
 }

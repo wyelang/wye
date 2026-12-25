@@ -1,0 +1,8 @@
+// 期望 2:8 fix 要写明返回类型
+fix t()
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    Outcome::nothing("不用改")
+}

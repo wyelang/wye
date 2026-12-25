@@ -26,16 +26,27 @@ pub fn check_on_this_stack(program: &Program) -> R<Card> {
     if program.is_probe() {
         return pure(program).map(|()| Card::new(program, Vec::new()));
     }
-    shape(contract)?;
-    let mut seen = Seen { read: vec![false; contract.reads.len()], read_as_stat: vec![false; contract.reads.len()], stat: vec![false; contract.stats.len()], ports: false, procs: false, outcomes: Vec::new() };
+    // 动作只有修复能声明，修复至少声明一个：什么都不改的程序是检查。
+    match (program.is_fix(), contract.tightens.first()) {
+        (false, Some(g)) => return Err(Diag::new(span(g.at), "只有修复能声明 `tightens`").hint("检查是只读的。要改东西，另写一项修复：fix 名字() -> Outcome tightens \"/路径\" budget steps N total { … }")),
+        (true, None) => return Err(Diag::new(span(program.at), "修复的契约里没有写要改什么").hint("在契约里加上 tightens \"/路径\"：这项修复会去掉哪个文件的“其他用户可写”。什么都不改的程序写成 check")),
+        _ => {}
+    }
+    shape(contract, program.is_fix())?;
+    let mut seen = Seen { read: vec![false; contract.reads.len()], read_as_stat: vec![false; contract.reads.len()], stat: vec![false; contract.stats.len()], tightened: vec![false; contract.tightens.len()], ports: false, procs: false, outcomes: Vec::new() };
     let mut first: Option<Diag> = None;
-    walk::exprs(program, &mut |e| {
+    // 函数里没有要核对的调用（上面查过了），照原来的先后走一遍；程序体要知道每个调用在不在循环里。
+    let mut one = |e: &Expr, inside: bool| {
         if first.is_none() {
             if let ExprKind::Call(func, args) = &e.kind {
-                first = call(program, *func, args, e.at, &mut seen).err();
+                first = call(program, *func, args, e.at, inside, &mut seen).err();
             }
         }
-    });
+    };
+    for func in &program.funcs {
+        walk::exprs_in(&func.body, &mut |e| one(e, false));
+    }
+    walk::exprs_and_loops(&program.body, &mut one);
     if let Some(diag) = first {
         return Err(diag);
     }
@@ -57,7 +68,8 @@ pub fn functions(funcs: &[wye_core::ir::Function]) -> R<()> {
             if let (None, ExprKind::Call(f, _)) = (&first, &e.kind) {
                 if f.needs().is_some() || f.concludes() {
                     let what = if f.concludes() { "函数里不能下结论" } else { "函数里不能碰系统" };
-                    first = Some(Diag::new(span(e.at), format!("{what}：`{}` 里调用了 {}", func.name, f.name())).hint("函数只算给它的数据。读文件、看端口和进程、下结论都写在 check 里，把读到的内容当参数传给函数"));
+                    let hint = if f.fix_only() { "函数只算给它的数据。动手改东西、下结论都写在 fix 自己里面：人要在一个地方看到全部的动作" } else { "函数只算给它的数据。读文件、看端口和进程、下结论都写在 check 里，把读到的内容当参数传给函数" };
+                    first = Some(Diag::new(span(e.at), format!("{what}：`{}` 里调用了 {}", func.name, f.name())).hint(hint));
                 }
             }
         });
@@ -71,7 +83,7 @@ fn pure(program: &Program) -> R<()> {
     const HINT: &str = "探针只算给它的那几段文字，契约里只写 budget steps 和 total（用了数组的再写 bytes）。要看文件、端口、进程，写成 check";
     let c = &program.contract;
     let bytes = c.bytes.filter(|_| !program.uses_arrays());
-    let grant = c.reads.iter().chain(&c.stats).map(|g| g.at).chain(c.ports).chain(c.procs).chain(bytes.map(|l| l.at)).min_by_key(|at| at.start);
+    let grant = c.reads.iter().chain(&c.stats).chain(&c.tightens).map(|g| g.at).chain(c.ports).chain(c.procs).chain(bytes.map(|l| l.at)).min_by_key(|at| at.start);
     if let Some(at) = grant {
         return Err(Diag::new(span(at), "探针的契约里不能有这一项").hint(HINT));
     }
@@ -93,6 +105,8 @@ struct Seen {
     /// `reads` 里的第几项只被拿去看了属性。
     read_as_stat: Vec<bool>,
     stat: Vec<bool>,
+    /// `tightens` 里的第几项已经有一处调用了。
+    tightened: Vec<bool>,
     ports: bool,
     procs: bool,
     outcomes: Vec<Outcome>,
@@ -107,8 +121,8 @@ fn diag(at: At, problem: Problem) -> Diag {
 }
 
 /// 契约自己要合规矩：路径写法唯一，不多不重。
-fn shape(c: &Contract) -> R<()> {
-    let mut grants: Vec<&Grant> = c.reads.iter().chain(&c.stats).collect();
+fn shape(c: &Contract, fix: bool) -> R<()> {
+    let mut grants: Vec<&Grant> = c.reads.iter().chain(&c.stats).chain(&c.tightens).collect();
     grants.sort_by_key(|g| g.at.start);
     for g in &grants {
         // 只有 reads 里能写整个目录。
@@ -116,7 +130,12 @@ fn shape(c: &Contract) -> R<()> {
         rule(&g.path).map_err(|p| diag(g.at, p))?;
     }
     if let Some(extra) = grants.get(MAX_PATHS) {
-        return Err(Diag::new(span(extra.at), format!("契约里的路径太多：有 {} 个，最多 {MAX_PATHS} 个", grants.len())).hint("一项检查只查一件事。要看的文件多，就拆成几项检查"));
+        return Err(Diag::new(span(extra.at), format!("契约里的路径太多：有 {} 个，最多 {MAX_PATHS} 个", grants.len())).hint(if fix { "一项修复只修一件事。要碰的文件多，就拆成几项修复" } else { "一项检查只查一件事。要看的文件多，就拆成几项检查" }));
+    }
+    for (i, t) in c.tightens.iter().enumerate() {
+        if c.tightens[..i].iter().any(|earlier| earlier.path == t.path) {
+            return Err(Diag::new(span(t.at), format!("tightens 里 \"{}\" 写了两次", t.path)).hint("同一个路径只写一次"));
+        }
     }
     for s in &c.stats {
         if c.reads.iter().any(|r| r.path == s.path) {
@@ -127,7 +146,7 @@ fn shape(c: &Contract) -> R<()> {
 }
 
 /// 一次调用：字面量参数确实是字面量，要的权限契约里确实有。
-fn call(program: &Program, func: Func, args: &[Expr], at: At, seen: &mut Seen) -> R<()> {
+fn call(program: &Program, func: Func, args: &[Expr], at: At, inside: bool, seen: &mut Seen) -> R<()> {
     let c = &program.contract;
     let own = args.get(usize::from(func.method().is_some())..).unwrap_or(&[]);
     for (param, arg) in func.params().iter().zip(own) {
@@ -164,6 +183,20 @@ fn call(program: &Program, func: Func, args: &[Expr], at: At, seen: &mut Seen) -
                 return Err(Diag::new(span(at), format!("契约里没有声明看 \"{path}\"")).hint(undeclared("stats", path, &declared)));
             }
         }
+        Some(Need::Tighten) => {
+            let (path, path_at) = text();
+            rules::path(path).map_err(|p| diag(path_at, p))?;
+            let Some(i) = c.tightens.iter().position(|g| g.path == path) else {
+                return Err(Diag::new(span(path_at), format!("契约里没有声明会改 \"{path}\"")).hint(undeclared("tightens", path, &c.tightens)));
+            };
+            if inside {
+                return Err(Diag::new(span(at), "动作不能写在循环里").hint("一项修复里每个动作最多做一次，卡片上列的就是全部。把 fs::tighten 挪到循环外面；要改几个文件，就每个文件各写一次"));
+            }
+            if seen.tightened[i] {
+                return Err(Diag::new(span(path_at), format!("\"{path}\" 在前面已经有一处 fs::tighten 了")).hint("同一个文件的同一个动作只写一处。先算出要不要改，再在一个地方调用"));
+            }
+            seen.tightened[i] = true;
+        }
         Some(Need::Ports) if c.ports.is_none() => {
             return Err(Diag::new(span(at), "契约里没有声明看监听端口表").hint("在契约里加上 sees ports"));
         }
@@ -176,16 +209,27 @@ fn call(program: &Program, func: Func, args: &[Expr], at: At, seen: &mut Seen) -
     }
     let outcome = match func {
         Func::FindingPass => Outcome { kind: Kind::Pass, message: String::new() },
-        Func::FindingHit | Func::FindingSkipped => {
+        Func::FindingHit | Func::FindingSkipped | Func::OutcomeDone | Func::OutcomeNothing | Func::OutcomeFailed => {
             let (message, at) = text();
             rules::message(message).map_err(|p| diag(at, p))?;
-            Outcome { kind: if func == Func::FindingHit { Kind::Hit } else { Kind::Skipped }, message: message.to_string() }
+            let kind = match func {
+                Func::FindingHit => Kind::Hit,
+                Func::FindingSkipped => Kind::Skipped,
+                Func::OutcomeDone => Kind::Done,
+                Func::OutcomeNothing => Kind::Nothing,
+                _ => Kind::Failed,
+            };
+            Outcome { kind, message: message.to_string() }
         }
         _ => return Ok(()),
     };
     if !seen.outcomes.contains(&outcome) {
         if seen.outcomes.len() == MAX_OUTCOMES {
-            return Err(Diag::new(span(at), format!("这项检查能给出的结论超过了 {MAX_OUTCOMES} 种")).hint("“走到了哪一种结论”是检查唯一能带出节点的信息，所以种数有上限。把几种情况合成一句话，或者拆成几项检查"));
+            return Err(if program.is_fix() {
+                Diag::new(span(at), format!("这项修复能给出的结论超过了 {MAX_OUTCOMES} 种")).hint("“走到了哪一种结论”是修复唯一能带出节点的信息，所以种数有上限。把几种情况合成一句话，或者拆成几项修复")
+            } else {
+                Diag::new(span(at), format!("这项检查能给出的结论超过了 {MAX_OUTCOMES} 种")).hint("“走到了哪一种结论”是检查唯一能带出节点的信息，所以种数有上限。把几种情况合成一句话，或者拆成几项检查")
+            });
         }
         seen.outcomes.push(outcome);
     }
@@ -212,6 +256,8 @@ fn not_literal(program: &Program, func: Func, arg: &Expr) -> Diag {
     };
     if func.needs().is_some() {
         Diag::new(span(arg.at), format!("路径只能直接写成字符串，{got}")).hint(format!("写成 {}。要看哪个文件必须一眼看得出来，而且和契约里写的一字不差；要按情况看不同的文件，就在每个分支里各写一次调用", func.usage()))
+    } else if func.fix_only() {
+        Diag::new(span(arg.at), format!("结论的说明只能直接写成字符串，{got}")).hint(format!("写成 {}。一项修复能说的话在写的时候就定死了，读到的内容不会出现在结论里；要按情况说不同的话，就在每个分支里各写一个结论", func.usage()))
     } else {
         Diag::new(span(arg.at), format!("结论的说明只能直接写成字符串，{got}")).hint(format!("写成 {}。一项检查能说的话在写的时候就定死了，读到的内容不会出现在结论里；要按情况说不同的话，就在每个分支里各写一个结论", func.usage()))
     }
@@ -235,6 +281,11 @@ fn unused(c: &Contract, seen: &Seen) -> R<()> {
     for (i, g) in c.stats.iter().enumerate() {
         if !seen.stat[i] {
             found.push((g.at, Diag::new(span(g.at), format!("契约声明了看 \"{}\" 的属性，程序却没有看它", g.path)).hint(DROP)));
+        }
+    }
+    for (i, g) in c.tightens.iter().enumerate() {
+        if !seen.tightened[i] {
+            found.push((g.at, Diag::new(span(g.at), format!("契约声明了会改 \"{}\"，程序却没有改它", g.path)).hint("删掉这一项。卡片上列的动作，人会以为程序真的会做")));
         }
     }
     if let (Some(at), false) = (c.ports, seen.ports) {

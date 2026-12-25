@@ -1,7 +1,7 @@
 //! 政策：某个场合只允许多宽的契约。
 //!
 //! 语言本身不管“这个文件该不该让人看”，它只保证程序不超出契约。该不该，是用它的那个场合的事：
-//! 比如只让检查看几个目录之下的文件。
+//! 比如只让检查看几个目录之下的文件、只让修复改某个目录之下的文件。
 //!
 //! 政策**只看契约，不看程序**（[`Policy::check`] 的参数里就没有程序）。
 //! 这是权限检查换来的：程序不会超出契约，所以管住契约就管住了程序。
@@ -20,6 +20,8 @@ pub struct Policy {
     pub reads: Vec<String>,
     /// 可以看属性的范围。能读内容的范围自动算在内。
     pub stats: Vec<String>,
+    /// 修复可以改（去掉“其他用户可写”）的范围。不写就是什么都不许改。
+    pub tightens: Vec<String>,
     pub ports: bool,
     pub procs: bool,
     /// 契约里的步数预算最多写到多少。
@@ -64,6 +66,12 @@ impl Policy {
                 return Err(Diag::new(span(g.at), format!("{who}不允许看 \"{}\"", g.path)).hint(hint));
             }
         }
+        for g in &contract.tightens {
+            if !covers(&self.tightens, &g.path) {
+                let hint = if self.tightens.is_empty() { format!("{who}不允许改任何东西") } else { format!("允许改的范围：{}（以 / 结尾的是整个目录）", scope(&self.tightens.iter().collect::<Vec<_>>())) };
+                return Err(Diag::new(span(g.at), format!("{who}不允许改 \"{}\"", g.path)).hint(hint));
+            }
+        }
         if let (Some(at), false) = (contract.ports, self.ports) {
             return Err(Diag::new(span(at), format!("{who}不允许看监听端口表")));
         }
@@ -89,6 +97,7 @@ impl Policy {
     /// name  示例
     /// reads /etc/ /var/log/auth.log
     /// stats /boot/
+    /// tightens /etc/cron.d/
     /// sees  ports procs
     /// steps 1_000_000
     /// bytes 1M
@@ -109,14 +118,18 @@ impl Policy {
                     rules::message(&name).map_err(|p| at(format!("名字不行：{}", p.msg)))?;
                     policy.name = name;
                 }
-                "reads" | "stats" => {
+                "reads" | "stats" | "tightens" => {
                     for scope in rest {
                         let file = scope.strip_suffix('/').unwrap_or(scope);
                         if file.is_empty() {
                             return Err(at("范围不能是整个根目录".to_string()));
                         }
                         rules::path(file).map_err(|p| at(p.msg))?;
-                        let list = if word == "reads" { &mut policy.reads } else { &mut policy.stats };
+                        let list = match word {
+                            "reads" => &mut policy.reads,
+                            "stats" => &mut policy.stats,
+                            _ => &mut policy.tightens,
+                        };
                         if !list.iter().any(|s| s == scope) {
                             list.push(scope.to_string());
                         }
@@ -139,7 +152,7 @@ impl Policy {
                         return Err(at(format!("`{word}` 写了两次")));
                     }
                 }
-                other => return Err(at(format!("不认识 `{other}`。能写的只有 name、reads、stats、sees、steps、bytes"))),
+                other => return Err(at(format!("不认识 `{other}`。能写的只有 name、reads、stats、tightens、sees、steps、bytes"))),
             }
         }
         Ok(policy)
@@ -166,8 +179,8 @@ mod tests {
 
     #[test]
     fn a_policy_file_reads_back() {
-        let p = Policy::parse("# 注释\nname  示例\n\nreads /etc/ /var/log/auth.log   # 行尾注释\nreads /opt/\nstats /boot/\nsees  ports procs\nsteps 1_000_000\nbytes 1M\n").unwrap();
-        assert_eq!(p, Policy { name: "示例".into(), reads: vec!["/etc/".into(), "/var/log/auth.log".into(), "/opt/".into()], stats: vec!["/boot/".into()], ports: true, procs: true, max_steps: Some(1_000_000), max_bytes: Some(1 << 20) });
+        let p = Policy::parse("# 注释\nname  示例\n\nreads /etc/ /var/log/auth.log   # 行尾注释\nreads /opt/\nstats /boot/\ntightens /etc/cron.d/ /etc/crontab\nsees  ports procs\nsteps 1_000_000\nbytes 1M\n").unwrap();
+        assert_eq!(p, Policy { name: "示例".into(), reads: vec!["/etc/".into(), "/var/log/auth.log".into(), "/opt/".into()], stats: vec!["/boot/".into()], tightens: vec!["/etc/cron.d/".into(), "/etc/crontab".into()], ports: true, procs: true, max_steps: Some(1_000_000), max_bytes: Some(1 << 20) });
         // 什么都没写：什么都不允许。
         assert_eq!(Policy::parse("").unwrap(), Policy::default());
         for (bad, why) in [

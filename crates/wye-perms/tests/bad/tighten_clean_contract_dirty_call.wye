@@ -1,0 +1,11 @@
+// 期望 7:23 路径里不能有 `..`
+fix t() -> Outcome
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    match fs::tighten("/etc/a/../shadow") {
+        Ok(_) => Outcome::done("改了"),
+        Err(_) => Outcome::failed("改不了"),
+    }
+}

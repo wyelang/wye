@@ -8,6 +8,10 @@
 //! 预算在这里再拦一遍：照 `wye_core::cost` 那张价目表数步数，到了契约里写的数就停。
 //! 所以几丁算上界的代码万一有错，后果是一项检查报“查不了”，不是失控。
 //!
+//! 修复（会改东西的程序）走另一个入口（[`fix`]），要的是能动手的系统（[`Hands`]）。[`run`] 拿到的系统没有手，
+//! 碰到修复直接不跑。动手之前记下原样；只有程序给出“改了”，改动才留下、交出凭据，
+//! 给出别的结论或者中途停下（步数用完也算），已经做的都倒着改回去。
+//!
 //! 执行中不会崩：算术都用带检查的运算；类型核对过之后不该出现的情况，一律以“查不了”结束。
 
 mod eval;
@@ -20,7 +24,7 @@ use std::fmt;
 
 use chitin::Admitted;
 
-pub use system::{FsFail, Listener, Proc, Sandbox, System};
+pub use system::{Change, FsFail, Hands, Listener, Proc, Sandbox, System, OTHERS_WRITE};
 
 /// 程序给出的结论。说明是写死在程序里的那几句。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +35,17 @@ pub enum Finding<'p> {
     Hit(&'p str),
     /// 程序自己说查不了。
     Skipped(&'p str),
+}
+
+/// 修复给出的结论。说明是写死在程序里的那几句。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome<'p> {
+    /// 改了。只有它会把改动留下。
+    Done(&'p str),
+    /// 不用改。
+    Nothing(&'p str),
+    /// 没改成。
+    Failed(&'p str),
 }
 
 /// 没有走到结论就停下了。对外都是“查不了”。
@@ -76,6 +91,22 @@ pub struct Ran<'p> {
     pub bytes: u64,
 }
 
+/// 执行完一项修复。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fixed<'p> {
+    pub outcome: Result<Outcome<'p>, Stop>,
+    /// 实际花了多少步。
+    pub steps: u64,
+    /// 实际读进了多少字节的文件内容。
+    pub bytes: u64,
+    /// 留下来的改动，按做的先后。只有结论是“改了”才有；拿着它们可以改回去（[`undo`]）。
+    pub kept: Vec<Change>,
+    /// 做了又改回去的有几处。
+    pub undone: usize,
+    /// 该改回去、却没能改回去的，和为什么。正常是空的。
+    pub stuck: Vec<(Change, String)>,
+}
+
 /// 探针给出的一份数据。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Datum {
@@ -99,6 +130,23 @@ pub fn call(program: &Admitted, inputs: &[&str]) -> (Result<Datum, Stop>, u64) {
 /// 就在当前线程的栈上调用。
 pub fn call_on_this_stack(program: &Admitted, inputs: &[&str]) -> (Result<Datum, Stop>, u64) {
     eval::call(program.program(), inputs, &Sandbox::default())
+}
+
+/// 执行一项修复：会真的改 `hands` 那一侧的东西。在自己开的栈上跑。
+///
+/// 什么时候该执行不是这里管的：调用的一方要保证是人看过卡片、点了头的。
+pub fn fix<'p>(program: &'p Admitted, hands: &mut (dyn Hands + Send)) -> Fixed<'p> {
+    chitin::stack::on_own_stack(|| eval::fix(program.program(), hands)).unwrap_or_else(|e| Fixed { outcome: Err(Stop::Env(e)), steps: 0, bytes: 0, kept: Vec::new(), undone: 0, stuck: Vec::new() })
+}
+
+/// 就在当前线程的栈上执行修复。
+pub fn fix_on_this_stack<'p>(program: &'p Admitted, hands: &mut dyn Hands) -> Fixed<'p> {
+    eval::fix(program.program(), hands)
+}
+
+/// 把修复留下的改动改回去，后做的先改回去。交回来的是没能改回去的，和为什么。
+pub fn undo(hands: &mut dyn Hands, changes: &[Change]) -> Vec<(Change, String)> {
+    eval::undo(hands, changes)
 }
 
 /// 执行。在自己开的栈上跑，调用方的栈有多大都不会崩。

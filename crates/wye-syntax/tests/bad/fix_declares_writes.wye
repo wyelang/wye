@@ -1,0 +1,8 @@
+// 期望 3:5 修复不能声明 `writes`
+fix t() -> Outcome
+    writes "/etc/a"
+    budget steps 200
+    total
+{
+    Outcome::nothing("不用改")
+}

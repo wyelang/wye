@@ -1,0 +1,7 @@
+// 期望 2:5 修复的契约里没有写要改什么
+fix t() -> Outcome
+    budget steps 200
+    total
+{
+    Outcome::nothing("不用改")
+}

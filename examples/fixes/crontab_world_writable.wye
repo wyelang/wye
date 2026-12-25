@@ -1,0 +1,27 @@
+// 修复：/etc/crontab 不该让其他用户可写。能写它的人，等于能用 root 的身份执行任何命令。
+//
+// 这是一项修复（fix），不是检查（check）：它会动手。
+// 能做的动作写在契约的 tightens 里：去掉这个文件的“其他用户可写”，别的什么都改不了。
+// 每个动作一次执行里最多做一次；动手之前，执行它的程序记下原样。
+// 只有给出 Outcome::done，改动才留下，同时交出撤回的凭据；给出别的结论，已经做的都改回去。
+fix crontab_world_writable() -> Outcome
+    stats    "/etc/crontab"
+    tightens "/etc/crontab"
+    budget steps 200
+    total
+{
+    let mode = match fs::mode("/etc/crontab") {
+        Ok(mode) => mode,
+        Err(FsError::NotFound) => return Outcome::nothing("没有 /etc/crontab"),
+        Err(_) => return Outcome::failed("看不了 /etc/crontab 的权限"),
+    };
+    // 权限位最后一个八进制数字管其他用户，其中 2 是“可写”。
+    if mode & 0o002 == 0 {
+        return Outcome::nothing("/etc/crontab 本来就不让其他用户写");
+    }
+    match fs::tighten("/etc/crontab") {
+        Ok(true) => Outcome::done("/etc/crontab 不再让其他用户写"),
+        Ok(false) => Outcome::nothing("/etc/crontab 本来就不让其他用户写"),
+        Err(_) => Outcome::failed("改不了 /etc/crontab 的权限"),
+    }
+}

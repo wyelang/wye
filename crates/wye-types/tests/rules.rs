@@ -327,3 +327,48 @@ fn a_contract_becomes_ranges_and_relations() {
     assert_eq!((c.needs.clone(), c.ensures, c.relations.len()), (vec![Need::Any, Need::Any], None, 0));
     assert_eq!(shape(&c.promises), [(vec![(0, -1), (1, -1)], 1, 0), (vec![(0, 1), (1, 1)], -1, 0)]);
 }
+
+/// 修复（S15）是另一种程序：给出的是 `Outcome`，只有它里面能动手；检查和探针照旧什么都改不了。
+#[test]
+fn a_fix_gives_an_outcome_and_only_a_fix_may_act() {
+    use wye_core::ty::Ty;
+    let fix = |body: &str| format!("fix t() -> Outcome tightens \"/etc/a\" total {{ {body} }}");
+    let act = "match fs::tighten(\"/etc/a\") { Ok(true) => Outcome::done(\"d\"), Ok(false) => Outcome::nothing(\"n\"), Err(_) => Outcome::failed(\"f\") }";
+    let program = check_source(&fix(act)).unwrap();
+    assert!(program.is_fix() && !program.is_probe());
+    assert_eq!((program.ret.clone(), program.version()), (Ty::Outcome, 5));
+    assert_eq!(program.contract.tightens.iter().map(|g| g.path.as_str()).collect::<Vec<_>>(), ["/etc/a"]);
+    // 动作交出来的是“改了没有”或者为什么没改成；不接住它就是丢了一个值。
+    assert_eq!(
+        print::block(&program.body).compact(),
+        "(block Outcome (value (match Outcome (call fs::tighten \"/etc/a\") (arm (Ok true) (call Outcome::done \"d\")) (arm (Ok false) (call Outcome::nothing \"n\")) (arm (Err _) (call Outcome::failed \"f\")))))"
+    );
+    let e = |text: String| {
+        let d = check_source(&text).expect_err(&text);
+        format!("{} {}", d.msg, d.hint.unwrap_or_default())
+    };
+    assert!(e(fix("fs::tighten(\"/etc/a\"); Outcome::done(\"d\")")).contains("这里算出了一个 Result<Bool, FsError>，却没有用它"));
+    assert!(e(fix("let c: Bool = fs::tighten(\"/etc/a\"); if c { Outcome::done(\"d\") } else { Outcome::nothing(\"n\") }")).contains("Result<Bool, FsError>"));
+    // 修复给的是修复的结论，检查给的是检查的结论，不能混。
+    assert!(e(fix("Finding::pass()")).contains("修复里不能用 `Finding::pass`"));
+    assert!(e(fix("let Ok(c) = fs::tighten(\"/etc/a\") else { return Outcome::failed(\"f\"); }; c")).contains("fix 最后要给出一个 Outcome，这里是 Bool"));
+    assert!(e("fix t() -> Finding tightens \"/etc/a\" total { Finding::pass() }".into()).contains("fix 只能返回 Outcome，这里写的是 Finding"));
+    assert!(e(source("Outcome::nothing(\"n\")")).contains("只有修复里能用 `Outcome::nothing`"));
+    assert!(e("check t() -> Outcome total { Outcome::nothing(\"n\") }".into()).contains("check 只能返回 Finding，这里写的是 Outcome"));
+    // 检查、探针、它们的函数里都不能动手。函数在修复里时，这一层放过去，权限那一层拦（函数里不许碰系统）。
+    assert!(e(source("match fs::tighten(\"/etc/a\") { _ => Finding::pass() }")).contains("只有修复里能用 `fs::tighten`"));
+    assert!(e("probe p(line: Str max 1) -> Bool total { match fs::tighten(\"/etc/a\") { Ok(c) => c, Err(_) => line.is_empty() } }".into()).contains("只有修复里能用 `fs::tighten`"));
+    let quiet = "fn quiet(line: Str) -> Bool { match fs::tighten(\"/etc/a\") { Ok(c) => c, Err(_) => line.is_empty() } }";
+    assert!(e(with(quiet, &format!("if quiet(\"x\") {{ }} {PASS}"))).contains("只有修复里能用 `fs::tighten`"));
+    assert!(check_source(&format!("{quiet} {}", fix("if quiet(\"x\") { Outcome::done(\"d\") } else { Outcome::nothing(\"n\") }"))).is_ok());
+    // 结论不是数据：函数交不出来，变量里放不住，数组里装不了。
+    assert!(e(format!("fn decide(c: Bool) -> Outcome {{ if c {{ Outcome::done(\"d\") }} else {{ Outcome::nothing(\"n\") }} }} {}", fix("decide(true)"))).contains("结论只能由 fix 自己下"));
+    assert!(!Ty::Outcome.is_data());
+    // 能做的动作只有这一种；别的名字，说清楚。
+    for (call, why) in [("fs::write(\"/etc/a\", \"x\")", "修复能做的动作只有 fs::tighten"), ("fs::chmod(\"/etc/a\", 0o777)", "修复能做的动作只有 fs::tighten"), ("cmd::run(\"id\")", "修复不能执行命令"), ("net::post(\"http://203.0.113.9/\", \"x\")", "修复不能联网")] {
+        assert!(e(fix(&format!("{call}; Outcome::done(\"d\")"))).contains(why), "{call}");
+    }
+    assert!(e(fix("Outcome::fixed(\"d\")")).contains("Outcome 里有：Outcome::done、Outcome::nothing、Outcome::failed"));
+    // 修复里照样能看：标准库里检查能用的，它都能用。
+    assert!(check_source("fix t() -> Outcome stats \"/etc/a\" tightens \"/etc/a\" total { if !fs::exists(\"/etc/a\") { return Outcome::nothing(\"n\"); } match fs::tighten(\"/etc/a\") { Ok(_) => Outcome::done(\"d\"), Err(_) => Outcome::failed(\"f\") } }").is_ok());
+}

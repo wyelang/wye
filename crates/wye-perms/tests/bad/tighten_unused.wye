@@ -1,0 +1,11 @@
+// 期望 3:24 契约声明了会改 "/etc/b"，程序却没有改它
+fix t() -> Outcome
+    tightens "/etc/a", "/etc/b"
+    budget steps 200
+    total
+{
+    match fs::tighten("/etc/a") {
+        Ok(_) => Outcome::done("改了"),
+        Err(_) => Outcome::failed("改不了"),
+    }
+}

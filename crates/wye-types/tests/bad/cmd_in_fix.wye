@@ -1,0 +1,9 @@
+// 期望 7:5 修复不能执行命令
+fix t() -> Outcome
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    cmd::run("chmod o-w /etc/a");
+    Outcome::done("改了")
+}

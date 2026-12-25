@@ -1,0 +1,19 @@
+// 期望 3:11 函数里不能碰系统：`quiet` 里调用了 fs::tighten
+fn quiet(line: Str) -> Bool {
+    match fs::tighten("/etc/a") {
+        Ok(changed) => changed,
+        Err(_) => line.is_empty(),
+    }
+}
+
+fix t() -> Outcome
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    if quiet("x") {
+        Outcome::done("改了")
+    } else {
+        Outcome::nothing("不用改")
+    }
+}

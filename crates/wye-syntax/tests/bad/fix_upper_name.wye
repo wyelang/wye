@@ -1,0 +1,8 @@
+// 期望 2:5 修复的名字 `Tighten` 要用小写字母开头
+fix Tighten() -> Outcome
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    Outcome::nothing("不用改")
+}

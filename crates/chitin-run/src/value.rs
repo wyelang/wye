@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use crate::system::{FsFail, Listener, Proc};
-use crate::Finding;
+use crate::{Finding, Outcome};
 
 /// 一段文字：写在程序里的，或者读进来的（节点给的名字也算）。
 #[derive(Clone)]
@@ -176,6 +176,7 @@ pub enum Value<'p> {
     Bool(bool),
     Str(Text<'p>),
     Finding(Finding<'p>),
+    Outcome(Outcome<'p>),
     FsError(FsFail),
     Listener(Rc<[Listener]>, usize),
     Proc(Rc<[Proc]>, usize),

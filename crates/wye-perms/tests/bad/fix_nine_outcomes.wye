@@ -1,0 +1,24 @@
+// 期望 22:19 这项修复能给出的结论超过了 8 种
+fix t() -> Outcome
+    stats "/etc/a"
+    tightens "/etc/a"
+    budget steps 400
+    total
+{
+    let Ok(mode) = fs::mode("/etc/a") else {
+        return Outcome::failed("第 1 种");
+    };
+    match mode {
+        1 => return Outcome::nothing("第 2 种"),
+        2 => return Outcome::nothing("第 3 种"),
+        3 => return Outcome::nothing("第 4 种"),
+        4 => return Outcome::nothing("第 5 种"),
+        5 => return Outcome::nothing("第 6 种"),
+        6 => return Outcome::nothing("第 7 种"),
+        _ => {}
+    }
+    match fs::tighten("/etc/a") {
+        Ok(_) => Outcome::done("第 8 种"),
+        Err(_) => Outcome::failed("第 9 种"),
+    }
+}

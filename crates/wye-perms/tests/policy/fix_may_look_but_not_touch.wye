@@ -1,0 +1,12 @@
+// 期望 3:14 允许改的范围：/etc/
+fix t() -> Outcome
+    tightens "/var/log/auth.log"
+    budget steps 200
+    total
+{
+    match fs::tighten("/var/log/auth.log") {
+        Ok(true) => Outcome::done("改了"),
+        Ok(false) => Outcome::nothing("不用改"),
+        Err(_) => Outcome::failed("改不了"),
+    }
+}

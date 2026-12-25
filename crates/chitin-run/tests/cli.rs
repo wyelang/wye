@@ -5,7 +5,7 @@ use std::process::Command;
 
 fn chitin(args: &[&str]) -> (i32, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_chitin")).args(args).output().unwrap();
-    let code = out.status.code().filter(|c| (0..=4).contains(c)).unwrap_or(-1);
+    let code = out.status.code().filter(|c| (0..=5).contains(c)).unwrap_or(-1);
     (code, String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
 }
 
@@ -32,6 +32,57 @@ fn verdicts_become_exit_codes() {
         assert_eq!(got, code, "{out}{err}");
         assert!(out.lines().count() == 1 && out.contains(&format!("\"verdict\":\"{word}\"")) && out.contains("\"admitted\":true"), "{out}");
         assert_eq!(chitin(&["run", "--sandbox", &facts, &good]).0, code);
+    }
+}
+
+fn fix_package(name: &str) -> Vec<u8> {
+    let text = std::fs::read_to_string(format!("{}/../../examples/fixes/{name}.wye", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    wye_core::pack::encode(&wye_types::check_source(&text).unwrap()).unwrap()
+}
+
+/// 修复走 `fix`，不走 `run`；在摆出来的环境里执行不碰这台机器。
+#[test]
+fn a_fix_runs_only_under_fix() {
+    let fix = scratch("cli-fix.wyep", &fix_package("crontab_world_writable"));
+    let check = scratch("cli-fix-05.wyep", &package("05_port_listening"));
+    let (code, out, _) = chitin(&["check", &fix]);
+    assert!(code == 0 && out.contains("放行") && out.contains("修复") && out.contains("/etc/crontab"), "{out}");
+    let open = scratch("cli-fix-open.facts", b"mode /etc/crontab 0666\n");
+    // run 不执行修复。
+    let (code, out, err) = chitin(&["run", "--sandbox", &open, &fix]);
+    assert!(code == 2 && out.is_empty() && err.contains("是一项修复，会改东西：run 不执行它，用 chitin fix"), "{out}{err}");
+    // fix 不执行检查。
+    let (code, out, err) = chitin(&["fix", "--sandbox", &open, &check]);
+    assert!(code == 2 && out.is_empty() && err.contains("是一项检查，不是修复"), "{out}{err}");
+    for (facts, code, word, kept) in [
+        ("mode /etc/crontab 0666", 0, "done", "\"kept\":[\"tighten|666|664|0|0|/etc/crontab\"],\"undone\":0,\"stuck\":[]"),
+        ("mode /etc/crontab 0644", 0, "nothing", "\"kept\":[],\"undone\":0,\"stuck\":[]"),
+        ("# 什么都没有", 0, "nothing", "\"kept\":[],\"undone\":0,\"stuck\":[]"),
+        ("mode /etc/crontab 0666\nfrozen /etc/crontab", 3, "failed", "\"kept\":[],\"undone\":0,\"stuck\":[]"),
+    ] {
+        let facts = scratch(&format!("cli-fix-{word}-{}.facts", facts.len()), facts.as_bytes());
+        let (got, out, err) = chitin(&["fix", "--json", "--sandbox", &facts, &fix]);
+        assert_eq!(got, code, "{out}{err}");
+        assert!(out.lines().count() == 1 && out.contains(&format!("\"admitted\":true,\"fix\":\"crontab_world_writable\",\"verdict\":\"{word}\"")) && out.contains(kept), "{out}");
+        assert_eq!(chitin(&["fix", "--sandbox", &facts, &fix]).0, code);
+    }
+    // 给人看的时候印出凭据，一行一份。
+    let (_, out, _) = chitin(&["fix", "--sandbox", &open, &fix]);
+    assert!(out.starts_with("改了：/etc/crontab 不再让其他用户写\n  留下 1 处改动。要改回去，把下面的凭据给 chitin undo：\n    tighten|666|664|0|0|/etc/crontab\n"), "{out}");
+    // 第二个动作做不成：第一个改回去，说一声。
+    let both = scratch("cli-fix-both.wyep", &fix_package("account_files_world_writable"));
+    let half = scratch("cli-fix-half.facts", b"mode /etc/passwd 0666\n");
+    let (code, out, _) = chitin(&["fix", "--sandbox", &half, &both]);
+    assert!(code == 3 && out.contains("没改成：") && out.contains("做了的 1 处改动已经改回去了"), "{out}");
+    assert!(chitin(&["fix", "--json", "--sandbox", &half, &both]).1.contains("\"verdict\":\"failed\"") );
+    // 坏的程序包照样是 4；凭据不像凭据是 2。
+    let mut bytes = fix_package("crontab_world_writable");
+    bytes.pop();
+    let cut = scratch("cli-fix-cut.wyep", &bytes);
+    assert_eq!(chitin(&["fix", "--sandbox", &open, &cut]).0, 4);
+    for args in [&["fix"][..], &["fix", "--sandbox", &open], &["fix", "--sandbox", &open, &fix, &fix], &["undo"], &["undo", "chmod 777 /etc/crontab"], &["undo", "tighten|666|664|0|0|/etc/../etc/crontab"], &["undo", "tighten|664|666|0|0|/etc/crontab"]] {
+        let (code, out, err) = chitin(args);
+        assert!(code == 2 && out.is_empty() && !err.is_empty(), "{args:?}: {code} {out}{err}");
     }
 }
 

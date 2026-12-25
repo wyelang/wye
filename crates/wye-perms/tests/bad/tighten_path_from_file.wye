@@ -1,0 +1,15 @@
+// 期望 11:23 路径只能直接写成字符串，这里是一次调用的结果
+fix t() -> Outcome
+    reads "/etc/list"
+    tightens "/etc/a"
+    budget steps 20_000, bytes 1K
+    total
+{
+    let Ok(text) = fs::read("/etc/list", max: 1K) else {
+        return Outcome::failed("读不了");
+    };
+    match fs::tighten(text.trim()) {
+        Ok(_) => Outcome::done("改了"),
+        Err(_) => Outcome::failed("改不了"),
+    }
+}

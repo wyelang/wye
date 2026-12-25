@@ -1,0 +1,11 @@
+// 期望 3:14 路径 `/etc/cron.d/` 不能以 / 结尾
+fix t() -> Outcome
+    tightens "/etc/cron.d/"
+    budget steps 200
+    total
+{
+    match fs::tighten("/etc/cron.d/") {
+        Ok(_) => Outcome::done("改了"),
+        Err(_) => Outcome::failed("改不了"),
+    }
+}

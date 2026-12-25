@@ -78,11 +78,13 @@ pub struct Param {
     pub max: u64,
 }
 
-/// 一项检查或者一个探针：名字、返回类型、契约、程序体。
+/// 一项检查、一个探针或者一项修复：名字、返回类型、契约、程序体。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Check {
     /// `probe`：给它文字，还你数据。`check` 没有参数，给出结论。
     pub probe: bool,
+    /// `fix`：会动手改东西，给出的是修复的结论。和 `probe` 不会同时是真的。
+    pub fix: bool,
     pub params: Vec<Param>,
     pub name: Ident,
     pub ret: Type,
@@ -103,6 +105,8 @@ pub enum ClauseKind {
     Reads(Vec<StrLit>),
     /// 可以看这些文件在不在、权限位和大小，看不到内容。
     Stats(Vec<StrLit>),
+    /// 会去掉这些文件的“其他用户可写”。只有修复能写。
+    Tightens(Vec<StrLit>),
     /// 可以看节点采集好的事实：`ports`（监听端口）、`procs`（进程）。
     Sees(Vec<Ident>),
     Budget(Vec<BudgetItem>),

@@ -56,7 +56,7 @@ fn every_bad_case_is_rejected_at_the_right_place() {
 fn the_policy_cases_pass_all_four_layers_and_fail_only_the_policy() {
     let policy = Policy::parse(&std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/sample.policy")).unwrap()).unwrap();
     let all = cases("../wye-perms/tests/policy");
-    assert_eq!(all.len(), 9);
+    assert_eq!(all.len(), 11);
     for (name, text) in &all {
         wye_bounds::check_source(text, None).unwrap_or_else(|d| panic!("{name} 应该四层都过：\n{}", d.render(&Source::new(text), name)));
         let refused = wye_bounds::check_source(text, Some(&policy)).unwrap_err();

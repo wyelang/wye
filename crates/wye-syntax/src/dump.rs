@@ -97,13 +97,14 @@ fn func(d: &FnDef) -> S {
 
 fn check(c: &Check) -> S {
     let params = (!c.params.is_empty()).then(|| list("params", c.params.iter().map(|p| list(&p.name.name, [atom(p.max.to_string())]))));
-    list(if c.probe { "probe" } else { "check" }, [atom(&c.name.name)].into_iter().chain(params).chain([list("->", [ty(&c.ret)])]).chain(c.contract.iter().map(clause)).chain([block(&c.body)]))
+    list(if c.probe { "probe" } else if c.fix { "fix" } else { "check" }, [atom(&c.name.name)].into_iter().chain(params).chain([list("->", [ty(&c.ret)])]).chain(c.contract.iter().map(clause)).chain([block(&c.body)]))
 }
 
 fn clause(c: &Clause) -> S {
     match &c.kind {
         ClauseKind::Reads(paths) => list("reads", paths.iter().map(|p| quoted(&p.value))),
         ClauseKind::Stats(paths) => list("stats", paths.iter().map(|p| quoted(&p.value))),
+        ClauseKind::Tightens(paths) => list("tightens", paths.iter().map(|p| quoted(&p.value))),
         ClauseKind::Sees(facts) => list("sees", facts.iter().map(|f| atom(&f.name))),
         ClauseKind::Budget(items) => list(
             "budget",

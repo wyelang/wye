@@ -1,10 +1,13 @@
-//! 真的系统（Linux）。只读，只用标准库。
+//! 真的系统（Linux）。只用标准库。看的那六件事是只读的；动手的只有一件（[`Hands`]）：去掉一个普通文件的“其他用户可写”。
 //!
 //! 契约里写的是哪个路径，读到的就必须是哪个文件。所以分两步：
 //!
 //! 1. 先用 `O_PATH | O_NOFOLLOW` 拿到一个“指着这个位置”的句柄。这一步不读内容、不触发设备，最后一段是符号链接也不跟；
 //! 2. 问内核这个句柄实际指着哪里（`/proc/self/fd/N`）。中间哪一段是符号链接的话，答案和契约里的路径不一样，拒；
 //!    是普通文件，才从**同一个句柄**重新打开来读——中途有人把路径换成别的，读到的还是核对过的那一个。
+//!
+//! 动手也走同一条路：先拿到指着这个位置的句柄、核对它就是契约里写的那个普通文件，再对着**同一个句柄**改权限位。
+//! 中途有人把路径换成别的，改到的还是核对过的那一个。
 //!
 //! `/proc`、`/sys` 下面的文件也是“普通文件”。能不能看它们是契约和政策的事，不是这里的事。
 
@@ -13,9 +16,9 @@ use std::fs::{File, Metadata};
 use std::io::{ErrorKind, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-use crate::system::{Entry, FsFail, Listener, Proc, System};
+use crate::system::{Change, Entry, FsFail, Hands, Listener, Proc, System, OTHERS_WRITE};
 
 /// 内核的常数，不为它们引入一个依赖。`O_NOFOLLOW` 在各种处理器上不一样，只认这两种。
 const O_PATH: c_int = 0o10000000;
@@ -174,10 +177,49 @@ impl System for Linux {
     }
 }
 
+/// 对着核对过的句柄改权限位。
+fn set_mode(spot: &Spot, mode: u32) -> std::io::Result<()> {
+    std::fs::set_permissions(via(&spot.handle), std::fs::Permissions::from_mode(mode))
+}
+
+impl Hands for Linux {
+    fn look(&self) -> &dyn System {
+        self
+    }
+
+    fn tighten(&mut self, path: &str) -> Result<Option<Change>, FsFail> {
+        let spot = regular(path)?;
+        let before = spot.meta.mode() & 0o7777;
+        if before & OTHERS_WRITE == 0 {
+            return Ok(None);
+        }
+        let after = before & !OTHERS_WRITE;
+        set_mode(&spot, after).map_err(|e| fail(&e))?;
+        Ok(Some(Change { path: path.to_string(), before, after, dev: spot.meta.dev(), ino: spot.meta.ino() }))
+    }
+
+    fn restore(&mut self, change: &Change) -> Result<(), String> {
+        let path = &change.path;
+        let spot = regular(path).map_err(|e| match e {
+            FsFail::NotFound => format!("{path} 不在了"),
+            FsFail::NotFile => format!("{path} 现在不是普通文件"),
+            _ => format!("看不了 {path}"),
+        })?;
+        if (spot.meta.dev(), spot.meta.ino()) != (change.dev, change.ino) {
+            return Err(format!("{path} 已经不是修复时的那个文件了，没有动它"));
+        }
+        match spot.meta.mode() & 0o7777 {
+            now if now == change.before => Ok(()),
+            now if now != change.after => Err(format!("{path} 的权限位在修复之后又被改过（现在是 {now:o}），没有动它")),
+            _ => set_mode(&spot, change.before).map_err(|e| format!("改不回 {path} 的权限位：{e}")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::symlink;
 
     fn linux() -> Linux {
         Linux { listeners: Ok(vec![]), procs: Ok(vec![]) }
@@ -234,6 +276,64 @@ mod tests {
         assert_eq!(s.read("/dev/zero", 10), Err(FsFail::NotFile));
         // 自己报大小是 0 的文件照样读得到。
         assert!(!s.read("/proc/version", 4096).unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tightening_drops_one_bit_of_the_file_named_and_can_be_put_back() {
+        let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("chitin-fix-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        let p = |name: &str| dir.join(name).to_str().unwrap().to_string();
+        let chmod = |name: &str, mode: u32| std::fs::set_permissions(p(name), std::fs::Permissions::from_mode(mode)).unwrap();
+        for (name, mode) in [("real/open", 0o666), ("real/tight", 0o644), ("real/exec", 0o757)] {
+            std::fs::write(p(name), "x").unwrap();
+            chmod(name, mode);
+        }
+        symlink(p("real/open"), p("link")).unwrap();
+        symlink(p("real"), p("dir")).unwrap();
+        let mut s = linux();
+
+        // 只去掉那一位，别的位不动；交出来的凭据里是原样。
+        let change = s.tighten(&p("real/open")).unwrap().unwrap();
+        assert_eq!((change.before, change.after, s.mode(&p("real/open"))), (0o666, 0o664, Ok(0o664)));
+        let exec = s.tighten(&p("real/exec")).unwrap().unwrap();
+        assert_eq!((exec.before, exec.after, s.mode(&p("real/exec"))), (0o757, 0o755, Ok(0o755)));
+        // 本来就没有那一位：什么都不动。
+        assert_eq!((s.tighten(&p("real/tight")), s.tighten(&p("real/open"))), (Ok(None), Ok(None)));
+        // 链接（最后一段、中间一段）、目录、不在的：不动，也不跟过去。
+        chmod("real/open", 0o666);
+        for path in ["link", "dir/open", "real"] {
+            assert_eq!(s.tighten(&p(path)), Err(FsFail::NotFile), "{path}");
+        }
+        assert_eq!(s.tighten(&p("real/none")), Err(FsFail::NotFound));
+        assert_eq!(s.mode(&p("real/open")), Ok(0o666));
+        assert!(std::process::Command::new("mkfifo").arg(p("pipe")).status().unwrap().success());
+        chmod("pipe", 0o666);
+        assert_eq!(s.tighten(&p("pipe")), Err(FsFail::NotFile));
+
+        // 改回去：原样回来；再来一次也不出错。
+        let change = s.tighten(&p("real/open")).unwrap().unwrap();
+        assert_eq!((s.restore(&change), s.mode(&p("real/open"))), (Ok(()), Ok(0o666)));
+        assert_eq!(s.restore(&change), Ok(()));
+        // 凭据写成字再读回来，还是它。
+        assert_eq!(Change::parse(&change.token()), Some(change.clone()));
+        // 修复之后有人又改过：不动它。
+        chmod("real/open", 0o600);
+        assert!(s.restore(&change).unwrap_err().contains("又被改过"));
+        assert_eq!(s.mode(&p("real/open")), Ok(0o600));
+        // 路径上换了一个文件（原来的挪走了，所以节点号一定不一样）：不动它。
+        chmod("real/open", 0o664);
+        std::fs::rename(p("real/open"), p("real/moved")).unwrap();
+        std::fs::write(p("real/open"), "y").unwrap();
+        chmod("real/open", 0o664);
+        assert!(s.restore(&change).unwrap_err().contains("不是修复时的那个文件"));
+        assert_eq!(s.mode(&p("real/open")), Ok(0o664));
+        // 换成了链接、不在了：也不动。
+        std::fs::remove_file(p("real/open")).unwrap();
+        assert!(s.restore(&change).unwrap_err().contains("不在了"));
+        symlink(p("real/moved"), p("real/open")).unwrap();
+        assert!(s.restore(&change).unwrap_err().contains("不是普通文件"));
+        assert_eq!(s.mode(&p("real/moved")), Ok(0o664));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

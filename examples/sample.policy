@@ -11,6 +11,9 @@ reads /etc/ /opt/ /root/ /home/ /var/ /usr/ /srv/ /tmp/ /boot/
 # 只许看属性（在不在、权限位）、不许读内容的范围。上面能读的，自动都能看。
 stats /lib/ /bin/ /sbin/
 
+# 修复能改（去掉“其他用户可写”）的范围。不写就是什么都不许改。
+tightens /etc/
+
 # 能看的事实来源。
 sees  ports procs
 

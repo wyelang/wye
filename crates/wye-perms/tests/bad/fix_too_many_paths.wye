@@ -1,0 +1,9 @@
+// 期望 4:44 契约里的路径太多：有 9 个，最多 8 个
+fix t() -> Outcome
+    stats "/etc/1", "/etc/2", "/etc/3", "/etc/4", "/etc/5"
+    tightens "/etc/a", "/etc/b", "/etc/c", "/etc/d"
+    budget steps 2000
+    total
+{
+    Outcome::nothing("不用改")
+}

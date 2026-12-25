@@ -28,6 +28,8 @@ pub enum Ty {
     Never,
     /// 检查的结论。
     Finding,
+    /// 修复的结论：做了、不用做、没做成。
+    Outcome,
     /// 读文件、看文件属性时可能出的错。
     FsError,
     /// 监听端口表里的一项。
@@ -72,7 +74,7 @@ impl Ty {
                 Ty::Option(t) | Ty::Seq(t) | Ty::Array(t, _) => walk(t, depth + 1, left),
                 Ty::Result(t, e) => walk(t, depth + 1, left) && walk(e, depth + 1, left),
                 Ty::Tuple(items) => items.iter().all(|t| walk(t, depth + 1, left)),
-                Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::FsError | Ty::Listener | Ty::Proc => true,
+                Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc => true,
             }
         }
         let mut left = MAX_TY_NODES;
@@ -87,7 +89,7 @@ impl Ty {
             Ty::Option(t) => t.is_data(),
             Ty::Result(t, e) => t.is_data() && e.is_data(),
             Ty::Tuple(items) => items.iter().all(Ty::is_data),
-            Ty::Unit | Ty::Never | Ty::Finding | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Seq(_) | Ty::Array(..) => false,
+            Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Seq(_) | Ty::Array(..) => false,
         }
     }
 
@@ -98,7 +100,7 @@ impl Ty {
             Ty::Option(t) | Ty::Seq(t) => t.has_array(),
             Ty::Result(t, e) => t.has_array() || e.has_array(),
             Ty::Tuple(items) => items.iter().any(Ty::has_array),
-            Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::FsError | Ty::Listener | Ty::Proc => false,
+            Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc => false,
         }
     }
 
@@ -109,7 +111,7 @@ impl Ty {
             Ty::Option(t) | Ty::Seq(t) | Ty::Array(t, _) => t.has_text(),
             Ty::Result(t, e) => t.has_text() || e.has_text(),
             Ty::Tuple(items) => items.iter().any(Ty::has_text),
-            Ty::Int | Ty::Bool | Ty::Unit | Ty::Never | Ty::Finding | Ty::FsError | Ty::Listener | Ty::Proc => false,
+            Ty::Int | Ty::Bool | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::FsError | Ty::Listener | Ty::Proc => false,
         }
     }
 
@@ -122,6 +124,7 @@ impl Ty {
             Ty::Unit => "()",
             Ty::Never => "Never",
             Ty::Finding => "Finding",
+            Ty::Outcome => "Outcome",
             Ty::FsError => "FsError",
             Ty::Listener => "Listener",
             Ty::Proc => "Proc",

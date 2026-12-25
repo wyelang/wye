@@ -1,0 +1,11 @@
+// 期望 8:18 Outcome 里有：Outcome::done、Outcome::nothing、Outcome::failed
+fix t() -> Outcome
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    match fs::tighten("/etc/a") {
+        Ok(_) => Outcome::fixed("改了"),
+        Err(_) => Outcome::failed("改不了"),
+    }
+}

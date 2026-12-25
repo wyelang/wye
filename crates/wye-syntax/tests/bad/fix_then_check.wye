@@ -1,0 +1,12 @@
+// 期望 10:1 fix 已经在上面结束了
+fix t() -> Outcome
+    tightens "/etc/a"
+    budget steps 200
+    total
+{
+    Outcome::nothing("不用改")
+}
+
+check u() -> Finding budget steps 10 total {
+    Finding::pass()
+}

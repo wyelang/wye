@@ -39,6 +39,9 @@ fn on_this_stack(probes: &[Source]) -> Result<String, String> {
     let mut taken: Vec<String> = Vec::new();
     for (i, s) in probes.iter().enumerate() {
         let p = s.probe.program();
+        if p.is_fix() {
+            return Err(format!("{} 是一项修复，不是探针：修复由节点解释执行，不生成 Rust", p.name));
+        }
         if !p.is_probe() {
             return Err(format!("{} 是一项检查，不是探针：检查由节点解释执行，不生成 Rust", p.name));
         }

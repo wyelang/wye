@@ -1,0 +1,12 @@
+// 期望 3:14 示例的政策不允许改 "/boot/grub/grub.cfg"
+fix t() -> Outcome
+    tightens "/boot/grub/grub.cfg"
+    budget steps 200
+    total
+{
+    match fs::tighten("/boot/grub/grub.cfg") {
+        Ok(true) => Outcome::done("改了"),
+        Ok(false) => Outcome::nothing("不用改"),
+        Err(_) => Outcome::failed("改不了"),
+    }
+}

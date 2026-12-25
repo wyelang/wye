@@ -106,6 +106,59 @@ fn the_published_sample_has_this_card() {
     assert_eq!(wye_bounds::line(&card, &bounds), "读 /etc/ssh/sshd_config；3 种结论；最坏 5,615,718 步（预算 6,000,000）；读进 256 KB（预算 256 KB）；一定终止");
 }
 
+/// `examples/fixes/` 里的两项修复。最坏步数是对着价目表用手算的：
+///
+/// - `account_files…`：两句 `let … else`，各是语句 1、调用 1、路径 1、碰系统 64、模式 2、else 里 4（语句、return、调用、说明），
+///   一共 73 × 2；最后的 `if`：if 1、`||` 1、两个变量 2、两支里贵的那一支 3（else 那个块是一个节点，里面调用 1、说明 1）。146 + 7 = 153。
+/// - `crontab…`：第一句 `let`：语句 1、match 1、调用 1、路径 1、碰系统 64、三支的模式各 2、最贵的一支 3（return、调用、说明）、`let` 的模式 1，共 78；
+///   `if`：语句 1、if 1、条件 5 个节点、里面那句 4，共 11；最后的 match：67、模式 6、一支 2，共 75。78 + 11 + 75 = 164。
+#[test]
+fn the_fixes_have_a_worst_case_and_this_card() {
+    let policy = sample_policy();
+    let read = |name: &str| std::fs::read_to_string(dir().join("fixes").join(name)).unwrap();
+    for (name, steps, budget) in [("account_files_world_writable.wye", 153, 300), ("crontab_world_writable.wye", 164, 200)] {
+        let (program, _, bounds) = check_source(&read(name), Some(&policy)).unwrap_or_else(|d| panic!("{name}: {}", d.msg));
+        assert!(program.is_fix() && program.proofs.is_empty(), "{name}");
+        assert_eq!((bounds.steps(), bounds.bytes(), bounds.budget_steps(), bounds.budget_bytes()), (steps, 0, budget, None), "{name}");
+        assert_eq!(measure(&program), Ok(Measured { steps, bytes: 0 }), "{name}");
+    }
+    assert_eq!(std::fs::read_dir(dir().join("fixes")).unwrap().count(), 2);
+    let (_, card, bounds) = check_source(&read("crontab_world_writable.wye"), None).unwrap();
+    let want = "\
+修复 crontab_world_writable
+
+会改的东西（已核对：程序能做的动作就是这些，每一样最多做一次）
+  去掉“其他用户可写”：/etc/crontab
+
+能看的东西（已核对：程序用到的就是这些，不多不少）
+  看属性：/etc/crontab
+
+做不了的事
+  别的文件一律不看、不改；不能改内容、不能删东西、不能放宽权限、不能联网、不能执行命令
+
+怎么撤回（执行它的程序守的规矩，不是这里核对的）
+  动手之前记下原样。只有给出“改了”，改动才留下，同时交出撤回的凭据；给出别的结论或者中途停下，已经做的都改回去
+
+会给出的结论（已核对：只有这 5 种；读到的内容不会出现在结论里）
+  改了：/etc/crontab 不再让其他用户写
+  不用改：没有 /etc/crontab
+  不用改：/etc/crontab 本来就不让其他用户写
+  没改成：看不了 /etc/crontab 的权限
+  没改成：改不了 /etc/crontab 的权限
+
+上限（已核对：最坏情况也不会超过）
+  步数：最坏 164 步，预算 200 步
+  内存：不读文件
+  一定终止：循环都有上界；不会除以零，算术不会溢出
+";
+    assert_eq!(wye_bounds::card(&card, &bounds), want);
+    assert_eq!(wye_bounds::line(&card, &bounds), "修复；会去掉 /etc/crontab 的“其他用户可写”；看属性 /etc/crontab；5 种结论；最坏 164 步（预算 200）；不读文件；一定终止");
+    // 政策不让改的，四层都过了也不行。
+    let elsewhere = read("crontab_world_writable.wye").replace("/etc/crontab", "/boot/crontab");
+    assert!(check_source(&elsewhere, None).is_ok());
+    assert!(check_source(&elsewhere, Some(&policy)).unwrap_err().msg.contains("不允许"));
+}
+
 /// 在核心表示上把预算改小一点、或者把 total 去掉，都过不了。
 /// 几丁将来要守的就是这一条：核心表示里的预算被人动过，必须看得出来。
 #[test]

@@ -7,7 +7,7 @@
 
 /// 一个路径最多这么多字节。
 pub const MAX_PATH: usize = 200;
-/// 一份契约里最多这么多个路径（`reads` 和 `stats` 合起来）。
+/// 一份契约里最多这么多个路径（`reads`、`stats`、`tightens` 合起来）。
 pub const MAX_PATHS: usize = 8;
 /// 结论的说明最多这么多个字。
 pub const MAX_MESSAGE: usize = 120;

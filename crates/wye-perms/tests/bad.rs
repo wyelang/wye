@@ -57,7 +57,7 @@ fn every_bad_case_is_rejected_at_the_right_place() {
 #[test]
 fn every_contract_outside_the_policy_is_rejected_at_the_right_place() {
     let policy = sample_policy();
-    run("policy", 9, |name, program| {
+    run("policy", 11, |name, program| {
         // 程序本身是守契约的：拦住它的只能是政策。
         wye_perms::check(program).unwrap_or_else(|d| panic!("{name} 应该通过权限检查：{}", d.msg));
         policy.check(&program.contract)

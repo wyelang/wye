@@ -1,4 +1,4 @@
-//! 卡片：一项检查能碰什么、会说什么，写成人看得懂的话。
+//! 卡片：一项检查（或者修复）能碰什么、会改什么、会说什么，写成人看得懂的话。
 //!
 //! 管理员签字之前看的就是它。文字由这里的固定代码生成，不用模型自己的描述；
 //! 里面出现的路径和说明都过了 `wye_core::rules`，没有看不见的字符，也没有会让人看错的写法。
@@ -19,6 +19,12 @@ pub enum Kind {
     Skipped,
     /// 没有发现问题。
     Pass,
+    /// 修复：改了。只有这一种结论会把改动留下。
+    Done,
+    /// 修复：不用改。
+    Nothing,
+    /// 修复：没改成。
+    Failed,
 }
 
 /// 检查可能给出的一种结论。`Pass` 没有说明。
@@ -33,6 +39,9 @@ pub struct Card {
     name: String,
     reads: Vec<String>,
     stats: Vec<String>,
+    /// 会被去掉“其他用户可写”的文件。只有修复有。
+    tightens: Vec<String>,
+    fix: bool,
     ports: bool,
     procs: bool,
     steps: Option<u64>,
@@ -53,6 +62,8 @@ impl Card {
             name: program.name.clone(),
             reads: c.reads.iter().map(|g| g.path.clone()).collect(),
             stats: c.stats.iter().map(|g| g.path.clone()).collect(),
+            tightens: c.tightens.iter().map(|g| g.path.clone()).collect(),
+            fix: program.is_fix(),
             ports: c.ports.is_some(),
             procs: c.procs.is_some(),
             steps: c.steps.map(|l| l.value),
@@ -85,6 +96,16 @@ impl Card {
         out
     }
 
+    /// 会做的动作，一样一行。检查没有。
+    pub fn acts(&self) -> Vec<String> {
+        self.tightens.iter().map(|p| format!("去掉“其他用户可写”：{p}")).collect()
+    }
+
+    /// 这是不是一项修复的卡片。
+    pub fn is_fix(&self) -> bool {
+        self.fix
+    }
+
     /// 声明的上限。
     pub fn limits(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -115,22 +136,43 @@ impl Card {
             let params: Vec<String> = params.iter().map(|max| format!("一段文字，最长 {}", size(*max))).collect();
             return format!("探针 {}\n\n给它\n  {}\n\n还你\n  {ret}（里面的文字都是从给它的文字里切出来的，或者写在程序里的）\n\n碰不了的东西\n  什么都不碰：不看文件、端口、进程，不能写、不能联网、不能执行命令\n", self.name, params.join("\n  "));
         }
-        let mut out = format!("检查 {}\n", self.name);
-        out += "\n能碰的东西（已核对：程序用到的就是这些，不多不少）\n";
         let grants = self.grants();
-        if grants.is_empty() {
-            out += "  什么都不碰，只做计算\n";
+        let mut out = String::new();
+        if self.fix {
+            out += &format!("修复 {}\n", self.name);
+            out += "\n会改的东西（已核对：程序能做的动作就是这些，每一样最多做一次）\n";
+            for a in self.acts() {
+                out += &format!("  {a}\n");
+            }
+            out += "\n能看的东西（已核对：程序用到的就是这些，不多不少）\n";
+            if grants.is_empty() {
+                out += "  什么都不看\n";
+            }
+        } else {
+            out += &format!("检查 {}\n", self.name);
+            out += "\n能碰的东西（已核对：程序用到的就是这些，不多不少）\n";
+            if grants.is_empty() {
+                out += "  什么都不碰，只做计算\n";
+            }
         }
         for g in &grants {
             out += &format!("  {g}\n");
         }
-        out += "\n碰不了的东西\n  别的文件一律看不了；不能写、不能联网、不能执行命令\n";
+        if self.fix {
+            out += "\n做不了的事\n  别的文件一律不看、不改；不能改内容、不能删东西、不能放宽权限、不能联网、不能执行命令\n";
+            out += "\n怎么撤回（执行它的程序守的规矩，不是这里核对的）\n  动手之前记下原样。只有给出“改了”，改动才留下，同时交出撤回的凭据；给出别的结论或者中途停下，已经做的都改回去\n";
+        } else {
+            out += "\n碰不了的东西\n  别的文件一律看不了；不能写、不能联网、不能执行命令\n";
+        }
         out += &format!("\n会给出的结论（已核对：只有这 {} 种；读到的内容不会出现在结论里）\n", self.outcomes.len());
         for o in &self.outcomes {
             out += &match o.kind {
                 Kind::Hit => format!("  命中：{}\n", o.message),
                 Kind::Skipped => format!("  查不了：{}\n", o.message),
                 Kind::Pass => "  没有发现问题\n".to_string(),
+                Kind::Done => format!("  改了：{}\n", o.message),
+                Kind::Nothing => format!("  不用改：{}\n", o.message),
+                Kind::Failed => format!("  没改成：{}\n", o.message),
             };
         }
         out
@@ -150,6 +192,9 @@ impl Card {
             return format!("探针，输入最长 {}，给出 {ret}；什么都不碰", params.join("、"));
         }
         let mut parts = Vec::new();
+        if !self.tightens.is_empty() {
+            parts.push(format!("会去掉 {} 的“其他用户可写”", self.tightens.join("、")));
+        }
         if !self.reads.is_empty() {
             parts.push(format!("读 {}", self.reads.join("、")));
         }
@@ -164,6 +209,9 @@ impl Card {
         }
         if parts.is_empty() {
             parts.push("什么都不碰".to_string());
+        }
+        if self.fix {
+            parts.insert(0, "修复".to_string());
         }
         parts.push(format!("{} 种结论", self.outcomes.len()));
         parts.join("；")

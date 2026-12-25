@@ -1,0 +1,8 @@
+// 期望 3:24 tightens 里 "/etc/a" 写了两次
+fix t() -> Outcome
+    tightens "/etc/a", "/etc/a"
+    budget steps 200
+    total
+{
+    Outcome::nothing("不用改")
+}

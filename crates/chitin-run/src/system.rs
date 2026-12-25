@@ -1,4 +1,7 @@
-//! 解释器碰系统的唯一出口：六件事，都是只读的。
+//! 解释器碰系统的唯一出口：六件事是只读的（[`System`]），一件是动手的（[`Hands`]）。
+//!
+//! 执行检查的入口拿到的只有 [`System`]，在类型上就没有手；只有执行修复的入口拿 [`Hands`]。
+//! 动手的那一件每做一次交出一份 [`Change`]：改的是什么、原来什么样。拿着它可以改回去。
 //!
 //! 解释器自己不打开文件、不看端口。它要的东西都从 [`System`] 来：节点上用 [`crate::linux::Linux`]，
 //! 测试和开发机上用 [`Sandbox`]（内存里的一组文件和两张表）。
@@ -54,6 +57,56 @@ pub trait System {
     fn procs(&self) -> Result<Vec<Proc>, String>;
 }
 
+/// “其他用户可写”那一位。修复能做的只有把它去掉。
+pub const OTHERS_WRITE: u32 = 0o002;
+
+/// 一处改动，和改回去要知道的东西。修复留下改动时交出来的凭据就是它。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub path: String,
+    /// 改之前、改之后的权限位（低 12 位）。
+    pub before: u32,
+    pub after: u32,
+    /// 改的是哪个文件（设备号、节点号）。改回去的时候，路径上的得还是它。
+    pub dev: u64,
+    pub ino: u64,
+}
+
+impl Change {
+    /// 写成一行字，给人留着。
+    pub fn token(&self) -> String {
+        format!("tighten|{:o}|{:o}|{}|{}|{}", self.before, self.after, self.dev, self.ino, self.path)
+    }
+
+    /// 从一行字读回来。只认一种改动：去掉了“其他用户可写”，别的位没有动；路径是契约里那种写法。
+    /// 所以一份凭据最多能做的，是给一个普通文件把这一位加回去。
+    pub fn parse(token: &str) -> Option<Change> {
+        let mut parts = token.splitn(6, '|');
+        if parts.next()? != "tighten" {
+            return None;
+        }
+        let before = u32::from_str_radix(parts.next()?, 8).ok()?;
+        let after = u32::from_str_radix(parts.next()?, 8).ok()?;
+        let (dev, ino) = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+        let change = Change { path: parts.next()?.to_string(), before, after, dev, ino };
+        let sound = before <= 0o7777 && before & OTHERS_WRITE != 0 && after == before & !OTHERS_WRITE && wye_core::rules::path(&change.path).is_ok();
+        // 只有一种写法：读回来再写出去，得和给的一字不差。
+        (sound && change.token() == token).then_some(change)
+    }
+}
+
+/// 能动手的系统。执行修复时用它；它能看的和 [`System`] 一样。
+pub trait Hands: System {
+    /// 只看的那一面。
+    fn look(&self) -> &dyn System;
+    /// 去掉一个普通文件的“其他用户可写”。本来就没有这一位：`Ok(None)`，什么都没动。
+    /// 路径上任何一段是符号链接都不跟过去；不是普通文件就是 [`FsFail::NotFile`]。
+    fn tighten(&mut self, path: &str) -> Result<Option<Change>, FsFail>;
+    /// 把一处改动改回去。路径上的得还是那个文件，权限位得还是改完之后的样子；不是的话不动它，说明为什么。
+    /// 已经是改之前的样子了，算改回去了。
+    fn restore(&mut self, change: &Change) -> Result<(), String>;
+}
+
 /// 摆出来的一套环境：几个文件，两张表。不碰真的系统。
 #[derive(Clone, Debug, Default)]
 pub struct Sandbox {
@@ -61,6 +114,8 @@ pub struct Sandbox {
     pub files: BTreeMap<String, (Vec<u8>, u32)>,
     /// 单独写明的目录，以 `/` 结尾。有文件在里面的目录不用写。
     pub dirs: BTreeSet<String>,
+    /// 不让改权限位的文件：对它动手是 [`FsFail::Denied`]，改回去也不行。
+    pub frozen: BTreeSet<String>,
     pub listeners: Option<Vec<Listener>>,
     pub procs: Option<Vec<Proc>>,
 }
@@ -75,6 +130,7 @@ impl Sandbox {
     /// mode /etc/shadow 0640       给一个文件改权限位（文件没有就建一个空的）
     /// file /etc/motd hello\n      一个小文件；内容里 \n \t \\ 是转义
     /// dir /etc/cron.d/            一个目录（里面有文件的不用写）
+    /// frozen /etc/motd            这个文件的权限位不让改
     /// ```
     ///
     /// 写了 `port`、`decoy` 或 `proc` 就有对应的表；要一张空表，写 `ports` 或 `procs`。
@@ -120,8 +176,9 @@ impl Sandbox {
                 self.files.insert(first.into(), (content.into(), 0o644));
             }
             "dir" if first.ends_with('/') => _ = self.dirs.insert(first.into()),
+            "frozen" if !first.is_empty() => _ = self.frozen.insert(first.into()),
             "dir" => return Err(format!("目录要以 / 结尾：{first}")),
-            _ => return Err(format!("不认识 {word}：每行以 port、decoy、proc、mode、file、dir、ports 或 procs 开头")),
+            _ => return Err(format!("不认识 {word}：每行以 port、decoy、proc、mode、file、dir、frozen、ports 或 procs 开头")),
         }
         Ok(())
     }
@@ -177,9 +234,89 @@ impl System for Sandbox {
     }
 }
 
+impl Hands for Sandbox {
+    fn look(&self) -> &dyn System {
+        self
+    }
+
+    fn tighten(&mut self, path: &str) -> Result<Option<Change>, FsFail> {
+        let frozen = self.frozen.contains(path);
+        let Some((_, mode)) = self.files.get_mut(path) else {
+            return Err(if self.dirs.contains(&format!("{path}/")) { FsFail::NotFile } else { FsFail::NotFound });
+        };
+        let before = *mode & 0o7777;
+        if before & OTHERS_WRITE == 0 {
+            return Ok(None);
+        }
+        if frozen {
+            return Err(FsFail::Denied);
+        }
+        *mode = before & !OTHERS_WRITE;
+        Ok(Some(Change { path: path.to_string(), before, after: *mode, dev: 0, ino: 0 }))
+    }
+
+    fn restore(&mut self, change: &Change) -> Result<(), String> {
+        let frozen = self.frozen.contains(&change.path);
+        let Some((_, mode)) = self.files.get_mut(&change.path) else { return Err(format!("{} 不在了", change.path)) };
+        match *mode & 0o7777 {
+            now if now == change.before => Ok(()),
+            now if now != change.after => Err(format!("{} 的权限位在修复之后又被改过（现在是 {now:o}），没有动它", change.path)),
+            _ if frozen => Err(format!("{} 的权限位不让改", change.path)),
+            _ => {
+                *mode = change.before;
+                Ok(())
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_is_one_line_and_reads_back_only_if_it_is_a_tightening() {
+        let c = Change { path: "/opt/app/conf".into(), before: 0o666, after: 0o664, dev: 2049, ino: 77 };
+        assert_eq!(c.token(), "tighten|666|664|2049|77|/opt/app/conf");
+        assert_eq!(Change::parse(&c.token()), Some(c));
+        for bad in [
+            "tighten|664|664|1|2|/a",    // 本来就没有那一位
+            "tighten|666|660|1|2|/a",    // 动了别的位
+            "tighten|666|667|1|2|/a",
+            "tighten|664|666|1|2|/a",    // 反过来的：放宽
+            "tighten|17777|17775|1|2|/a", // 不止 12 位
+            "tighten|0666|0664|1|2|/a",  // 另一种写法
+            "tighten|+666|664|1|2|/a",
+            "tighten|666|664|1|2|a",     // 路径不是写全了的
+            "tighten|666|664|1|2|/a/../b",
+            "tighten|666|664|1|2|/a/",
+            "tighten|666|664|x|2|/a",
+            "tighten|666|664|1|2",
+            "chmod|666|/a",
+            "",
+        ] {
+            assert_eq!(Change::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_sandbox_has_hands_too() {
+        let mut s = Sandbox::parse("mode /a 0666\nmode /b 0644\nmode /c 0777\nfrozen /c\ndir /d/\n").unwrap();
+        let change = s.tighten("/a").unwrap().unwrap();
+        assert_eq!((change.before, change.after, s.mode("/a")), (0o666, 0o664, Ok(0o664)));
+        // 已经没有那一位了：什么都不动，也没有凭据。
+        assert_eq!((s.tighten("/a"), s.tighten("/b")), (Ok(None), Ok(None)));
+        assert_eq!((s.tighten("/c"), s.tighten("/d"), s.tighten("/none")), (Err(FsFail::Denied), Err(FsFail::NotFile), Err(FsFail::NotFound)));
+        assert_eq!((s.restore(&change), s.mode("/a")), (Ok(()), Ok(0o666)));
+        // 改回去过了，再来一次也不出错。
+        assert_eq!(s.restore(&change), Ok(()));
+        // 修复之后有人又改过：不动它。
+        s.files.get_mut("/a").unwrap().1 = 0o600;
+        assert!(s.restore(&change).unwrap_err().contains("又被改过"));
+        assert_eq!(s.mode("/a"), Ok(0o600));
+        s.files.remove("/a");
+        assert!(s.restore(&change).unwrap_err().contains("不在了"));
+    }
 
     #[test]
     fn a_sandbox_is_read_line_by_line() {
