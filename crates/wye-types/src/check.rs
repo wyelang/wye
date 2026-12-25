@@ -169,7 +169,7 @@ pub fn module_program_on_this_stack(module: &ast::Module, others: &[ast::Module]
     }
     instances(&mut cx, &mut units)?;
     // 没有程序体：一个空壳，只为了把函数照平常的办法排好、量一遍大小。
-    let shell = ir::Program { name: module.name.clone(), at: At::default(), params: Vec::new(), ret: Ty::Finding, contract: ir::Contract::default(), locals: Vec::new(), funcs: Vec::new(), body: ir::Block { stmts: Vec::new(), tail: None, ty: Ty::Unit }, proofs: Vec::new() };
+    let shell = ir::Program { name: module.name.clone(), at: At::default(), params: Vec::new(), ret: Ty::Finding, contract: ir::Contract::default(), locals: Vec::new(), funcs: Vec::new(), body: ir::Block { stmts: Vec::new(), tail: None, ty: Ty::Unit }, proofs: Vec::new(), moving: false, invariants: Vec::new() };
     link(shell, units.into_iter().flatten().collect(), Vec::new(), &cx.sigs, module.funcs.len(), false)
 }
 
@@ -388,7 +388,7 @@ fn main(cx: &mut Cx, c: &ast::Check) -> R<ir::Program> {
         once::check(&body, &cx.locals, &decls)?;
     }
     let locals = cx.finish()?;
-    Ok(ir::Program { name: c.name.name.clone(), at: at(c.name.span), params: Vec::new(), ret, contract: contract(&c.contract), locals, funcs: Vec::new(), body, proofs: Vec::new() })
+    Ok(ir::Program { name: c.name.name.clone(), at: at(c.name.span), params: Vec::new(), ret, contract: contract(&c.contract), locals, funcs: Vec::new(), body, proofs: Vec::new(), moving: false, invariants: Vec::new() })
 }
 
 /// 函数和探针能收、能交的东西。
@@ -968,7 +968,7 @@ fn probe(cx: &mut Cx, c: &ast::Check, ret: Ty) -> R<ir::Program> {
         return Err(Diag::new(span, format!("探针最后要给出一个 {ret}，这里{got}")).hint("最后一行写上要交出去的值，不带分号"));
     }
     let locals = cx.finish()?;
-    Ok(ir::Program { name: c.name.name.clone(), at: at(c.name.span), params: c.params.iter().map(|p| p.max).collect(), ret, contract: contract(&c.contract), locals, funcs: Vec::new(), body, proofs: Vec::new() })
+    Ok(ir::Program { name: c.name.name.clone(), at: at(c.name.span), params: c.params.iter().map(|p| p.max).collect(), ret, contract: contract(&c.contract), locals, funcs: Vec::new(), body, proofs: Vec::new(), moving: false, invariants: Vec::new() })
 }
 
 /// 契约照抄进核心表示。守不守得住是后面几层的事。

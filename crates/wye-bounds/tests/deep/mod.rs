@@ -1,4 +1,4 @@
-//! 嵌套到上限的程序，28 种写法。前端和几丁、解释器的栈测试共用。
+//! 嵌套到上限的程序，29 种写法。前端和几丁、解释器的栈测试共用。
 
 const PASS: &str = "Finding::pass()";
 
@@ -63,6 +63,10 @@ pub fn shape(name: &str, n: usize) -> String {
         "index" => format!("let a = [0]; let b = {}0{}; if b > 0 {{ }} {PASS}", "a[".repeat(n), "]".repeat(n)),
         // 数组的成员是一个块，块里又造一个数组：每一层一个数组、一个变量。
         "array" => format!("let a = {}[1]{}; if a[0] > 0 {{ }} {PASS}", "[{ let a = ".repeat(n), "; a[0] }]".repeat(n)),
+        // 一层套一层的循环，最里面一个数到 1 就不再加的计数器，加它的有两处（光看范围它可能到 2），用它的那个除法也在最里面：
+        // 每一层循环都得有自己的不变式，里面那层的靠外面那层的才进得去；两处赋值各带着“每一层的不变式过了这一句还成立”。
+        // 找的一侧要一层层找出来，核对的一侧要一层层核对进去、再一层层把“转一圈”对回来。
+        "counter" => format!("let mut c = 0; {}if 100 / (2 - c) > 0 {{ }} if c < 1 {{ c += 1; }} if c < 1 {{ c += 1; }} {} {PASS}", "for _ in 0..1 { ".repeat(n), "}".repeat(n)),
         // 一项修复，动作写在一层套一层的判断最里面：权限那一层要一路走到底才数得清它只有一处、不在循环里。
         "fix" => {
             let act = "match fs::tighten(\"/etc/a\") { Ok(Some(c)) => { return Outcome::done(c, \"d\"); } Ok(None) => { return Outcome::nothing(\"n\"); } Err(_) => { return Outcome::failed(\"f\"); } }";
@@ -82,7 +86,7 @@ pub fn shape(name: &str, n: usize) -> String {
     format!("check t() -> Finding {grants}budget steps 100_000{bytes} total {{ {body} }}")
 }
 
-pub const SHAPES: [&str; 28] = ["fix", "receipt", "index", "array", "rel", "fn", "generic", "contract", "lets", "paren", "block", "not", "chain", "sum", "type", "some", "gap", "tuple", "if", "ifelse", "match", "for", "letelse", "mixed", "call", "lines", "cond", "narrow"];
+pub const SHAPES: [&str; 29] = ["fix", "receipt", "counter", "index", "array", "rel", "fn", "generic", "contract", "lets", "paren", "block", "not", "chain", "sum", "type", "some", "gap", "tuple", "if", "ifelse", "match", "for", "letelse", "mixed", "call", "lines", "cond", "narrow"];
 
 /// 这种形状最深能写到几层（再深就被“太深了”拒掉）。
 pub fn deepest(name: &str) -> usize {

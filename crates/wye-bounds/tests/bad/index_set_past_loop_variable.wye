@@ -1,0 +1,22 @@
+// 期望 17:18 下标可能超出数组 `lines` 的长度
+// 记的是“下一行”：i 是最后一行的时候，i + 1 已经在数组外面了。
+check t() -> Finding
+    reads "/etc/x"
+    budget steps 200_000, bytes 8K
+    total
+{
+    let Ok(text) = fs::read("/etc/x", max: 4K) else {
+        return Finding::skipped("读不了");
+    };
+    let Some(lines) = text.lines().collect(max: 64) else {
+        return Finding::skipped("太多");
+    };
+    let mut next = 0;
+    for i in 0..lines.len() {
+        next = i + 1;
+        if lines[next] == lines[i] {
+            return Finding::hit("有");
+        }
+    }
+    Finding::pass()
+}

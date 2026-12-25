@@ -25,15 +25,18 @@ fn scratch(name: &str, text: &[u8]) -> String {
 fn the_examples_pass_all_four_layers() {
     let (code, out, err) = wye(&["check", "examples"]);
     assert_eq!((code, err.as_str()), (0, ""), "{out}");
-    assert_eq!(out.matches("通过（语法、类型、权限、预算）").count(), 18, "{out}");
+    assert_eq!(out.matches("通过（语法、类型、权限、预算）").count(), 19, "{out}");
     // 靠变量之间的关系算出来的地方，说一声；别的样例没有这句话。
     assert_eq!(out.matches("带着 1 条理由：有的地方是靠变量之间的关系算出来的，节点上的几丁会照着理由再核对一遍").count(), 1, "{out}");
     assert_eq!(out.matches("靠变量之间的关系").count(), 1, "{out}");
+    // 循环里改着的数靠不变式才说得清的，也说一声，说的是另一句。
+    assert_eq!(out.matches("带着 3 条理由、1 条循环不变式：有的地方是靠循环里一直成立的关系算出来的，节点上的几丁会照着再核对一遍").count(), 1, "{out}");
+    assert_eq!(out.matches("带着 ").count(), 2, "{out}");
     assert!(out.contains("check ssh_password_login　读 /etc/ssh/sshd_config；3 种结论；最坏 5,615,718 步（预算 6,000,000）；读进 256 KB（预算 256 KB）；一定终止"), "{out}");
 
     let (code, out, _) = wye(&["check", "--policy", "examples/sample.policy", "examples"]);
     assert_eq!(code, 0);
-    assert_eq!(out.matches("通过（语法、类型、权限、预算、示例的政策）").count(), 18, "{out}");
+    assert_eq!(out.matches("通过（语法、类型、权限、预算、示例的政策）").count(), 19, "{out}");
 
     let (code, out, _) = wye(&["check", "--card", "examples/07_ssh_password_login.wye"]);
     assert_eq!(code, 0);
@@ -42,7 +45,7 @@ fn the_examples_pass_all_four_layers() {
     }
 
     let (code, out, _) = wye(&["parse", "examples"]);
-    assert_eq!((code, out.matches("语法通过").count()), (0, 18));
+    assert_eq!((code, out.matches("语法通过").count()), (0, 19));
     assert!(out.contains("只看了语法，没有核对"));
 }
 
@@ -181,6 +184,17 @@ fn build_writes_a_package_only_when_everything_passes() {
     assert!(code == 0 && out.contains("\"worst\":{\"steps\":2792670,\"bytes\":65536},\"proofs\":1,"), "{out}");
     let (_, out, _) = wye(&["check", "--json", "examples/15_password_warn_age.wye"]);
     assert!(!out.contains("proofs"), "{out}");
+    // 循环里改着的数靠不变式才说得清的程序打出来是版本 7 的包：不变式的表排在理由后面，几丁一条一条核对。
+    let (code, out, err) = wye(&["build", "examples/19_root_login_written_twice.wye", "--policy", "examples/sample.policy", "-o", &out_file]);
+    assert_eq!(code, 0, "{out}{err}");
+    let package = std::fs::read(&out_file).unwrap();
+    assert_eq!(package[..5], *b"WYE\0\x07");
+    let admitted = chitin::admit(&package).unwrap();
+    assert_eq!((admitted.steps(), admitted.program().proofs.len(), admitted.program().invariants.len()), (2_644_127, 3, 1));
+    let (code, out, _) = wye(&["check", "--json", "examples/19_root_login_written_twice.wye"]);
+    assert!(code == 0 && out.contains("\"worst\":{\"steps\":2644127,\"bytes\":73728},\"proofs\":3,\"invariants\":1,"), "{out}");
+    let (_, out, _) = wye(&["check", "--json", "examples/16_local_port_range.wye"]);
+    assert!(!out.contains("invariants"), "{out}");
     for args in [&["build"][..], &["build", "examples/07_ssh_password_login.wye"], &["build", "-o", &out_file]] {
         assert_eq!(wye(args).0, 2, "{args:?}");
     }
@@ -250,8 +264,9 @@ fn the_trusted_base_of_a_program_is_listed() {
     // 没有用公理的也有这一段，写明没有。给目录就是里面每个程序一份。
     let (code, out, err) = wye(&["trust", "examples"]);
     assert_eq!((code, err.as_str()), (0, ""), "{out}");
-    assert_eq!(out.matches("  可信基清单：检查 ").count(), 18, "{out}");
-    assert_eq!(out.matches("    没有。它没有用公理：除了标准库，不调用程序外面的任何代码").count(), 18, "{out}");
+    assert_eq!(out.matches("  可信基清单：检查 ").count(), 19, "{out}");
+    assert_eq!(out.matches("    没有。它没有用公理：除了标准库，不调用程序外面的任何代码").count(), 19, "{out}");
+    assert_eq!(out.matches("    带着 1 条循环不变式：循环里改着的数之间一直成立的关系。也是写程序的一侧找的，不用信——几丁核对它进循环的时候成立、转一圈以后还成立，核对不了就拒").count(), 1, "{out}");
     assert!(out.contains("    替程序碰系统的那一层（这个程序用到 fs::read）"), "{out}");
     // 模块没有清单；没过检查的也没有。
     let (code, out, _) = wye(&["trust", "examples/modules/text.wye"]);

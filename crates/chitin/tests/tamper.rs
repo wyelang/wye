@@ -4,8 +4,9 @@ use std::path::Path;
 
 use chitin::{admit, check, Layer};
 use wye_core::cost::MAX_INPUT;
-use wye_core::ir::{Block, Expr, ExprKind, FnContract, Grant, Iter, LocalId, Need, Outside, Pat, Program, Promise, Proof, Rel, Stmt, What};
+use wye_core::ir::{Block, Expr, ExprKind, FnContract, Grant, Invariant, Iter, LocalId, Need, Outside, Pat, Program, Promise, Proof, Rel, Stmt, What};
 use wye_core::pack;
+use wye_core::rules::HELD;
 use wye_core::stdlib::Func;
 use wye_core::ty::Ty;
 
@@ -921,6 +922,205 @@ fn damaging_a_proof_is_refused() {
     let bare = pack::encode(&bare).unwrap();
     assert!(bare.starts_with(b"WYE\0\0"));
     assert_eq!(admit(&bare).unwrap_err().layer, Layer::Bounds);
+}
+
+/// 一项读 `/etc/x` 的检查，读进来以后是 `body`。找好理由的。
+fn reading(body: &str) -> Program {
+    let text = format!("check t() -> Finding reads \"/etc/x\" budget steps 100_000, bytes 1K total {{ let Ok(text) = fs::read(\"/etc/x\", max: 1K) else {{ return Finding::skipped(\"读不了\"); }}; {body} Finding::pass() }}");
+    wye_bounds::check_source(&text, None).unwrap().0
+}
+
+/// 不变式和理由一样不是可信的：说得紧了、挂错了地方、多带一条、进循环的理由不对，都拒。
+#[test]
+fn damaging_an_invariant_is_refused() {
+    // 变量依次是 text、n、count、i。count 最多加 n 次；除数 n - count + 1 不是 0，靠的是不变式 count - i <= 0。
+    // 进循环时记下的关系：n >= 0、n <= 100、count <= 0、0 <= count；不变式进循环凭的是第 2 条。
+    let p = reading("let Some(n) = text.trim().parse_int() else { return Finding::skipped(\"不是数字\"); }; if n < 0 || n > 100 { return Finding::skipped(\"不合适\"); } let mut count = 0; for i in 0..n { if i > 3 { count += 1; } } if 100 / (n - count + 1) > 5 { return Finding::hit(\"多\"); }");
+    assert!(p.moving);
+    assert_eq!(p.invariants.iter().map(|v| (v.terms.clone(), v.constant, v.mu, v.by.clone())).collect::<Vec<_>>(), [(vec![(2, 1), (3, -1)], 0, 1, vec![(2, 1)])]);
+    assert_eq!(p.proofs.iter().map(|q| (q.what, q.mu, q.terms.clone())).collect::<Vec<_>>(), [(What::Lower, 1, vec![(HELD, 1)])]);
+    let ok = check(p.clone()).unwrap();
+    // 关系里算上了可变变量的程序是版本 7 的包；不变式在包的最后，读出来一条不差。
+    let package = pack::encode(&p).unwrap();
+    assert!(package.starts_with(b"WYE\0\x07"));
+    let read = pack::decode(&package).unwrap();
+    assert_eq!((read.moving, &read.invariants, &read.proofs), (true, &p.invariants, &p.proofs));
+
+    let with = |edit: &dyn Fn(&mut Program)| {
+        let mut q = p.clone();
+        edit(&mut q);
+        check(q)
+    };
+    let refused = |what: &str, edit: &dyn Fn(&mut Program), why: &str| {
+        let refusal = with(edit).expect_err(what);
+        assert!(refusal.layer == Layer::Bounds && refusal.msg.contains(why), "{what}: {refusal}");
+    };
+    // 说得紧了（count + 1 <= i）；进循环的理由不对。
+    refused("说得紧了", &|q| q.invariants[0].constant = 1, "进循环的时候不一定成立");
+    refused("count 的系数改成 2", &|q| q.invariants[0].terms[0].1 = 2, "进循环的时候不一定成立");
+    refused("不凭任何关系", &|q| q.invariants[0].by.clear(), "进循环的时候不一定成立");
+    refused("式子乘了 2", &|q| q.invariants[0].mu = 2, "进循环的时候不一定成立");
+    refused("凭一条没有的关系", &|q| q.invariants[0].by[0].0 = 9, "还不知道的关系");
+    refused("凭它自己", &|q| q.invariants[0].by[0].0 = HELD, "还不知道的关系");
+    refused("乘数是 0", &|q| q.invariants[0].by[0].1 = 0, "乘数是 0");
+    refused("式子的乘数是 0", &|q| q.invariants[0].mu = 0, "乘数是 0");
+    // 进得去、守不住：count <= 0；2 × count <= i。
+    refused("去掉循环变量", &|q| _ = q.invariants[0].terms.pop(), "转一圈以后不一定还成立");
+    refused("加得比循环变量快", &|q| (q.invariants[0].terms[0].1, q.invariants[0].by[0].1) = (2, 2), "转一圈以后不一定还成立");
+    // 说得松了（count <= i + 1、count <= 2 × i）：两件事都成立，出了循环不够用。
+    refused("说得松了", &|q| q.invariants[0].constant = -1, "");
+    refused("循环变量的系数改成 -2", &|q| q.invariants[0].terms[1].1 = -2, "");
+    // 挂错了地方：那里不是循环，理由找不到它。
+    refused("挪到后一个表达式上", &|q| q.invariants[0].node += 1, "还不知道的关系");
+    refused("挪到前一个表达式上", &|q| q.invariants[0].node -= 1, "");
+    refused("指到程序外面", &|q| q.invariants[0].node = u32::MAX, "不在程序里");
+    // 写得不成样子。
+    refused("各项没有排好", &|q| q.invariants[0].terms.swap(0, 1), "写得不成样子");
+    refused("系数是 0", &|q| q.invariants[0].terms[0].1 = 0, "写得不成样子");
+    refused("说的不是整数变量", &|q| q.invariants[0].terms[0].0 = 0, "写得不成样子");
+    refused("说的变量不在程序里", &|q| q.invariants[0].terms[1].0 = 99, "写得不成样子");
+    refused("一项都没有", &|q| q.invariants[0].terms.clear(), "写得不成样子");
+    refused("重复的", &|q| q.invariants.push(q.invariants[0].clone()), "没有按先后排，或者有重复的");
+    // 多带一条没有人用的（i >= 0：进得去，也守得住）。
+    let idle = Invariant { terms: vec![(3, -1)], by: Vec::new(), ..p.invariants[0].clone() };
+    refused("多带一条", &|q| q.invariants.push(idle.clone()), "第 1 条不变式没有用上");
+    refused("多带一条，排在前面", &|q| q.invariants.insert(0, idle.clone()), "没有按先后排");
+    // “关系里算不算可变的变量”拨到另一边；算上了却什么都不带。
+    refused("不算可变的变量", &|q| q.moving = false, "不能带不变式");
+    refused("不算可变的变量，不变式也去掉", &|q| (q.moving, q.invariants) = (false, Vec::new()), "不是一次式子");
+    refused("不变式去掉", &|q| q.invariants.clear(), "还不知道的关系");
+    refused("什么都不带", &|q| (q.invariants, q.proofs) = (Vec::new(), Vec::new()), "一条理由也没有带");
+    // 两边同乘一个数，说的是同一回事：放行，上界一步不差。
+    let doubled = with(&|q| (q.invariants[0].mu, q.invariants[0].by[0].1) = (2, 2)).unwrap();
+    assert_eq!((doubled.steps(), doubled.bytes()), (ok.steps(), ok.bytes()));
+    // 改过的包也一样：不变式表在包的最后，最后一个字节是进循环那条理由的乘数。改成 2 还说得通
+    // （count - 2 × count 是 -count，count 不会是负数）；改成 0 就不成样子了。
+    let mut damaged = package.clone();
+    *damaged.last_mut().unwrap() = 2;
+    assert_eq!(admit(&damaged).unwrap().steps(), ok.steps());
+    *damaged.last_mut().unwrap() = 0;
+    assert!(admit(&damaged).is_err());
+    // 什么都不带、也不算可变变量的同一个程序：老版本的包，拒在那个除法上。
+    let mut bare = p.clone();
+    (bare.moving, bare.invariants, bare.proofs) = (false, Vec::new(), Vec::new());
+    let bare = pack::encode(&bare).unwrap();
+    assert!(bare.starts_with(b"WYE\0\0"));
+    assert_eq!(admit(&bare).unwrap_err().layer, Layer::Bounds);
+}
+
+/// 不变式过了一句赋值还成立，也要带理由：拿掉、改动、挪地方，都拒。一条不变式只靠“自己过了赋值还成立”不算用上了。
+#[test]
+fn damaging_what_keeps_an_invariant_is_refused() {
+    // 变量依次是 text、seen、line。关系：seen <= 0、0 <= seen（进循环就作废了），条件成立的那一支里 seen <= 2。
+    // 不变式 seen - 3 <= 0；`seen + 1` 上的理由说它过了这一句还成立（凭第 2 条）；除数不小于 1 凭的是它。
+    const COUNT: &str = "if seen < 3 && line.is_empty() { seen += 1; } } if 100 / (4 - seen) > 30 { return Finding::hit(\"多\"); }";
+    let p = reading(&format!("let mut seen = 0; for line in text.lines() {{ {COUNT}"));
+    assert_eq!(p.invariants.iter().map(|v| (v.terms.clone(), v.constant, v.mu, v.by.clone())).collect::<Vec<_>>(), [(vec![(1, 1)], -3, 1, vec![(0, 1)])]);
+    assert_eq!(p.proofs.iter().map(|q| (q.what, q.mu, q.terms.clone())).collect::<Vec<_>>(), [(What::Kept(0), 1, vec![(2, 1)]), (What::Lower, 1, vec![(HELD, 1)])]);
+    let ok = check(p.clone()).unwrap();
+    let package = pack::encode(&p).unwrap();
+    assert_eq!(pack::decode(&package).unwrap().proofs, p.proofs);
+
+    let refused = |p: &Program, what: &str, edit: &dyn Fn(&mut Program), why: &str| {
+        let mut q = p.clone();
+        edit(&mut q);
+        let refusal = check(q).expect_err(what);
+        assert!(refusal.layer == Layer::Bounds && refusal.msg.contains(why), "{what}: {refusal}");
+    };
+    // 没有那条理由，这一句就照“转一圈最多加 1”算。
+    refused(&p, "拿掉", &|q| _ = q.proofs.remove(0), "转一圈以后不一定还成立");
+    refused(&p, "说成是上界", &|q| q.proofs[0].what = What::Upper, "转一圈以后不一定还成立");
+    refused(&p, "不凭任何关系", &|q| q.proofs[0].terms.clear(), "过了这一句赋值不一定还成立");
+    refused(&p, "凭一条作废了的关系", &|q| q.proofs[0].terms[0].0 = 0, "还不知道的关系");
+    refused(&p, "乘数是 0", &|q| q.proofs[0].mu = 0, "乘数是 0");
+    refused(&p, "说的不变式不在表里", &|q| q.proofs[0].what = What::Kept(1), "不在表里");
+    refused(&p, "挪到前一个表达式上", &|q| q.proofs[0].node -= 1, "");
+    refused(&p, "挪到后一个表达式上", &|q| q.proofs[0].node += 1, "");
+    // 不变式说得紧了（seen <= 2）：过不了赋值。说得松了（seen <= 4）：出了循环不够用。
+    refused(&p, "说得紧了", &|q| q.invariants[0].constant = -2, "过了这一句赋值不一定还成立");
+    refused(&p, "说得松了", &|q| q.invariants[0].constant = -4, "");
+    // 老版本的包里写不了这种理由。
+    for version in 0..7 {
+        let mut old = package.clone();
+        old[4] = version;
+        assert!(admit(&old).is_err(), "{version}");
+    }
+
+    // 前面先减一次：减的那一句凭的是不变式自己，加的那一句凭的还是条件。
+    let p = reading(&format!("let mut seen = 0; for line in text.lines() {{ if line == \"x\" {{ seen -= 1; }} {COUNT}"));
+    assert_eq!(p.proofs.iter().map(|q| (q.what, q.mu, q.terms.clone())).collect::<Vec<_>>(), [(What::Kept(0), 1, vec![(HELD, 1)]), (What::Kept(0), 1, vec![(2, 1)]), (What::Lower, 1, vec![(HELD, 1)])]);
+    let ok_too = check(p.clone()).unwrap();
+    assert!(ok_too.steps() > ok.steps());
+    // 加的那一句光凭不变式自己说不成（加了 1）。
+    refused(&p, "加的那一句也凭不变式自己", &|q| q.proofs[1].terms = vec![(HELD, 1)], "过了这一句赋值不一定还成立");
+    // 再带一条 2 × seen <= 6：进循环凭第 0 条（乘 2），减的那一句凭它自己，加的那一句凭条件（乘 2）。
+    // 每一件都核对得过，可没有别的理由用到它。
+    let (down, up) = (p.proofs[0].node, p.proofs[1].node);
+    let more = |q: &mut Program| {
+        q.invariants.push(Invariant { terms: vec![(1, 2)], constant: -6, mu: 1, by: vec![(0, 2)], ..q.invariants[0].clone() });
+        q.proofs.insert(1, Proof { node: down, what: What::Kept(1), mu: 1, terms: vec![(HELD | 1, 1)] });
+        q.proofs.insert(3, Proof { node: up, what: What::Kept(1), mu: 1, terms: vec![(2, 2)] });
+    };
+    refused(&p, "多带一条只靠自己的", &more, "第 1 条不变式没有用上");
+    // 除数那里两条都用上（3 × (seen - 4) 减去两条，剩 -3）：放行，一步不差。只用新的那一条，原来那条就成了多余的。
+    let mut both = p.clone();
+    more(&mut both);
+    (both.proofs[4].mu, both.proofs[4].terms) = (3, vec![(HELD, 1), (HELD | 1, 1)]);
+    assert_eq!(check(both.clone()).unwrap().steps(), ok_too.steps());
+    refused(&both, "只用新的那一条", &|q| (q.proofs[4].mu, q.proofs[4].terms) = (2, vec![(HELD | 1, 1)]), "第 0 条不变式没有用上");
+}
+
+/// 不变式过分岔：每一支末尾都得算数。少一支的理由，出了 `if` 它就不算数，后面凭它的理由不认。
+#[test]
+fn an_invariant_crosses_a_branch_only_if_every_arm_keeps_it() {
+    const USE: &str = "if 100 / (4 - seen) > 30 { return Finding::hit(\"多\"); }";
+    // 变量依次是 text、seen、line。加的那一支凭条件（第 2 条关系），减的那一支凭不变式自己，除数凭不变式。
+    let p = reading(&format!("let mut seen = 0; for line in text.lines() {{ if line == \"x\" {{ if seen < 3 {{ seen += 1; }} }} else {{ seen -= 1; }} {USE} }}"));
+    assert_eq!(p.proofs.iter().map(|q| (q.what, q.mu, q.terms.clone())).collect::<Vec<_>>(), [(What::Kept(0), 1, vec![(2, 1)]), (What::Kept(0), 1, vec![(HELD, 1)]), (What::Lower, 1, vec![(HELD, 1)])]);
+    check(p.clone()).unwrap();
+    let refused = |p: &Program, what: &str, edit: &dyn Fn(&mut Program), why: &str| {
+        let mut q = p.clone();
+        edit(&mut q);
+        let refusal = check(q).expect_err(what);
+        assert!(refusal.layer == Layer::Bounds && refusal.msg.contains(why), "{what}: {refusal}");
+    };
+    // 拿掉减的那一支的理由：转一圈还是守得住（只减不加），可那一支末尾它不算数，出了 if 也就不算数。
+    refused(&p, "减的那一支不带理由", &|q| _ = q.proofs.remove(1), "还不知道的关系");
+    refused(&p, "加的那一支不带理由", &|q| _ = q.proofs.remove(0), "还不知道的关系");
+
+
+    // 前端不会给的理由，几丁也得拒。不变式是 count <= i。`count = i - 0` 带着“过了它还成立”的理由，前端放行；
+    // 拿它的理由安到写成 `count = i + 1` 的程序上：两个程序只差一个符号、一个数字，表达式的编号一个不差。
+    let forged = |inside: &str| {
+        let text = |by: &str| {
+            let inside = inside.replace("SET", &format!("count = i {by};"));
+            format!("let Some(n) = text.trim().parse_int() else {{ return Finding::skipped(\"不是数字\"); }}; if n < 0 || n > 100 {{ return Finding::skipped(\"不合适\"); }} let mut count = 0; for i in 0..n {{ {inside} if 100 / (i - count + 1) > 5 {{ return Finding::hit(\"多\"); }} }}")
+        };
+        let good = reading(&text("- 0"));
+        let kept: Vec<usize> = (0..good.proofs.len()).filter(|at| matches!(good.proofs[*at].what, What::Kept(_))).collect();
+        assert!(!kept.is_empty(), "{inside}");
+        let source = format!("check t() -> Finding reads \"/etc/x\" budget steps 100_000, bytes 1K total {{ let Ok(text) = fs::read(\"/etc/x\", max: 1K) else {{ return Finding::skipped(\"读不了\"); }}; {} Finding::pass() }}", text("+ 1"));
+        assert!(wye_bounds::check_source(&source, None).is_err(), "{inside}");
+        let mut bad = wye_types::check_source(&source).unwrap();
+        (bad.moving, bad.invariants, bad.proofs) = (true, good.invariants.clone(), good.proofs.clone());
+        // 原样安上去：那一句过不了。
+        let refusal = check(bad.clone()).expect_err(inside);
+        assert!(refusal.msg.contains("过了这一句赋值不一定还成立"), "{inside}: {refusal}");
+        // 去掉那一句的理由（第一条）：后面凭不变式的那一条不认。
+        bad.proofs.remove(kept[0]);
+        let refusal = check(bad).expect_err(inside);
+        assert!(refusal.layer == Layer::Bounds && refusal.msg.contains("还不知道的关系"), "{inside}: {refusal}");
+    };
+    // 一支里弄坏了：出了 if 不算数。
+    forged("if i > 3 { SET }");
+    forged("if i > 3 { if i > 4 { SET } } else if i > 2 { }");
+    // 先弄坏了，后面只有一支把它重新说成立：另一支末尾不算数，出了 if 也不算数。
+    forged("SET if i > 3 { count = i; }");
+    forged("SET if i > 3 { count = i; } else if i > 2 { count = 0; } else if i > 1 { }");
+    // `&&` 的右边、match 的一支。
+    forged("if i > 3 && { SET true } { }");
+    forged("match text.strip_prefix(\"a\") { Some(_) => { SET } None => {} }");
+    forged("SET match text.strip_prefix(\"a\") { Some(_) => { count = i; } None => {} }");
 }
 
 /// 数组：类型、造数组、取下标、收成数组、说下标的理由、占的内存，改动任何一处都拒。

@@ -1,0 +1,23 @@
+// 期望 17:18 下标可能超出数组 `lines` 的长度
+// 其实不会越界：到下一圈 i 也加了 1。可“过了这一句赋值还成立”说的是当圈——`next = i + 1` 以后 next 比 i 大，
+// 要到下一圈才又不比它大。这种关系现在说不出来：先用、后改成 `next = i` 的写法是通的。
+check t() -> Finding
+    reads "/etc/x"
+    budget steps 200_000, bytes 8K
+    total
+{
+    let Ok(text) = fs::read("/etc/x", max: 4K) else {
+        return Finding::skipped("读不了");
+    };
+    let Some(lines) = text.lines().collect(max: 64) else {
+        return Finding::skipped("太多");
+    };
+    let mut next = 0;
+    for i in 0..lines.len() {
+        if lines[next] == lines[i] {
+            return Finding::hit("有");
+        }
+        next = i + 1;
+    }
+    Finding::pass()
+}

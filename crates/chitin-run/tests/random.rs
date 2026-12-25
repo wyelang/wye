@@ -22,6 +22,7 @@ use wye_core::ir::{Block, Expr, ExprKind, Iter, Limit, Program, Proof, Stmt, Wha
 use wye_core::stdlib::Func;
 use wye_core::ty::Ty;
 use wye_core::pack;
+use wye_core::rules::HELD;
 
 mod gen;
 use gen::{Gen, Rng, DIR, FILES};
@@ -94,6 +95,11 @@ struct Tally {
     tampered: u32,
     tampered_still_fine: u32,
     tampered_refused: u32,
+    /// 放行的里面，关系里算上了可变变量的；带着不变式的；有不变式靠理由过了赋值的；改坏的时候动的是不变式的。
+    moving: u32,
+    with_invariants: u32,
+    with_kept: u32,
+    tampered_invariants: u32,
     /// 上界太大、没有真的去跑的。
     too_long: u32,
     runs: u32,
@@ -209,11 +215,76 @@ fn go(admitted: &Admitted, system: &Sandbox, rng: &mut Rng, tally: &mut Tally, s
 /// 上界超过这么多步的不跑：没开优化时一秒大约只有几千万步。
 const MOST_STEPS: u64 = if cfg!(debug_assertions) { 3_000_000 } else { 200_000_000 };
 
+/// 把程序带着的不变式随便改一处：说得松一点、紧一点、挂到别处、换个理由。
+fn spoil(program: &mut Program, rng: &mut Rng) {
+    let held = &mut program.invariants;
+    let i = rng.below(held.len());
+    if held[i].terms.is_empty() {
+        held.remove(i);
+        return;
+    }
+    let bump = |n: i64, rng: &mut Rng| [n.wrapping_add(1), n.wrapping_sub(1), n.wrapping_neg(), 0, i64::MIN, i64::MAX][rng.below(6)];
+    match rng.below(14) {
+        0 => _ = held.remove(i),
+        1 | 2 => held[i].constant = bump(held[i].constant, rng),
+        3 | 4 => {
+            let j = rng.below(held[i].terms.len());
+            held[i].terms[j].1 = bump(held[i].terms[j].1, rng)
+        }
+        5 => {
+            let j = rng.below(held[i].terms.len());
+            let id = &mut held[i].terms[j].0;
+            *id = if rng.chance(50) { id.wrapping_add(1) } else { id.saturating_sub(1) }
+        }
+        6 => {
+            let j = rng.below(held[i].terms.len());
+            held[i].terms.remove(j);
+        }
+        7 => held[i].mu = [0, 2, 3, u64::MAX][rng.below(4)],
+        // 两边同乘一个数：说的是同一回事。
+        8 => {
+            held[i].mu = held[i].mu.saturating_mul(2);
+            held[i].by.iter_mut().for_each(|t| t.1 = t.1.saturating_mul(2));
+        }
+        9 => held[i].by.clear(),
+        10 if !held[i].by.is_empty() => {
+            let j = rng.below(held[i].by.len());
+            let t = &mut held[i].by[j];
+            match rng.below(5) {
+                0 => t.1 = t.1.wrapping_add(1),
+                1 => t.0 = t.0.wrapping_add(1),
+                2 => t.0 = t.0.saturating_sub(1),
+                3 => t.0 ^= HELD,
+                _ => t.1 = 0,
+            }
+        }
+        11 => held[i].node = if rng.chance(50) { held[i].node.wrapping_add(1) } else { held[i].node.saturating_sub(1) },
+        // 再带一条差不多的。
+        12 => {
+            let mut extra = held[i].clone();
+            extra.constant = extra.constant.saturating_add(1 + rng.below(3) as i64);
+            held.insert(if rng.chance(90) { i + 1 } else { i }, extra);
+        }
+        _ => {
+            let j = rng.below(held.len());
+            held.swap(i, j)
+        }
+    }
+}
+
 /// 把程序带着的理由随便改一处。改出来的多半不成立，有的连样子都不对。
 fn tamper(program: &mut Program, rng: &mut Rng) {
+    // 带着不变式的，一半的时候改不变式；偶尔把“关系里算不算可变的变量”拨到另一边。
+    if !program.invariants.is_empty() && rng.chance(50) {
+        return spoil(program, rng);
+    }
+    if rng.chance(3) {
+        program.moving = !program.moving;
+        return;
+    }
     let proofs = &mut program.proofs;
     let i = rng.below(proofs.len());
-    let what = |rng: &mut Rng| [What::Upper, What::Lower, What::Span, What::Requires(rng.below(3) as u32), What::Ensures(rng.below(3) as u32), What::Index][rng.below(6)];
+    let what = |rng: &mut Rng| [What::Upper, What::Lower, What::Span, What::Requires(rng.below(3) as u32), What::Ensures(rng.below(3) as u32), What::Index, What::Kept(rng.below(3) as u32)][rng.below(7)];
     match rng.below(14) {
         0 | 1 => _ = proofs.remove(i),
         2 => proofs[i].mu = [0, 1, 2, 3, u64::MAX][rng.below(5)],
@@ -266,15 +337,19 @@ fn tampered(program: &Program, seed: u64, tally: &mut Tally, text: &str) {
                 tamper(&mut changed, &mut rng)
             }
         });
-        if changed.proofs == program.proofs {
+        if changed.proofs == program.proofs && changed.invariants == program.invariants && changed.moving == program.moving {
             continue;
         }
         tally.tampered += 1;
+        tally.tampered_invariants += u32::from(changed.invariants != program.invariants);
         changed.contract.steps = Some(Limit { value: u64::MAX, at });
         changed.contract.bytes = Some(Limit { value: u64::MAX, at });
         let shown = || format!("{text}
 原来的理由：{:?}
-改成了：{:?}", program.proofs, changed.proofs);
+{:?}
+改成了：{:?}
+{:?}
+算上可变的变量：{}", program.proofs, program.invariants, changed.proofs, changed.invariants, changed.moving);
         let front = wye_bounds::measure_on_this_stack(&changed);
         let back = chitin::check_on_this_stack(changed.clone());
         let (worst, admitted) = match (front, back) {
@@ -459,6 +534,7 @@ fn round(seed: u64, tally: &mut Tally) {
     let admitted = chitin::admit_on_this_stack(&package).unwrap_or_else(|e| panic!("前端放行了，几丁没有：{e}\n{text}"));
     assert_eq!((admitted.steps(), admitted.bytes()), (worst.steps, worst.bytes), "{text}");
     assert_eq!(admitted.program().proofs, program.proofs, "{text}");
+    assert_eq!((admitted.program().moving, &admitted.program().invariants), (program.moving, &program.invariants), "{text}");
     program.contract.steps = Some(Limit { value: worst.steps - 1, at });
     assert!(chitin::check_on_this_stack(program.clone()).is_err(), "{text}");
     tally.admitted += 1;
@@ -466,11 +542,19 @@ fn round(seed: u64, tally: &mut Tally) {
     tally.with_relations += u32::from(related);
     tally.with_arrays += u32::from(arrays);
     tally.with_index_proofs += u32::from(program.proofs.iter().any(|p| p.what == What::Index));
-    // 修复是版本 6 的包；别的里面，用了数组的是版本 4，没用的还是原来的版本。
+    // 关系里算上了可变变量的是版本 7（修复是 8）。不算的里面：修复是版本 6 的包；别的里面，用了数组的是版本 4，没用的还是原来的版本。
     let fix = program.is_fix();
     assert_eq!(text.starts_with("fix ") || text.contains(" fix t()"), fix, "{text}");
-    assert_eq!(package.get(4) == Some(&6), fix, "{text}");
-    assert!(fix || (package.get(4) == Some(&4)) == arrays, "{text}");
+    let version = package.get(4).copied();
+    assert_eq!(version >= Some(7), program.moving, "{text}");
+    assert_eq!(version == Some(6) || version == Some(8), fix, "{text}");
+    assert!(fix || program.moving || (version == Some(4)) == arrays, "{text}");
+    // 算上可变变量，是因为不算过不了：总带着理由。不变式只有这样的程序才有。
+    assert!(!program.moving || !program.proofs.is_empty(), "{text}");
+    assert!(program.moving || program.invariants.is_empty(), "{text}");
+    tally.moving += u32::from(program.moving);
+    tally.with_invariants += u32::from(!program.invariants.is_empty());
+    tally.with_kept += u32::from(program.proofs.iter().any(|p| matches!(p.what, What::Kept(_))));
     assert!(admitted.program().is_fix() == fix && admitted.program().contract.acts().count() == program.contract.acts().count(), "{text}");
     tally.fixes += u32::from(fix);
     if fix {
@@ -813,7 +897,8 @@ fn front_end_chitin_and_the_real_run_agree() {
     println!("靠关系算出来的：放行的里面 {} 个带着理由（{} 个的契约里写了关系），拒绝的里面 {} 个带着理由（{} 个的契约里写了关系）", sum(|t| t.with_proofs), sum(|t| t.with_relations), sum(|t| t.refused_with_proofs), sum(|t| t.refused_with_relations));
     println!("数组：放行的里面 {} 个用了（{} 个的下标靠理由才过），拒绝的里面 {} 个用了", sum(|t| t.with_arrays), sum(|t| t.with_index_proofs), sum(|t| t.refused_with_arrays));
     println!("修复：放行的里面 {} 个是；执行 {} 次：改了 {}（{} 次留下两处以上，去掉 SUID、SGID 位的留下 {} 处），不用改 {}，没改成 {}，改回去了 {}；做了又改回去 {} 次；把回执的交代改坏 {} 回，两边都拒", sum(|t| t.fixes), sum(|t| t.fix_runs), sum(|t| t.done), sum(|t| t.several), sum(|t| t.demoted), sum(|t| t.nothing), sum(|t| t.failed), sum(|t| t.reverted), sum(|t| t.undone), sum(|t| t.unsettled));
-    println!("把理由改坏 {} 回：两边都拒 {} 回，两边都还放行 {} 回", sum(|t| t.tampered), sum(|t| t.tampered_refused), sum(|t| t.tampered_still_fine));
+    println!("把理由改坏 {} 回（{} 回改的是不变式）：两边都拒 {} 回，两边都还放行 {} 回", sum(|t| t.tampered), sum(|t| t.tampered_invariants), sum(|t| t.tampered_refused), sum(|t| t.tampered_still_fine));
+    println!("关系里算上了可变的变量：放行的里面 {} 个（{} 个带着不变式，{} 个里有不变式靠理由过了赋值）", sum(|t| t.moving), sum(|t| t.with_invariants), sum(|t| t.with_kept));
     println!("放行 {admitted}（其中 {} 个带函数，{} 个太长没跑），拒绝 {refused}，造坏了 {}；执行 {} 次：没发现 {}，命中 {}，查不了 {}；正好花到上界 {} 次，最接近的到了 {:.1}%", sum(|t| t.with_functions), sum(|t| t.too_long), sum(|t| t.discarded), sum(|t| t.runs), sum(|t| t.pass), sum(|t| t.hit), sum(|t| t.skipped), sum(|t| t.exact), closest * 100.0);
     // 造出来的程序不能一边倒，不然等于没测。
     assert!(admitted as u64 * 3 > count && refused as u64 * 50 > count, "{admitted} {refused}");
@@ -822,6 +907,7 @@ fn front_end_chitin_and_the_real_run_agree() {
     assert!(sum(|t| t.with_proofs) as u64 * 30 > count && sum(|t| t.with_relations) as u64 * 60 > count, "带理由的太少");
     assert!(sum(|t| t.with_arrays) as u64 * 20 > count && sum(|t| t.refused_with_arrays) as u64 * 50 > count && sum(|t| t.with_index_proofs) as u64 * 300 > count, "用数组的太少");
     assert!(sum(|t| t.tampered_refused) > 0 && sum(|t| t.tampered_still_fine) > 0, "改坏的理由没有测到两头");
+    assert!(sum(|t| t.moving) as u64 * 50 > count && sum(|t| t.with_invariants) as u64 * 100 > count && sum(|t| t.with_kept) as u64 * 300 > count && sum(|t| t.tampered_invariants) > 0, "带不变式的太少");
     assert!(sum(|t| t.fixes) as u64 * 40 > count && sum(|t| t.kept) > 0 && sum(|t| t.nothing) > 0 && sum(|t| t.failed) > 0 && sum(|t| t.reverted) > 0 && sum(|t| t.undone) > 0, "修复没有测到各种结局");
     assert!(sum(|t| t.several) > 0 && sum(|t| t.demoted) > 0 && sum(|t| t.unsettled) > 0, "修复没有测到两种动作、两处改动、改坏的交代");
     assert!(sum(|t| t.pass) > 0 && sum(|t| t.hit) > 0 && sum(|t| t.skipped) > 0 && sum(|t| t.exact) > 0);

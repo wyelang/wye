@@ -1,0 +1,31 @@
+// 期望 26:18 除数可能是 0
+// 其实不会是 0：i 大于 50 的时候一定也大于 2，count 刚加完就又清零了。可这要把两个 if 连起来看，
+// 检查器是一支一支看的：头一个 if 以后“count 不比 i 大”说不成了，后一个 if 只有一支把它重新说成立。
+check t() -> Finding
+    reads "/etc/x"
+    budget steps 200_000, bytes 4K
+    total
+{
+    let Ok(text) = fs::read("/etc/x", max: 4K) else {
+        return Finding::skipped("读不了");
+    };
+    let Some(n) = text.trim().parse_int() else {
+        return Finding::skipped("不是数字");
+    };
+    if n < 0 || n > 100 {
+        return Finding::skipped("不合适");
+    }
+    let mut count = 0;
+    for i in 0..n {
+        if i > 50 {
+            count += 1;
+        }
+        if i > 2 {
+            count = 0;
+        }
+        if 100 / (i - count + 1) > 5 {
+            return Finding::hit("多");
+        }
+    }
+    Finding::pass()
+}

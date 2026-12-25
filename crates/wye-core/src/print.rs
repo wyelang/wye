@@ -59,13 +59,30 @@ pub fn program(p: &Program) -> S {
                     What::Requires(k) => format!("requires-{k}"),
                     What::Ensures(k) => format!("ensures-{k}"),
                     What::Index => "index".to_string(),
+                    What::Kept(k) => format!("kept-{k}"),
                 };
-                let terms = proof.terms.iter().map(|(fact, by)| S::list(&format!("k{fact}"), [S::atom(by.to_string())]));
-                S::list(&format!("@{}", proof.node), [S::atom(what), S::atom(proof.mu.to_string())].into_iter().chain(terms))
+                S::list(&format!("@{}", proof.node), [S::atom(what), S::atom(proof.mu.to_string())].into_iter().chain(proof.terms.iter().map(cited)))
             }),
         )
     });
-    S::list("core", [S::atom(p.version().to_string()), head, contract(&p.contract), S::list("locals", locals)].into_iter().chain(funcs).chain([block(&p.body)]).chain(proofs))
+    // 不变式：挂在第几个表达式（循环的结尾）上，“各项加起来 ≤ 0”，然后是进循环时成立的理由。
+    let invariants = (!p.invariants.is_empty()).then(|| {
+        S::list(
+            "invariants",
+            p.invariants.iter().map(|inv| {
+                let terms = inv.terms.iter().map(|(id, c)| S::list(&format!("${id}"), [S::atom(c.to_string())]));
+                let held = S::list("<=0", terms.chain([S::atom(inv.constant.to_string())]));
+                S::list(&format!("@{}", inv.node), [held, S::atom(inv.mu.to_string())].into_iter().chain(inv.by.iter().map(cited)))
+            }),
+        )
+    });
+    S::list("core", [S::atom(p.version().to_string()), head, contract(&p.contract), S::list("locals", locals)].into_iter().chain(funcs).chain([block(&p.body)]).chain(proofs).chain(invariants))
+}
+
+/// 理由里用到的一条：`k3` 是记下的第 3 条关系，`i3` 是不变式表里的第 3 条；后面是乘数。
+fn cited((fact, by): &(u32, u64)) -> S {
+    let name = if fact & crate::rules::HELD == 0 { format!("k{fact}") } else { format!("i{}", fact & !crate::rules::HELD) };
+    S::list(&name, [S::atom(by.to_string())])
 }
 
 fn contract(c: &Contract) -> S {

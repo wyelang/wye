@@ -895,8 +895,9 @@ impl Gen {
     fn stmt(&mut self, depth: u32) -> String {
         const TYPES: [T; 10] = [T::Int, T::Int, T::Bool, T::Str, T::Str, T::Lines, T::OptStr, T::Pair, T::OptPair, T::OptInt];
         let d = depth.saturating_sub(1);
-        match self.rng.below(if depth == 0 { 4 } else { 26 }) {
+        match self.rng.below(if depth == 0 { 4 } else { 27 }) {
             19 => self.related(d),
+            26 => self.counted(d),
             21 | 22 => {
                 // 收成数组。多出来就是 None。
                 let (e, v, bail) = (self.expr(T::Lines, 2), self.fresh(), self.leave());
@@ -1117,6 +1118,160 @@ impl Gen {
             }
             _ => String::new(),
         }
+    }
+
+    /// 可变的整数和别的数之间的关系。只看各自的范围算不出来，要靠“比过以后没有再赋值”“转了几圈它最多加了几”。
+    /// 有几种是故意说过了头的（比完又加、加得比说的快、在循环外面比）：两边都该拒。
+    /// 循环体里随便造的那几句，少数时候也看得见这个计数器，会给它赋别的值。
+    fn counted(&mut self, depth: u32) -> String {
+        let c = self.fresh();
+        let arrays = self.has(T::Strs) || self.has(T::Nums);
+        let (exposed, mut wild) = (self.rng.chance(15), false);
+        let counter = |wild: bool| Var { name: c.clone(), ty: T::Int, mutable: true, used: true, wild };
+        let text = match self.rng.below(15) {
+            // 数到一个数为止：每次加之前都比过，所以出了循环它不比那个数大。比得松了、加得多了就不行。
+            10 | 11 => {
+                let k = self.rng.pick(&["3", "10", "100"]);
+                let (cond, l, v) = (self.expr(T::Bool, 1), self.fresh(), self.fresh());
+                let lines = self.expr(T::Lines, 2);
+                let (guard, step) = [("<", "1"), ("<", "1"), ("<", "1"), ("<", "1"), ("<=", "1"), ("<", "2")][self.rng.below(6)];
+                let mut first = if self.rng.chance(50) { format!("if {c} {guard} {k} && {cond} {{ {c} += {step}; }} ") } else { format!("if !({c} {guard} {k}) {{ break; }} if {cond} {{ {c} += {step}; }} ") };
+                // 同一圈里再加一次、或者先减一次：前一处赋值把不变式作废了，后一处照样得说得成。
+                match self.rng.below(16) {
+                    0 => first = format!("{first}if {c} < {k} {{ {c} += 1; }} "),
+                    1 => first = format!("if {cond} {{ {c} -= 1; }} {first}"),
+                    2 => first = format!("{first}if {cond} {{ {c} += 1; }} "),
+                    // 两支各有各的赋值：每一支末尾都说得成，出了 if 才说得成。
+                    3 | 4 => first = format!("if {cond} {{ if {c} < {k} {{ {c} += 1; }} }} else {{ {c} = 0; }} "),
+                    5 => first = format!("if {cond} {{ if {c} < {k} {{ {c} += 1; }} }} else {{ {c} += 1; }} "),
+                    6 => first = format!("if {cond} {{ {c} = {k}; }} else if {c} < {k} {{ {c} += 1; }} "),
+                    7 => first = format!("if {c} < {k} && {cond} {{ {c} += 1; }} else {{ {c} = 0; }} "),
+                    // 加完就去下一圈：后面的代码看到的是没加过的样子。
+                    8 => first = format!("if {cond} {{ if {c} < {k} {{ {c} += 1; }} continue; }} "),
+                    9 => first = format!("if {cond} {{ {c} += 1; continue; }} "),
+                    _ => {}
+                }
+                // 有时候在循环里面、赋值的后面就用。
+                if self.rng.chance(35) {
+                    first = format!("{first}if 1000 / ({k} + 1 - {c}) > 7 {{ }} ");
+                }
+                if exposed {
+                    self.vars.push(counter(wild));
+                }
+                let body = self.after(&l, T::Str, &lines, &first, depth);
+                self.declare(&v, T::Int, false, false);
+                format!("let mut {c} = 0; {body}let {v} = 1000 / ({k} + 1 - {c}); ")
+            }
+            // 下标记着“上一个”：直接赋成循环变量，不比它大。赋成别的就不一定了。
+            12 if arrays => {
+                let ty = if self.has(T::Strs) && (!self.has(T::Nums) || self.rng.chance(60)) { T::Strs } else { T::Nums };
+                let (a, i, cond) = (self.expr(ty, 0), self.fresh(), self.expr(T::Bool, 1));
+                let to = [i.clone(), i.clone(), i.clone(), i.clone(), format!("{i} + 1"), "0".to_string(), format!("{i} - 1")][self.rng.below(7)].clone();
+                if exposed {
+                    self.vars.push(counter(wild));
+                }
+                let body = self.after(&i, T::Int, &format!("0..{a}.len()"), &format!("if {a}[{c}] == {a}[{i}] {{ }} if {cond} {{ {c} = {to}; }} "), depth);
+                format!("let mut {c} = 0; {body}")
+            }
+            // 下标往前走，走之前看还有没有下一个：出了循环它还在数组里面。
+            13 if arrays => {
+                let ty = if self.has(T::Strs) && (!self.has(T::Nums) || self.rng.chance(60)) { T::Strs } else { T::Nums };
+                let (a, l, cond) = (self.expr(ty, 0), self.fresh(), self.expr(T::Bool, 1));
+                let lines = self.expr(T::Lines, 2);
+                let ahead = self.rng.pick(&["1", "1", "1", "1", "0"]);
+                if exposed {
+                    self.vars.push(counter(wild));
+                }
+                let body = self.after(&l, T::Str, &lines, &format!("if {c} + {ahead} < {a}.len() && {cond} {{ {c} += 1; }} "), depth);
+                format!("let mut {c} = 0; if {a}.len() > 0 {{ {body}if {a}[{c}] == {a}[0] {{ }} }} ")
+            }
+            // 先比过再拿来当圈数；中间有时又给它赋了值。
+            0 | 1 => {
+                let (e, i) = (self.expr(T::Int, 2), self.fresh());
+                let hi = self.rng.pick(&["9", "50", "1000"]);
+                let between = match self.rng.below(12) {
+                    0 => format!("{c} += 1; "),
+                    1 => format!("{c} -= 1; "),
+                    2 => format!("if {c} > 3 {{ {c} = 2; }} "),
+                    _ => String::new(),
+                };
+                wild = true;
+                if exposed {
+                    self.vars.push(counter(wild));
+                }
+                let body = self.after(&i, T::Int, &format!("0..{c}"), "", depth);
+                format!("let mut {c} = {e}; if {c} > 0 && {c} <= {hi} {{ {between}{body}}} ")
+            }
+            // 数组的下标是个计数器。
+            2..=5 if arrays => {
+                let ty = if self.has(T::Strs) && (!self.has(T::Nums) || self.rng.chance(60)) { T::Strs } else { T::Nums };
+                let (a, i) = (self.expr(ty, 0), self.fresh());
+                if exposed {
+                    self.vars.push(counter(wild));
+                }
+                let step = self.rng.pick(&["1", "1", "1", "1", "1", "1", "2"]);
+                let same = format!("{a}[{c}] == {a}[{c}]");
+                let out = match self.rng.below(12) {
+                    // 每次用之前都比。
+                    0 | 1 | 4..=6 => {
+                        let lines = self.expr(T::Lines, 2);
+                        self.after(&i, T::Str, &lines, &format!("if {c} < {a}.len() {{ if {same} {{ {c} += {step}; }} }} "), depth)
+                    }
+                    // 比完先加了再用。
+                    2 => {
+                        let lines = self.expr(T::Lines, 2);
+                        self.after(&i, T::Str, &lines, &format!("if {c} < {a}.len() {{ {c} += 1; if {same} {{ }} }} "), depth)
+                    }
+                    // 在循环外面比。
+                    3 => {
+                        let lines = self.expr(T::Lines, 2);
+                        let body = self.after(&i, T::Str, &lines, &format!("if {same} {{ {c} += {step}; }} "), depth);
+                        format!("if {c} < {a}.len() {{ {body}}} ")
+                    }
+                    // 不比：转一圈最多加一，所以不比循环变量大。加得快了就不行。
+                    _ => {
+                        let cond = self.expr(T::Bool, 1);
+                        self.after(&i, T::Int, &format!("0..{a}.len()"), &format!("if {same} && {cond} {{ {c} += {step}; }} "), depth)
+                    }
+                };
+                format!("let mut {c} = 0; {out}")
+            }
+            // 数数：出了循环（或者在循环里、加之前）拿它和圈数比。
+            _ => {
+                let n = if self.rng.chance(30) { self.steady() } else { None }.unwrap_or_else(|| self.rng.pick(&["3", "10", "100"]).to_string());
+                let (step, slack) = (self.rng.pick(&["1", "1", "1", "1", "1", "1", "2", "3"]), self.rng.pick(&["1", "1", "1", "2", "3"]));
+                let lo = self.rng.pick(&["0", "0", "0", "0", "0", "0", "0", "0", "1", "-2"]);
+                let (cond, i, v) = (self.expr(T::Bool, 1), self.fresh(), self.fresh());
+                let start = self.rng.pick(&["0", "0", "0", "0", "0", "0", "0", "1"]);
+                if exposed {
+                    self.vars.push(counter(wild));
+                }
+                let inside = self.rng.chance(30);
+                let first = if inside { format!("if 1000 / ({slack} * {i} - {c} + 1) > 3 && {cond} {{ {c} += {step}; }} ") } else { format!("if {cond} {{ {c} += {step}; }} ") };
+                let mut out = format!("let mut {c} = {start}; {}", self.after(&i, T::Int, &format!("{lo}..{n}"), &first, depth));
+                if !inside {
+                    self.declare(&v, T::Int, false, false);
+                    out += &format!("let {v} = 1000 / ({slack} * {n} - {c} + 1); ");
+                }
+                out
+            }
+        };
+        if !exposed {
+            self.vars.push(counter(wild));
+        }
+        text
+    }
+
+    /// 一个循环：循环体最前面先放 `first`，后面是随便造的几句。
+    fn after(&mut self, v: &str, item: T, over: &str, first: &str, depth: u32) -> String {
+        let mark = self.vars.len();
+        let used = first.contains(&format!(" {v} "));
+        self.vars.push(Var { name: v.into(), ty: item, mutable: false, used, wild: false });
+        self.loops += 1;
+        let body = self.block(depth);
+        self.loops -= 1;
+        let rest = self.close(mark);
+        format!("for {v} in {over} {{ {first}{rest}{} ", &body[2..])
     }
 
     fn looped(&mut self, v: &str, item: T, over: &str, depth: u32) -> String {

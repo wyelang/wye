@@ -1,0 +1,17 @@
+// 期望 12:24 下标可能超出数组 `want` 的长度
+// 比完以后、还在条件里面就给 next 赋了值：比过的不算数。
+check t() -> Finding
+    budget steps 200_000, bytes 1K
+    total
+{
+    let Some(want) = "a,b,c".split(",").collect(max: 8) else {
+        return Finding::skipped("太多");
+    };
+    let mut next = 0;
+    if next < want.len() && { next = 7; true } {
+        if "a" == want[next] {
+            return Finding::hit("有");
+        }
+    }
+    Finding::pass()
+}

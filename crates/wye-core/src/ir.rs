@@ -23,6 +23,10 @@ pub const VERSION_WITH_ARRAYS: u32 = 4;
 /// 多一种类型（回执）。5 是没有回执的那一版修复，不再写、也不再收。
 pub const VERSION_WITH_ACTS: u32 = 6;
 pub const VERSION_WITHOUT_RECEIPTS: u32 = 5;
+/// 7 是关系里算上了可变变量的（[`Program::moving`]）：格式是版本 4 的样子，理由表后面多一张不变式表。
+/// 8 是这样的修复：版本 6 的样子，同样多一张不变式表。
+pub const VERSION_WITH_MOVING: u32 = 7;
+pub const VERSION_WITH_MOVING_ACTS: u32 = 8;
 
 pub type LocalId = u32;
 
@@ -53,6 +57,13 @@ pub struct Program {
     /// 是前端找出来的，不可信：核对的一方照着把系数代进去算一遍，算不出要的结论就拒。
     /// 按（表达式的编号，说的是什么）从小到大排，不重复。大多数程序一条也没有。
     pub proofs: Vec<Proof>,
+    /// 关系里算不算可变的变量。不算的时候（不用它就过得了的程序都是），一次式子里只有不可变的 `Int` 变量和数组的长度；
+    /// 算的时候，可变的 `Int` 变量也能进关系——到它下一次被赋值为止——循环上也才能挂不变式。
+    /// 两种算法记下的关系不一样多，理由里说的“第几条”也就不一样，所以程序要写明自己是哪一种。
+    pub moving: bool,
+    /// 不变式：挂在循环上的关系，每转一圈的开头都成立。和理由一样是前端找出来的，不可信。
+    /// 按（哪个循环，各项，常数）从小到大排，不重复。只有 [`Program::moving`] 的程序能带。
+    pub invariants: Vec<Invariant>,
 }
 
 /// 程序自己定义的函数：给它数据，还你数据，别的什么都不碰。
@@ -135,7 +146,32 @@ pub struct Proof {
     /// 至少是 1。
     pub mu: u64,
     /// （第几条已知的关系，乘数）。关系从现在这一段代码（函数体或者程序体）开头数起；按编号从小到大排，乘数不是 0。
+    /// 编号最高位是 1 的（[`crate::rules::HELD`]）说的是不变式表里的第几条：它现在得正起着作用。
     pub terms: Vec<(u32, u64)>,
+}
+
+/// 不变式：循环每转一圈的开头，`Σ 系数 × 变量 + constant ≤ 0` 都成立。
+///
+/// 变量可以是：这个循环自己的循环变量（只有 `for i in a..b` 有）；进循环时看得见的 `Int` 变量；
+/// 放数组的变量（说的是它的长度）。循环里会变的只能是计数器——循环体里给它赋值的地方都是 `x += d`、`x -= d`。
+///
+/// 核对的一方核对两件事，都只是乘法和加法：
+/// - 进循环时成立：循环变量换成开头 `a`，照 `mu`、`by` 把进循环前已知的关系加起来（和 [`Proof`] 一样）。
+/// - 转一圈以后还成立：循环变量加了 1，每个计数器这一圈最多加多少、最多减多少都取最不利的，式子没有变大。
+///
+/// 循环里它一直起作用，到式子里哪个变量被赋值为止。出了循环，没有循环变量的原样成立；
+/// 有循环变量的，看得出 `a <= b` 的话，把循环变量换成结尾 `b` 的那一条成立。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Invariant {
+    /// 挂在哪个循环上：`for i in a..b` 的 `b`、`for x in 式子` 的那个式子，在 [`crate::walk::exprs`] 里排第几个。
+    pub node: u32,
+    /// （变量，系数）。按变量编号从小到大排，一个变量只出现一次，系数不是 0；至少有一项。
+    pub terms: Vec<(LocalId, i64)>,
+    pub constant: i64,
+    /// 进循环时为什么成立。至少是 1。
+    pub mu: u64,
+    /// （第几条已知的关系，乘数），和 [`Proof::terms`] 一样的写法。
+    pub by: Vec<(u32, u64)>,
 }
 
 /// 一条理由说的是什么。
@@ -153,6 +189,9 @@ pub enum What {
     Ensures(u32),
     /// 这个表达式是下标：它比那个数组的长度小（`下标 - 长度 + 1 ≤ 0`）。
     Index,
+    /// 这个表达式是一句赋值的右边：不变式表里的第几条，过了这一句还成立（把里面被赋值的变量换成新的值，还是 ≤ 0）。
+    /// 要排在最后：同一个表达式上的这一种理由是连着的一段。
+    Kept(u32),
 }
 
 /// 对一个参数的要求。
@@ -192,6 +231,9 @@ impl Program {
     }
 
     pub fn version(&self) -> u32 {
+        if self.moving {
+            return if self.is_fix() { VERSION_WITH_MOVING_ACTS } else { VERSION_WITH_MOVING };
+        }
         if self.is_fix() {
             VERSION_WITH_ACTS
         } else if self.uses_arrays() {

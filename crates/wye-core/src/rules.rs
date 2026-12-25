@@ -28,6 +28,10 @@ pub const MAX_TERMS: usize = 16;
 pub const MAX_RELS: usize = 16;
 /// 一个程序最多带这么多条理由。
 pub const MAX_PROOFS: usize = 4096;
+/// 一个程序最多带这么多条不变式。
+pub const MAX_INVARIANTS: usize = 1024;
+/// 理由里“用到第几条”的编号，最高这一位是 1 的，说的不是记下的关系，是不变式表里的第几条（去掉这一位就是它的编号）。
+pub const HELD: u32 = 1 << 31;
 /// 一个数组最多这么多个成员。
 pub const MAX_ARRAY: u32 = 256;
 /// 一项修复里，要恰好用一次的变量（回执、结论，和装着它们的 `Option`、`Result`）最多这么多个。

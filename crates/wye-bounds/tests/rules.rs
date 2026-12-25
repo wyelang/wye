@@ -638,8 +638,9 @@ fn counters_have_ranges() {
     ok("let mut x = 0; for i in 0..10 { x += i; } if 100 / (x + 1) > 0 { return Finding::hit(\"有\"); }");
     // 加的是从表里读出来的数：端口号不超过 65535，最多 1024 项。
     assert!(worst("sees ports", &format!("let mut x = 0; for l in host::listeners() {{ x += l.port; }} if x * 100_000_000_000 > 0 {{ {HIT} }} {end}")).is_ok());
-    // 乘出来的算不出范围：放进新变量里。
-    assert!(no("let mut x = 1; x *= 2;").contains("超出 Int 范围"));
+    // 乘出来的算不出范围：放进新变量里。乘之前是几要是一眼看得出来（刚赋的值），那就算得出来——见后面说关系的那一条。
+    assert!(no("let mut x = 1; for i in 0..3 { if i > 1 { x *= 2; } }").contains("超出 Int 范围"));
+    ok("let mut x = 1; x *= 2;");
     ok("let x = 1; let x = x * 2;");
     // 算的时候溢出不溢出，看的是它在整个程序里的范围。
     assert!(no("let mut x = 9_223_372_036_854_775_800; for i in 0..10 { if i > 3 { x += 1; } }").contains("超出 Int 范围"));
@@ -887,6 +888,270 @@ fn a_proof_is_checked_not_trusted() {
     assert!(with(&|p| p.push(p[2].clone())).unwrap_err().contains("理由不成样子"));
     assert!(with(&|p| p.swap(0, 1)).unwrap_err().contains("理由不成样子"));
     assert!(with(&|p| p.push(Proof { node: u32::MAX, ..p[2].clone() })).unwrap_err().contains("理由不成样子"));
+}
+
+/// 可变的整数变量本来不进关系。不算它们过不了的程序，再试一次“算上”：提到它的关系到它下一次被赋值为止。
+#[test]
+fn a_mutable_variable_can_be_in_a_relation_until_it_is_assigned() {
+    use wye_core::ir::What;
+    let run = |body: &str| proved("", READS, &format!("{READ} {NUM} {body} {PASS}"));
+    let plain = run("if n == 0 { }").unwrap().0.steps - 5;
+    // 老办法过得了的，还是老样子：不算可变的变量，一条理由都不带。
+    let (_, program) = run("let mut x = 0; for i in 0..10 { if i > 3 { x += 1; } } if x * 900_000_000_000_000_000 > n { }").unwrap();
+    assert!(!program.moving && program.proofs.is_empty() && program.invariants.is_empty());
+
+    // m 在整个程序里什么数都可能（赋过 n）；可在这个 if 里面，它在 1 到 99 之间，而且没有再赋值。
+    // let：语句 1、模式 1、数字 1。第一个 if：语句 1、if 1、比较 3、那一支里的赋值 2。第二个：语句 1、if 1、&& 1、两个比较 6。
+    // for 是块里的一句：语句 1、两头 2；最多 99 圈，每圈 10 步。
+    let guard = format!("let mut m = 10; if n > 3 {{ m = n; }} if m > 0 && m < 100 {{ for i in 0..m {{ if i > 5 {{ {HIT} }} }} }}");
+    let (measured, program) = run(&guard).unwrap_or_else(|d| panic!("{}", d.msg));
+    assert_eq!(measured.steps - plain, 3 + 7 + 9 + 3 + 99 * 10);
+    // 理由只有一条，挂在循环的结尾 `m` 上：它不超过 99（用 m < 100）。从 0 数起，结尾有多小不用管。到那里记下的关系依次是
+    // m <= 10、10 <= m（let；后来 m = n 把它们作废了，位置还留着）、m > 0、m < 100。
+    assert!(program.moving && program.invariants.is_empty());
+    assert_eq!(program.proofs.iter().map(|p| (p.what, p.mu, p.terms.clone())).collect::<Vec<_>>(), [(What::Upper, 1, vec![(3, 1)])]);
+    // 比过以后又赋了值：比过的不算数了。
+    assert!(run(&guard.replace("{ for", "{ m += 1; for")).unwrap_err().msg.contains("不知道它到多大的数为止"));
+    // 在另一支里赋的值，也算赋过（不分先后，只看写在前面还是后面）。
+    assert!(run(&guard.replace("{ for", "{ if n > 7 { m = 3; } for")).unwrap_err().msg.contains("不知道它到多大的数为止"));
+    // 用作废了的那一条当理由：不认。
+    let mut stale = program.clone();
+    stale.proofs[0].terms[0].0 = 0;
+    assert!(measure(&stale).unwrap_err().msg.contains("理由用不上"));
+    // 不算可变变量的话，m 连式子都不算，理由没处挂。
+    let mut still = program.clone();
+    still.moving = false;
+    assert!(measure(&still).unwrap_err().msg.contains("它说的不是一个用加、减、乘一个数字拼起来的式子"));
+    // 算上可变变量，却一条理由也不带：这样的程序只有不算的那一种写法。
+    let mut bare = program.clone();
+    bare.proofs.clear();
+    assert!(measure(&bare).unwrap_err().msg.contains("理由不成样子"));
+
+    // 刚赋的值是几，也是一条关系：`x = 式子` 以后 x 等于那个式子，到下一次赋值为止。
+    assert!(run("let mut x = 1; x = 7; x *= 2; if x > n { }").is_ok());
+    // 乘完以后是几没有记下来（右边有它自己）：再乘一次就不知道了。
+    assert!(run("let mut x = 1; x *= 2; x *= 2; if x > n { }").unwrap_err().msg.contains("超出 Int 范围"));
+    assert!(run("let mut x = 1; for i in 0..3 { if i > 1 { x *= 2; } } if x > n { }").unwrap_err().msg.contains("超出 Int 范围"));
+    // 循环里会被赋值的变量，进循环之前说过的都不算：转到第二圈它已经不是那个数了。
+    let want = "let Some(want) = \"a,b\".split(\",\").collect(max: 8) else { return Finding::skipped(\"太多\"); }; let mut k = 0; if n == 0 { }";
+    assert!(run(&format!("{want} for line in text.lines() {{ if k < want.len() {{ if line == want[k] {{ k += 1; }} }} }}")).is_ok());
+    assert!(run(&format!("{want} if k < want.len() {{ for line in text.lines() {{ if line == want[k] {{ k += 1; }} }} }}")).unwrap_err().msg.contains("下标可能超出"));
+    assert!(run(&format!("{want} for line in text.lines() {{ if k < want.len() {{ k += 1; if line == want[k] {{ }} }} }}")).unwrap_err().msg.contains("下标可能超出"));
+    // 循环里不赋值的，照旧算数。
+    assert!(run(&format!("{want} if k < want.len() {{ for line in text.lines() {{ if line == want[k] {{ {HIT} }} }} }}")).is_ok());
+    // 比完以后、还在同一个条件里就赋了值：比过的不算数。
+    assert!(run(&format!("{want} if k < want.len() && {{ k = 7; true }} {{ if \"a\" == want[k] {{ }} }}")).unwrap_err().msg.contains("下标可能超出"));
+}
+
+/// 循环里会变的计数器，和别的数之间的关系要带进循环里去，靠不变式：进循环时成立，转一圈以后还成立。
+/// 不变式也是找出来的，跟着程序走；核对的时候只做这两件事。
+#[test]
+fn an_invariant_carries_a_relation_through_a_loop() {
+    use wye_core::ir::{Invariant, What};
+    use wye_core::rules::HELD;
+    let run = |body: &str| proved("", READS, &format!("{READ} {NUM} {body} {PASS}"));
+    let plain = run("if n == 0 { }").unwrap().0.steps - 5;
+    const SMALL: &str = "if n < 0 || n > 100 { return Finding::skipped(\"不合适\"); }";
+    // count 最多加 n 次，所以不比 n 大，n - count + 1 不会是 0。光看范围，两个数都在 0 到 100 之间，差可以是 -100。
+    // if 13 步（和 LOW 一样）；let 3 步；for 的头 3 步，最多 100 圈，每圈 10 步（一圈 1、模式 1、if 1、比较 3、赋值 4）；
+    // 最后的 if：语句 1、if 1、比较 1、除法 1、100、加、减、n、count、1、5 一共 7，离开的那一支 4。
+    let body = format!("{SMALL} let mut count = 0; for i in 0..n {{ if i > 3 {{ count += 1; }} }} if 100 / (n - count + 1) > 5 {{ {HIT} }}");
+    let (measured, program) = run(&body).unwrap_or_else(|d| panic!("{}", d.msg));
+    assert_eq!(measured.steps - plain, 13 + 3 + 3 + 100 * 10 + 15);
+    // 变量依次是 text、n、count、i。进循环时记下的关系：n >= 0、n <= 100、count <= 0、0 <= count。
+    // 不变式是 count - i <= 0，进循环时（i 是 0）就是第 2 条关系；转一圈 i 加 1、count 最多加 1，守得住。
+    // 出了循环，i 换成 n：count <= n。除数不小于 1 的理由用的就是它。
+    assert!(program.moving);
+    let [invariant] = program.invariants.as_slice() else { panic!("{:?}", program.invariants) };
+    assert_eq!((invariant.terms.clone(), invariant.constant, invariant.mu, invariant.by.clone()), (vec![(2, 1), (3, -1)], 0, 1, vec![(2, 1)]));
+    assert_eq!(program.proofs.iter().map(|p| (p.what, p.mu, p.terms.clone())).collect::<Vec<_>>(), [(What::Lower, 1, vec![(HELD, 1)])]);
+
+    let with = |edit: &dyn Fn(&mut wye_core::ir::Program)| {
+        let mut changed = program.clone();
+        edit(&mut changed);
+        measure(&changed).map(|m| m.steps).map_err(|d| d.msg)
+    };
+    assert_eq!(with(&|_| {}), Ok(measured.steps));
+    // 说得松一点（count <= i + 1、count <= 2 * i）：两件事都还成立，可出了循环得到的不够用了。
+    assert!(with(&|p| p.invariants[0].constant = -1).unwrap_err().contains("除数可能是 0"));
+    assert!(with(&|p| p.invariants[0].terms[1].1 = -2).unwrap_err().contains("除数可能是 0"));
+    // 说得紧一点（count + 1 <= i）：进循环时就不成立。乘数不对、不给理由，也一样。
+    for edit in [(&|p: &mut wye_core::ir::Program| p.invariants[0].constant = 1) as &dyn Fn(&mut wye_core::ir::Program), &|p| p.invariants[0].terms[0].1 = 2, &|p| p.invariants[0].by.clear(), &|p| p.invariants[0].mu = 2] {
+        assert_eq!(with(edit).unwrap_err(), "程序带着的一条不变式用不上：进循环的时候不一定成立");
+    }
+    // count <= 0：进循环时成立，转一圈就守不住了。
+    assert_eq!(with(&|p| _ = p.invariants[0].terms.pop()).unwrap_err(), "程序带着的一条不变式用不上：转一圈以后不一定还成立");
+    // i 每圈只加 1：2 * count <= i 进得去（进循环时 count 是 0，那条关系用两遍），守不住。
+    assert_eq!(with(&|p| (p.invariants[0].terms[0].1, p.invariants[0].by[0].1) = (2, 2)).unwrap_err(), "程序带着的一条不变式用不上：转一圈以后不一定还成立");
+    // 写得不成样子的理由：乘数是 0、用到一条没有的关系、用到一条不变式（它自己还没起作用）。
+    for edit in [(&|p: &mut wye_core::ir::Program| p.invariants[0].mu = 0) as &dyn Fn(&mut wye_core::ir::Program), &|p| p.invariants[0].by[0].0 = 9, &|p| p.invariants[0].by[0].0 = HELD] {
+        assert!(with(edit).unwrap_err().starts_with("程序带着的一条不变式用不上："));
+    }
+    // 挂错了地方（不是循环）：理由找不到它。
+    assert!(with(&|p| p.invariants[0].node += 1).unwrap_err().contains("理由用不上"));
+    // 多带一条没人用的（i >= 0，成立，也守得住）。
+    let idle = Invariant { terms: vec![(3, -1)], by: Vec::new(), ..invariant.clone() };
+    assert_eq!(with(&|p| p.invariants.push(idle.clone())).unwrap_err(), "程序带着一条用不上的不变式");
+    // 表不成样子：重复、没排好、提到不是整数的变量、系数是 0、不算可变变量却带着不变式。
+    for edit in [
+        (&|p: &mut wye_core::ir::Program| p.invariants.push(p.invariants[0].clone())) as &dyn Fn(&mut wye_core::ir::Program),
+        &|p| p.invariants.insert(0, idle.clone()),
+        &|p| p.invariants[0].terms.swap(0, 1),
+        &|p| p.invariants[0].terms[0].0 = 0,
+        &|p| p.invariants[0].terms[0].1 = 0,
+        &|p| p.invariants[0].terms.clear(),
+        &|p| p.invariants[0].node = u32::MAX,
+        &|p| p.moving = false,
+    ] {
+        assert!(with(edit).unwrap_err().contains("理由不成样子"));
+    }
+
+    // 一圈加 2：count <= 2 * i，出了循环是 count <= 2 * n。
+    assert!(run(&format!("{SMALL} let mut count = 0; for i in 0..n {{ if i > 3 {{ count += 2; }} }} if 100 / (2 * n - count + 1) > 5 {{ {HIT} }}")).is_ok());
+    assert!(run(&format!("{SMALL} let mut count = 0; for i in 0..n {{ if i > 3 {{ count += 2; }} }} if 100 / (n - count + 1) > 5 {{ {HIT} }}")).unwrap_err().msg.contains("除数可能是 0"));
+    // 在循环里面用，要在加之前：加了以后，说过的就不算数了，要等转到下一圈。
+    assert!(run(&format!("{SMALL} let mut count = 0; for i in 0..n {{ if 100 / (i - count + 1) > 5 {{ count += 1; }} }}")).is_ok());
+    assert!(run(&format!("{SMALL} let mut count = 0; for i in 0..n {{ count += 1; if 100 / (i - count + 2) > 5 {{ {HIT} }} }}")).unwrap_err().msg.contains("除数可能是 0"));
+    // 提前 break 出来的也算：那一圈里加没加都不比 n 大。
+    assert!(run(&format!("{SMALL} let mut count = 0; for i in 0..n {{ if i > 3 {{ count += 1; }} if i > 50 {{ break; }} }} if 100 / (n - count + 1) > 5 {{ {HIT} }}")).is_ok());
+    // 循环套循环：里面那一层一圈最多加 1，外面一圈就是最多加 3。
+    assert!(run(&format!("{SMALL} let mut count = 0; for i in 0..n {{ for j in 0..3 {{ if j > i {{ count += 1; }} }} }} if 100 / (3 * n - count + 1) > 5 {{ {HIT} }}")).is_ok());
+    // 直接赋了别的值（见下一条测试）：找得到的不变式是 count <= i + 1，出了循环不够用。
+    assert!(run(&format!("{SMALL} let mut count = 0; for i in 0..n {{ if i > 3 {{ count = i + 1; }} }} if 100 / (n - count + 1) > 5 {{ {HIT} }}")).unwrap_err().msg.contains("除数可能是 0"));
+    // 走一串值的循环没有循环变量：带得进去的只有“转一圈不会变大”的（count >= 0 这样的）。
+    assert!(run(&format!("{SMALL} let mut count = n; for line in text.lines() {{ if line.is_empty() {{ count += 1; }} }} if 100 / (count - n + 1) > 5 {{ {HIT} }}")).is_ok());
+}
+
+/// 不变式还有一种守法：循环体里给它的变量赋值的那一句，带着一条理由说“过了这一句它还成立”——
+/// 把不变式里那个变量换成新的值，照理由从赋值以前知道的关系里加出来。加之前比过的计数器、直接赋成循环变量的下标，靠的是这个。
+#[test]
+fn an_invariant_can_survive_an_assignment() {
+    use wye_core::ir::{Invariant, Program, Proof, What};
+    use wye_core::rules::HELD;
+    let run = |body: &str| proved("", READS, &format!("{READ} {NUM} {body} {PASS}"));
+    let shape = |p: &Program| p.proofs.iter().map(|q| (q.what, q.mu, q.terms.clone())).collect::<Vec<_>>();
+    // 数空行，数到 3 为止。seen 在整个程序里的范围是 0 到“有多少行”；靠不变式 seen <= 3，除数 4 - seen 才不会是 0。
+    const COUNT: &str = "let mut seen = 0; for line in text.lines() { if seen < 3 && line.is_empty() { seen += 1; } }";
+    let (measured, program) = run(&format!("{COUNT} if 100 / (4 - seen) > n {{ }}")).unwrap_or_else(|d| panic!("{}", d.msg));
+    // 和不用除法的比：`if seen > n { }` 是 5 步；这里是语句 1、if 1、比较 1、除法 1、100、减法、4、seen、n，一共 9 步。
+    assert_eq!(measured.steps - run(&format!("{COUNT} if seen > n {{ }}")).unwrap().0.steps, 4);
+    // 变量依次是 text、n、seen、line。关系：seen <= 0、0 <= seen（let；进循环就作废了），条件成立的那一支里 seen <= 2。
+    // 不变式 seen - 3 <= 0 挂在循环上，进循环时凭第 0 条；`seen + 1` 上的理由说它过了这一句还成立，凭的是第 2 条；
+    // 出了循环它还在，除数不小于 1 凭的是它。
+    let [held] = program.invariants.as_slice() else { panic!("{:?}", program.invariants) };
+    assert_eq!((held.terms.clone(), held.constant, held.mu, held.by.clone()), (vec![(2, 1)], -3, 1, vec![(0, 1)]));
+    assert_eq!(shape(&program), [(What::Kept(0), 1, vec![(2, 1)]), (What::Lower, 1, vec![(HELD, 1)])]);
+
+    let with = |p: &Program, edit: &dyn Fn(&mut Program)| {
+        let mut changed = p.clone();
+        edit(&mut changed);
+        measure(&changed).map(|m| m.steps).map_err(|d| d.msg)
+    };
+    assert_eq!(with(&program, &|_| {}), Ok(measured.steps));
+    // 没有那条理由，这一句就照“转一圈最多加 1”算：守不住。
+    assert_eq!(with(&program, &|p| _ = p.proofs.remove(0)).unwrap_err(), "程序带着的一条不变式用不上：转一圈以后不一定还成立");
+    // 理由不对：不凭任何关系；凭一条作废了的；说的是表里没有的不变式。
+    assert_eq!(with(&program, &|p| p.proofs[0].terms.clear()).unwrap_err(), "程序带着的一条不变式用不上：过了一句赋值不一定还成立");
+    assert!(with(&program, &|p| p.proofs[0].terms[0].0 = 0).unwrap_err().starts_with("程序带着的一条不变式用不上："));
+    assert!(with(&program, &|p| p.proofs[0].what = What::Kept(1)).unwrap_err().contains("理由不成样子"));
+    // 挂到别的表达式上：那里不是赋值，没有人查它；这一句又照“最多加 1”算了。
+    assert!(with(&program, &|p| p.proofs[0].node -= 1).is_err());
+    // 说得松一些（seen <= 4）：进得去、过得了赋值，出了循环不够用。说得紧一些（seen <= 2）：过不了赋值。
+    assert!(with(&program, &|p| p.invariants[0].constant = -4).unwrap_err().contains("除数可能是 0"));
+    assert_eq!(with(&program, &|p| p.invariants[0].constant = -2).unwrap_err(), "程序带着的一条不变式用不上：过了一句赋值不一定还成立");
+
+    // 比得松了、加得多了：找得到的不变式是 seen <= 4，不够用。
+    assert!(run(&format!("{} if 100 / (4 - seen) > n {{ }}", COUNT.replace("seen < 3", "seen <= 3"))).unwrap_err().msg.contains("除数可能是 0"));
+    assert!(run(&format!("{} if 100 / (4 - seen) > n {{ }}", COUNT.replace("seen += 1", "seen += 2"))).unwrap_err().msg.contains("除数可能是 0"));
+    // 先比、不够就离开，再加：一样。
+    assert!(run("let mut seen = 0; for line in text.lines() { if seen >= 3 { break; } if line.is_empty() { seen += 1; } } if 100 / (4 - seen) > n { }").is_ok());
+    // 一圈里加两次，各比各的：前一处把不变式作废了，后一处不靠它，靠的是自己的条件。有一处没比就不行。
+    const TWICE: &str = "let mut seen = 0; for line in text.lines() { if seen < 3 && line.is_empty() { seen += 1; } if seen < 3 && line == \"x\" { seen += 1; } } if 100 / (4 - seen) > n { }";
+    let (_, twice) = run(TWICE).unwrap_or_else(|d| panic!("{}", d.msg));
+    // 两处凭的都是“第 2 条”：前一个 if 里记下的出了 if 就没有了，后一个 if 的条件又记在同一个位置上。
+    assert_eq!(shape(&twice), [(What::Kept(0), 1, vec![(2, 1)]), (What::Kept(0), 1, vec![(2, 1)]), (What::Lower, 1, vec![(HELD, 1)])]);
+    assert!(run(&TWICE.replace("seen < 3 && line == \"x\"", "line == \"x\"")).unwrap_err().msg.contains("除数可能是 0"));
+    // 和别的变量比：数到 n 为止，出了循环不比 n 大。
+    const SMALL: &str = "if n < 0 || n > 100 { return Finding::skipped(\"不合适\"); }";
+    assert!(run(&format!("{SMALL} let mut seen = 0; for line in text.lines() {{ if seen < n && line.is_empty() {{ seen += 1; }} }} if 100 / (n - seen + 1) > 5 {{ }}")).is_ok());
+    // 直接赋成循环变量：不比它大。i - last + 1 不会是 0。赋成 i + 1 就说不成了。
+    assert!(run(&format!("{SMALL} let mut last = 0; for i in 0..n {{ if 100 / (i - last + 1) > 5 {{ last = i; }} }}")).is_ok());
+    assert!(run(&format!("{SMALL} let mut last = 0; for i in 0..n {{ if 100 / (i - last + 1) > 5 {{ last = i + 1; }} }}")).unwrap_err().msg.contains("除数可能是 0"));
+
+    // 前面先减一次。减的那一句也带上了理由：seen - 1 <= 3 凭的是不变式自己（它到那一句还算数）。
+    // 加的那一句凭的还是条件（光凭不变式自己说不成：加了 1）。
+    let (measured, program) = run("let mut seen = 0; for line in text.lines() { if line == \"x\" { seen -= 1; } if seen < 3 && line.is_empty() { seen += 1; } } if 100 / (4 - seen) > n { }").unwrap_or_else(|d| panic!("{}", d.msg));
+    assert_eq!(shape(&program), [(What::Kept(0), 1, vec![(HELD, 1)]), (What::Kept(0), 1, vec![(2, 1)]), (What::Lower, 1, vec![(HELD, 1)])]);
+    // 再带一条 2 × seen <= 6：进循环凭第 0 条（乘 2），减的那一句凭它自己，加的那一句凭条件（乘 2）。
+    // 每一件都核对得过，可没有别的理由用到它：“自己过了赋值还成立”不算用到。
+    let (down, up) = (program.proofs[0].node, program.proofs[1].node);
+    let more = |p: &mut Program| {
+        p.invariants.push(Invariant { terms: vec![(2, 2)], constant: -6, mu: 1, by: vec![(0, 2)], ..p.invariants[0].clone() });
+        p.proofs.insert(1, Proof { node: down, what: What::Kept(1), mu: 1, terms: vec![(HELD | 1, 1)] });
+        p.proofs.insert(3, Proof { node: up, what: What::Kept(1), mu: 1, terms: vec![(2, 2)] });
+    };
+    assert_eq!(with(&program, &more).unwrap_err(), "程序带着一条用不上的不变式");
+    // 除数那里两条都用上（3 × (seen - 4) 减去两条，剩 -3）：放行，一步不差。只用新的那一条，原来那条就成了多余的。
+    let both = |p: &mut Program| {
+        more(p);
+        (p.proofs[4].mu, p.proofs[4].terms) = (3, vec![(HELD, 1), (HELD | 1, 1)]);
+    };
+    assert_eq!(with(&program, &both), Ok(measured.steps));
+    let other = |p: &mut Program| {
+        more(p);
+        (p.proofs[4].mu, p.proofs[4].terms) = (2, vec![(HELD | 1, 1)]);
+    };
+    assert_eq!(with(&program, &other).unwrap_err(), "程序带着一条用不上的不变式");
+}
+
+/// 不变式过分岔：`if`、`match`、`let … else`、`&&` / `||` 的右边，每一支（走得到头的）末尾它都算数，出来才算数。
+/// 里面一层循环里动过它，出来就不算数。
+#[test]
+fn an_invariant_crosses_a_branch_when_every_arm_keeps_it() {
+    use wye_core::ir::{Program, What};
+    use wye_core::rules::HELD;
+    let run = |body: &str| proved("", READS, &format!("{READ} {NUM} let mut seen = 0; for line in text.lines() {{ if line.is_empty() {{ }} {body} if 100 / (4 - seen) > n {{ }} }} {PASS}"));
+    let ok = |body: &str| _ = run(body).unwrap_or_else(|d| panic!("{body}\n{}", d.msg));
+    let no = |body: &str| assert!(run(body).err().unwrap_or_else(|| panic!("{body}")).msg.contains("除数可能是 0"), "{body}");
+    // 加之前比过，加完在循环里面接着用。没比的那一支把它弄坏了，就不行。
+    ok("if seen < 3 { seen += 1; }");
+    ok("if line == \"x\" { if seen < 3 { seen += 1; } } else { seen = 0; }");
+    ok("if line == \"x\" { seen = 3; } else if line == \"y\" { if seen < 3 { seen += 1; } } else if line == \"z\" { seen -= 1; }");
+    no("if line == \"x\" { if seen < 3 { seen += 1; } } else { seen += 1; }");
+    no("if line == \"x\" { if seen < 3 { seen += 1; } } else { seen = 4; }");
+    // match 的各支也一样。
+    ok("match line.split_once(\"=\") { Some((key, _)) => { if key == \"x\" && seen < 3 { seen += 1; } } None => { seen = 0; } }");
+    no("match line.split_once(\"=\") { Some((key, _)) => { if key == \"x\" && seen < 3 { seen += 1; } } None => { seen = 4; } }");
+    // 加完就去下一圈、就离开的那一支，后面的代码看不到它。
+    ok("if line == \"x\" { if seen < 3 { seen += 1; } continue; }");
+    ok("let Some(_) = line.parse_int() else { if seen < 3 { seen += 1; } continue; };");
+    ok("if line == \"x\" { seen = 0; break; }");
+    // 里面一层循环里加的：外面那条不变式出了里面的循环不算数；里面的循环自己带一条，出来接着用。
+    ok("for word in line.split(\" \") { if seen < 3 && word == \"x\" { seen += 1; } }");
+    // `&&` 的右边走了或者没走：两样都算数。
+    ok("if line == \"x\" && { if seen < 3 { seen += 1; } true } { }");
+    ok("if seen < 3 { seen += 1; } if line == \"x\" || { seen -= 1; true } { }");
+    no("if line == \"x\" && { seen += 1; true } { }");
+    // 条件里的赋值是一定走的。
+    ok("if seen < 3 { seen += 1; } if { seen -= 1; line == \"x\" } { }");
+    // match 的条件里有赋值的，不对各支：动过的一律不算数（这里其实是算数的，说不出来）。
+    no("if seen < 3 { seen += 1; } match line.parse_int() { Some(v) if { seen -= 1; v > 2 } => {} _ => {} }");
+    ok("if seen < 3 { seen += 1; } match line.parse_int() { Some(v) if v > 2 => { seen -= 1; } _ => {} }");
+
+    // 两支各带一条理由：加的那一支凭条件，减的那一支凭不变式自己（走 else 的时候它还算数：两支都从分岔时的样子出发）。
+    let (measured, program) = run("if line == \"x\" { if seen < 3 { seen += 1; } } else { seen -= 1; }").unwrap_or_else(|d| panic!("{}", d.msg));
+    let shape = |p: &Program| p.proofs.iter().map(|q| (q.what, q.mu, q.terms.clone())).collect::<Vec<_>>();
+    assert_eq!(shape(&program), [(What::Kept(0), 1, vec![(2, 1)]), (What::Kept(0), 1, vec![(HELD, 1)]), (What::Lower, 1, vec![(HELD, 1)])]);
+    let with = |edit: &dyn Fn(&mut Program)| {
+        let mut changed = program.clone();
+        edit(&mut changed);
+        measure(&changed).map(|m| m.steps).map_err(|d| d.msg)
+    };
+    assert_eq!(with(&|_| {}), Ok(measured.steps));
+    // 拿掉减的那一支的理由：转一圈还是守得住（只减不加），可那一支末尾它不算数了，出了 if 也就不算数。
+    assert_eq!(with(&|p| _ = p.proofs.remove(1)).unwrap_err(), "这里挂着的一条理由用不上：它用到的那条关系，走到这里还不知道");
+    // 拿掉加的那一支的理由：转一圈就守不住了；在那之前，出了 if 它已经不算数。
+    assert_eq!(with(&|p| _ = p.proofs.remove(0)).unwrap_err(), "这里挂着的一条理由用不上：它用到的那条关系，走到这里还不知道");
 }
 
 /// 除数是不是 0 也一样：范围里有 0、关系说明得了它不是 0 的，过。

@@ -1,0 +1,32 @@
+// 期望 17:5 函数 `kept` 保证 result <= most，这里交出来的值看不出满足这一条
+// 一圈加 2，转 most 圈：比 most 大。
+fn kept(text: Str max 4K, most: Int) -> Int
+    requires most >= 0 && most <= 1000
+    ensures result <= most
+{
+    let mut count = 0;
+    for i in 0..most {
+        let Some(line) = text.lines().nth(i) else {
+            break;
+        };
+        if line.starts_with("#") {
+            continue;
+        }
+        count += 2;
+    }
+    count
+}
+
+check t() -> Finding
+    reads "/etc/x"
+    budget steps 20_000_000, bytes 4K
+    total
+{
+    let Ok(text) = fs::read("/etc/x", max: 4K) else {
+        return Finding::skipped("读不了");
+    };
+    if kept(text, 100) > 50 {
+        return Finding::hit("多");
+    }
+    Finding::pass()
+}

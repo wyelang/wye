@@ -555,6 +555,18 @@ fn the_examples_say_what_they_should() {
         ("18_password_hash_and_min_days", format!("{defs} ENCRYPT_METHOD SHA512\\nPASS_MIN_DAYS 3\\nPASS_MIN_DAYS soon\\nENCRYPT_METHOD\\n"), pass.clone()),
         ("18_password_hash_and_min_days", format!("{defs} ENCRYPT_METHOD SHA512\\nPASS_MIN_DAYS 99999999999999999999\\n"), hit("改完密码马上就能再改回去（PASS_MIN_DAYS 小于 1）")),
         ("18_password_hash_and_min_days", "".into(), skipped("读不到 /etc/login.defs")),
+        // 只写了一遍、一遍都没写、写了两遍一样的：都没有问题。值前面空几格不算不一样。
+        ("19_root_login_written_twice", format!("{sshd} Port 22\\nPermitRootLogin no\\n"), pass.clone()),
+        ("19_root_login_written_twice", format!("{sshd} Port 22\\n"), pass.clone()),
+        ("19_root_login_written_twice", format!("{sshd} PermitRootLogin no\\nPort 22\\n  PermitRootLogin    no\\n"), pass.clone()),
+        // 前后不一样：不管哪一遍在前。第一遍不在第一行的时候，回头取的是它那一行，不是第 0 行。
+        ("19_root_login_written_twice", format!("{sshd} PermitRootLogin no\\nPort 22\\nPermitRootLogin yes\\n"), hit("PermitRootLogin 写了不止一遍，前后不一样：生效的是第一遍")),
+        ("19_root_login_written_twice", format!("{sshd} Port 22\\nPermitRootLogin yes\\nPermitRootLogin yes\\nPermitRootLogin no\\n"), hit("PermitRootLogin 写了不止一遍，前后不一样：生效的是第一遍")),
+        ("19_root_login_written_twice", format!("{sshd} PermitRootLogin yes\\nPort 22\\nPermitRootLogin yes\\n"), pass.clone()),
+        // 注释掉的不算；名字要整个对上；Match 块里的不算。
+        ("19_root_login_written_twice", format!("{sshd} #PermitRootLogin yes\\nPermitRootLogin no\\nPermitRootLoginX yes\\n"), pass.clone()),
+        ("19_root_login_written_twice", format!("{sshd} PermitRootLogin no\\nMatch User ops\\n  PermitRootLogin yes\\n"), pass.clone()),
+        ("19_root_login_written_twice", "".into(), skipped("读不到文件")),
     ];
     for (name, facts, want) in &cases {
         let admitted = example(name);
@@ -564,7 +576,7 @@ fn the_examples_say_what_they_should() {
     }
     let mut covered: Vec<_> = cases.iter().map(|c| c.0).collect();
     covered.dedup();
-    assert_eq!(covered.len(), 18);
+    assert_eq!(covered.len(), 19);
 }
 
 /// `examples/modules/` 里的程序：函数是从同一个目录下的模块引入的。走的是完整的一条路，打成包、过几丁、再执行。

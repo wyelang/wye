@@ -1,0 +1,52 @@
+// 旧格式做不了：要记着“第一遍写在哪一行”，后面每见到一遍都回头和它比。
+// 检查 sshd_config：PermitRootLogin 写了不止一遍、前后的值还不一样。sshd 只认第一遍，
+// 后面那一遍是白写的——改它的人多半以为生效的是自己这一行。
+//
+// `first` 是个可变的下标：循环里一边走一边改它，又拿它去取 `lines[first]`。
+// 只看范围，它是 0 到 255 之间的数，而这个文件也许只有三行。检查器自己找出一条循环不变式——
+// “first 不比 i 大”：进循环的时候成立（都是 0）；`first = i` 这一句以后成立；别处没有动它。
+// i 比 `lines.len()` 小，所以 first 也比它小，`lines[first]` 不会越界。
+// 不变式和理由跟着程序包走，节点上的几丁照着再核对一遍；它不用相信检查器，也不用自己去找。
+
+// 一行设置里名字后面的值：`PermitRootLogin   no` 给出 `no`。
+fn value(line: Str) -> Str {
+    match line.split_once(" ") {
+        Some((_, rest)) => rest.trim(),
+        None => "",
+    }
+}
+
+check root_login_written_twice() -> Finding
+    reads  "/etc/ssh/sshd_config"
+    budget steps 2_800_000, bytes 72K
+    total
+{
+    let Ok(text) = fs::read("/etc/ssh/sshd_config", max: 64K) else {
+        return Finding::skipped("读不到文件");
+    };
+    let Some(lines) = text.lines().collect(max: 256) else {
+        return Finding::skipped("sshd_config 超过 256 行，没有查");
+    };
+    // 第一遍写在第几行；还没见到的时候 seen 是 false。
+    let mut first = 0;
+    let mut seen = false;
+    for i in 0..lines.len() {
+        let line = lines[i].trim();
+        // Match 块里的设置只对一部分连接生效，不算。
+        if line.starts_with("Match ") {
+            break;
+        }
+        if !line.starts_with("PermitRootLogin ") {
+            continue;
+        }
+        if !seen {
+            first = i;
+            seen = true;
+            continue;
+        }
+        if value(line) != value(lines[first].trim()) {
+            return Finding::hit("PermitRootLogin 写了不止一遍，前后不一样：生效的是第一遍");
+        }
+    }
+    Finding::pass()
+}

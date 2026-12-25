@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use crate::ir::{Block, Expr, ExprKind, Iter, Program, Stmt};
+use crate::ir::{Block, Expr, ExprKind, Iter, LocalId, Program, Stmt};
 use crate::ty::Ty;
 
 /// 对程序里的每个表达式调用一次 `f`：先是各个函数里的，再是程序体里的。
@@ -48,6 +48,25 @@ pub fn exprs_in<'a>(body: &'a Block, f: &mut dyn FnMut(&'a Expr)) {
 /// “动作不能写在循环里”（一次执行里每个动作最多做一次）就是照它核对的。
 pub fn exprs_and_loops<'a>(body: &'a Block, f: &mut dyn FnMut(&'a Expr, bool)) {
     block(body, false, f, &mut |_| {});
+}
+
+/// 这一段代码里的每个赋值语句（`x = …`，`x += …` 也是）：给哪个变量赋值，各调用一次 `f`。
+/// 调用到的函数不跟进去——函数改不了别人的变量。
+pub fn assigned_in(body: &Block, f: &mut dyn FnMut(LocalId)) {
+    block(body, false, &mut |_, _| {}, &mut |b| assigned_here(b, f));
+}
+
+/// 和 [`assigned_in`] 一样，看的是一个表达式里面（它里面有花括号才可能有赋值）。
+pub fn assigned(e: &Expr, f: &mut dyn FnMut(LocalId)) {
+    expr(e, false, &mut |_, _| {}, &mut |b| assigned_here(b, f));
+}
+
+fn assigned_here(b: &Block, f: &mut dyn FnMut(LocalId)) {
+    for s in &b.stmts {
+        if let Stmt::Assign { local, .. } = s {
+            f(*local);
+        }
+    }
 }
 
 /// `g` 是每个块都要过一遍的。`inside`：这个块在不在某个循环里面。

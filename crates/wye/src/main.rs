@@ -94,6 +94,8 @@ struct Passed {
     worst: Option<(u64, u64)>,
     /// 程序带着几条理由：有的地方是靠变量之间的关系才算得出来的。
     proofs: usize,
+    /// 其中有几条循环不变式：循环里改着的数，靠它才说得清。
+    invariants: usize,
     /// 语法树或核心表示。
     tree: Option<String>,
 }
@@ -140,7 +142,7 @@ fn inspect(mode: Mode, sources: &mut Sources, options: &Options) -> Outcome {
                 let names: Vec<&str> = module.funcs.iter().map(|f| f.name.name.as_str()).collect();
                 let listed = format!("{} 个函数：{}", names.len(), names.join("、"));
                 if mode == Mode::Parse {
-                    return Ok(Passed { kind: "module", check: name, line: listed, card: None, trust: None, worst: None, proofs: 0, tree: options.tree.then(|| dump::module(&module).pretty(100)) });
+                    return Ok(Passed { kind: "module", check: name, line: listed, card: None, trust: None, worst: None, proofs: 0, invariants: 0, tree: options.tree.then(|| dump::module(&module).pretty(100)) });
                 }
                 let others = modules::load(&module.uses, sources, &find).map_err(|d| ("syntax", d))?;
                 // 模块没有自己的核心表示：它的函数是接进用到它的程序里的。这里的是一个没有程序体的空壳。
@@ -157,7 +159,7 @@ fn inspect(mode: Mode, sources: &mut Sources, options: &Options) -> Outcome {
                     n if n == names.len() => format!("{listed}（都带契约，已单独核对：{}）", alone.join("，")),
                     _ => format!("{listed}（带契约的已单独核对：{}；其余的花多少步，在用到它们的程序里算）", alone.join("，")),
                 };
-                return Ok(Passed { kind: "module", check: name, line, card: None, trust: None, worst: None, proofs: shell.proofs.len(), tree: None });
+                return Ok(Passed { kind: "module", check: name, line, card: None, trust: None, worst: None, proofs: shell.proofs.len(), invariants: shell.invariants.len(), tree: None });
             }
         };
         let check = file.check.name.name.clone();
@@ -169,7 +171,7 @@ fn inspect(mode: Mode, sources: &mut Sources, options: &Options) -> Outcome {
             "check"
         };
         if mode == Mode::Parse {
-            return Ok(Passed { kind, check, line: summary(&file), card: None, trust: None, worst: None, proofs: 0, tree: options.tree.then(|| dump::file(&file).pretty(100)) });
+            return Ok(Passed { kind, check, line: summary(&file), card: None, trust: None, worst: None, proofs: 0, invariants: 0, tree: options.tree.then(|| dump::file(&file).pretty(100)) });
         }
         // 模块里的语法错也算语法这一层。
         let loaded = modules::load(&file.uses, sources, &find).map_err(|d| ("syntax", d))?;
@@ -183,7 +185,7 @@ fn inspect(mode: Mode, sources: &mut Sources, options: &Options) -> Outcome {
         }
         let worst = Some((bounds.steps(), bounds.bytes()));
         let trust = (mode == Mode::Trust).then(|| wye_bounds::trust(&core, &card, &bounds));
-        Ok(Passed { kind, check, line: wye_bounds::line(&card, &bounds), card: Some(wye_bounds::card(&card, &bounds)), trust, worst, proofs: core.proofs.len(), tree: options.tree.then(|| wye_core::print::program(&core).pretty(100)) })
+        Ok(Passed { kind, check, line: wye_bounds::line(&card, &bounds), card: Some(wye_bounds::card(&card, &bounds)), trust, worst, proofs: core.proofs.len(), invariants: core.invariants.len(), tree: options.tree.then(|| wye_core::print::program(&core).pretty(100)) })
     };
     wye_syntax::stack::on_own_stack(|| Ok(work())).unwrap_or_else(|d| Err(("env", d)))
 }
@@ -365,13 +367,19 @@ fn run(mode: Mode, args: &[String]) -> ExitCode {
                 let trust = p.trust.as_deref().map_or(String::new(), |t| format!(",\"trust\":{}", quote(t)));
                 let worst = p.worst.map_or(String::new(), |(steps, bytes)| format!(",\"worst\":{{\"steps\":{steps},\"bytes\":{bytes}}}"));
                 // 带着理由的才有这一项。
-                let proofs = if p.proofs > 0 { format!(",\"proofs\":{}", p.proofs) } else { String::new() };
+                let proofs = match (p.proofs, p.invariants) {
+                    (0, _) => String::new(),
+                    (proofs, 0) => format!(",\"proofs\":{proofs}"),
+                    (proofs, invariants) => format!(",\"proofs\":{proofs},\"invariants\":{invariants}"),
+                };
                 println!("{{\"file\":{},\"ok\":true,\"{}\":{},\"passed\":{layers}{worst}{proofs}{card}{trust}}}", quote(name), p.kind, quote(&p.check));
             }
             Ok(p) => {
                 println!("{passed}  {name}\n  {} {}　{}", p.kind, p.check, p.line);
-                if p.proofs > 0 {
-                    println!("  带着 {} 条理由：有的地方是靠变量之间的关系算出来的，节点上的几丁会照着理由再核对一遍", p.proofs);
+                match (p.proofs, p.invariants) {
+                    (0, _) => {}
+                    (proofs, 0) => println!("  带着 {proofs} 条理由：有的地方是靠变量之间的关系算出来的，节点上的几丁会照着理由再核对一遍"),
+                    (proofs, invariants) => println!("  带着 {proofs} 条理由、{invariants} 条循环不变式：有的地方是靠循环里一直成立的关系算出来的，节点上的几丁会照着再核对一遍"),
                 }
                 if let (true, Some(card)) = (options.card, &p.card) {
                     println!("\n{}", indent(card));

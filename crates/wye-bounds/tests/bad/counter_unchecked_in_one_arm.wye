@@ -1,0 +1,26 @@
+// 期望 21:19 下标可能超出数组 `levels` 的长度
+// 两支里有一支没比就加了：出了 if，“seen 不超过 3”说不成了。
+check t() -> Finding
+    reads "/etc/x"
+    budget steps 200_000, bytes 5K
+    total
+{
+    let Ok(text) = fs::read("/etc/x", max: 4K) else {
+        return Finding::skipped("读不了");
+    };
+    let levels = [0, 1, 1, 2];
+    let mut seen = 0;
+    for line in text.lines() {
+        if line.contains("NOPASSWD") {
+            if seen < 3 {
+                seen += 1;
+            }
+        } else if line.contains("ALL") {
+            seen += 1;
+        }
+        if levels[seen] == 2 {
+            return Finding::hit("三行以上");
+        }
+    }
+    Finding::pass()
+}

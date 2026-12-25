@@ -8,18 +8,22 @@
 //! 关系都 ≤ 0，乘数都是正的，所以 `mu × 式子` 不会超过减完剩下的那个式子；剩下的变量各取范围里最不利的一头，就是上界。
 //! 核对只有乘法、加法和一次除法，没有搜索。理由是写程序的那一侧搜出来的，这里一概不信：
 //! 乘数给错了，算出来的上界只会变松或者干脆没有，不会变成假的；指到摞外面去、写得不成样子的，整个程序拒掉。
+//!
+//! 程序写明“关系里算上可变的变量”的（`Program::moving`），可变的 `Int` 变量也读进式子里；提到它的关系只到它下一次被赋值为止
+//! （`bounds.rs` 里作废）。这样的程序还能带不变式（[`wye_core::ir::Invariant`]）：挂在循环上的关系，同样只核对，不找。
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 
-use wye_core::ir::{BinOp, Expr, ExprKind, LocalId, Program, Proof, UnOp, What};
-use wye_core::rules::{MAX_PROOFS, MAX_TERMS};
+use wye_core::ir::{BinOp, Expr, ExprKind, Invariant, LocalId, Program, Proof, UnOp, What};
+use wye_core::rules::{MAX_INVARIANTS, MAX_PROOFS, MAX_TERMS};
 use wye_core::stdlib::Func;
 use wye_core::ty::Ty;
 use wye_core::walk;
 
-/// 一次式子：`Σ 系数 × 变量 + flat`。变量是不可变的 `Int` 变量，或者放着数组的变量（那说的是数组有几个成员）；系数是 0 的不留。
-#[derive(Clone, Default)]
+/// 一次式子：`Σ 系数 × 变量 + flat`。变量是 `Int` 变量（可变的只在 `Program::moving` 的程序里算），
+/// 或者放着数组的变量（那说的是数组有几个成员）；系数是 0 的不留。
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct Form {
     pub parts: BTreeMap<LocalId, i128>,
     pub flat: i128,
@@ -60,8 +64,8 @@ impl Form {
     }
 }
 
-/// 把表达式读成一次式子：数字、不可变的 `Int` 变量、数组变量的 `.len()`、取负、加、减、和一个数字相乘。别的都读不成。
-/// 读的只是式子的样子，和变量现在在什么范围里没有关系。
+/// 把表达式读成一次式子：数字、`Int` 变量、数组变量的 `.len()`、取负、加、减、和一个数字相乘。别的都读不成。
+/// 可变的变量只在程序写明关系里算上它们的时候才读得成。读的只是式子的样子，和变量现在在什么范围里没有关系。
 pub(crate) fn form(p: &Program, e: &Expr) -> Option<Form> {
     if e.ty != Ty::Int {
         return None;
@@ -70,7 +74,7 @@ pub(crate) fn form(p: &Program, e: &Expr) -> Option<Form> {
         ExprKind::Int(n) => Some(Form::number(i128::from(*n))),
         ExprKind::Local(id) => {
             let l = p.locals.get(*id as usize)?;
-            (!l.mutable && l.ty == Ty::Int).then(|| Form::variable(*id))
+            (l.ty == Ty::Int && (!l.mutable || p.moving)).then(|| Form::variable(*id))
         }
         // 放数组的变量不可变（第一层核对过），数组自己也不变：它有几个成员，走到哪里都是同一个数。
         ExprKind::Call(Func::ArrayLen, args) => match args.as_slice() {
@@ -111,37 +115,41 @@ pub(crate) fn most(f: &Form, span: &dyn Fn(LocalId) -> (i64, i64)) -> Option<i12
     f.parts.iter().try_fold(f.flat, |sum, (id, c)| sum.checked_add(edge(*c, span(*id))?))
 }
 
-/// 照理由做减法：`mu × f − Σ 乘数 × 关系`。`known` 是这一段代码里到现在记下的关系，理由里的编号指的是它。
-pub(crate) fn weigh(f: &Form, known: &[Form], proof: &Proof) -> Result<Form, String> {
-    if proof.mu == 0 || proof.terms.iter().any(|(_, times)| *times == 0) {
+/// 照理由做减法：`mu × f − Σ 乘数 × 关系`。`known` 按理由里的编号给出那条关系：这一段代码里到现在记下的、还算数的，
+/// 或者正起着作用的不变式；给不出来就是理由写错了。
+pub(crate) fn weigh<'f>(f: &Form, known: &dyn Fn(u32) -> Option<&'f Form>, mu: u64, terms: &[(u32, u64)]) -> Result<Form, String> {
+    if mu == 0 || terms.iter().any(|(_, times)| *times == 0) {
         return Err("理由里有乘数是 0".into());
     }
-    if proof.terms.len() > MAX_TERMS {
+    if terms.len() > MAX_TERMS {
         return Err("理由里用的关系太多".into());
     }
-    if proof.terms.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+    if terms.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
         return Err("理由里用的关系没有按先后排".into());
     }
     let big = || "理由里的数太大".to_string();
-    let mut left = f.scaled(i128::from(proof.mu)).ok_or_else(big)?;
-    for (index, times) in &proof.terms {
-        let Some(fact) = known.get(*index as usize) else { return Err("理由用到一条还不知道的关系".into()) };
+    let mut left = f.scaled(i128::from(mu)).ok_or_else(big)?;
+    for (index, times) in terms {
+        let Some(fact) = known(*index) else { return Err("理由用到一条还不知道的关系".into()) };
         left = left.add(fact, -i128::from(*times)).ok_or_else(big)?;
     }
     Ok(left)
 }
 
-/// 程序带来的理由，按（第几个表达式，说的是什么）找得到；顺带记着哪几条用过。
+/// 程序带来的理由，按（第几个表达式，说的是什么）找得到；带来的不变式，按挂在哪个循环上找得到。顺带记着哪几条用过。
 pub(crate) struct Notes<'a> {
     proofs: &'a [Proof],
-    /// 每个表达式是第几个。程序不带理由的时候是空的：那样走程序时就不记关系。
+    invariants: &'a [Invariant],
+    /// 每个表达式是第几个。程序不带理由、也不带不变式的时候是空的：那样走程序时就不记关系。
     ids: HashMap<*const Expr, u32>,
     used: RefCell<Vec<bool>>,
+    /// 哪几条不变式被理由用过。
+    cited: RefCell<Vec<bool>>,
 }
 
 impl<'a> Notes<'a> {
     pub fn read(p: &'a Program) -> Result<Notes<'a>, String> {
-        let ids = if p.proofs.is_empty() { HashMap::new() } else { walk::numbering(p) };
+        let ids = if p.proofs.is_empty() && p.invariants.is_empty() { HashMap::new() } else { walk::numbering(p) };
         if p.proofs.len() > MAX_PROOFS {
             return Err("理由太多".into());
         }
@@ -152,12 +160,56 @@ impl<'a> Notes<'a> {
         if p.proofs.iter().any(|proof| proof.node as usize >= ids.len()) {
             return Err("有一条理由说的表达式不在程序里".into());
         }
-        Ok(Notes { proofs: &p.proofs, ids, used: RefCell::new(vec![false; p.proofs.len()]) })
+        if p.proofs.iter().any(|proof| matches!(proof.what, What::Kept(k) if k as usize >= p.invariants.len())) {
+            return Err("有一条理由说的不变式不在表里".into());
+        }
+        if !p.moving && !p.invariants.is_empty() {
+            return Err("关系里不算可变变量的程序，不能带不变式".into());
+        }
+        // 不带理由的话，算不算可变变量没有两样：那样的程序只有不算的那一种写法。
+        if p.moving && p.proofs.is_empty() {
+            return Err("关系里算上了可变的变量，却一条理由也没有带".into());
+        }
+        if p.invariants.len() > MAX_INVARIANTS {
+            return Err("不变式太多".into());
+        }
+        if p.invariants.windows(2).any(|pair| (pair[0].node, &pair[0].terms, pair[0].constant) >= (pair[1].node, &pair[1].terms, pair[1].constant)) {
+            return Err("不变式没有按先后排，或者有重复的".into());
+        }
+        for inv in &p.invariants {
+            if inv.node as usize >= ids.len() {
+                return Err("有一条不变式挂的地方不在程序里".into());
+            }
+            // 各项按变量排、不重复、系数不是 0；说的只能是整数变量，或者放数组的变量（它的长度）。
+            let sorted = inv.terms.windows(2).all(|pair| pair[0].0 < pair[1].0);
+            let numbers = inv.terms.iter().all(|(id, c)| *c != 0 && p.locals.get(*id as usize).is_some_and(|l| l.ty == Ty::Int || (!l.mutable && matches!(l.ty, Ty::Array(..)))));
+            if inv.terms.is_empty() || inv.terms.len() > MAX_TERMS || !sorted || !numbers {
+                return Err("有一条不变式写得不成样子".into());
+            }
+        }
+        Ok(Notes { proofs: &p.proofs, invariants: &p.invariants, ids, used: RefCell::new(vec![false; p.proofs.len()]), cited: RefCell::new(vec![false; p.invariants.len()]) })
     }
 
-    /// 有没有理由要核对。没有的话，什么关系都不用记。
+    /// 有没有理由、不变式要核对。没有的话，什么关系都不用记。
     pub fn on(&self) -> bool {
-        !self.proofs.is_empty()
+        !self.proofs.is_empty() || !self.invariants.is_empty()
+    }
+
+    /// 挂在这个循环上的不变式是表里的哪几条。`at` 是 `for i in a..b` 的 `b`，或者 `for x in 式子` 的那个式子。
+    pub fn held_on(&self, at: &Expr) -> std::ops::Range<usize> {
+        let Some(node) = self.ids.get(&std::ptr::from_ref(at)) else { return 0..0 };
+        self.invariants.partition_point(|inv| inv.node < *node)..self.invariants.partition_point(|inv| inv.node <= *node)
+    }
+
+    pub fn invariant(&self, k: usize) -> Option<&'a Invariant> {
+        self.invariants.get(k)
+    }
+
+    /// 正式的一遍里，有一条理由用到了第 `k` 条不变式。
+    pub fn cite(&self, k: u32) {
+        if let Some(slot) = self.cited.borrow_mut().get_mut(k as usize) {
+            *slot = true;
+        }
     }
 
     /// `e` 上说 `what` 的那一条。`count` 是说这是正式的一遍，记下它被查过。
@@ -170,10 +222,28 @@ impl<'a> Notes<'a> {
         Some(&self.proofs[at])
     }
 
-    /// 带来的理由都得用上：用不上的，不是挂错了地方，就是多余的。
+    /// `e` 是一句赋值的右边：挂在它上面、说“第几条不变式过了这一句还成立”的理由，是第几条到第几条。
+    /// 理由按（第几个表达式，说的是什么）排，这一种排在同一个表达式的最后。
+    pub fn kept_on(&self, e: &Expr) -> std::ops::Range<usize> {
+        let Some(node) = self.ids.get(&std::ptr::from_ref(e)) else { return 0..0 };
+        self.proofs.partition_point(|proof| (proof.node, proof.what) < (*node, What::Kept(0)))..self.proofs.partition_point(|proof| proof.node <= *node)
+    }
+
+    /// 第 `at` 条理由；记下它被查过。
+    pub fn proof(&self, at: usize) -> Option<&'a Proof> {
+        if let Some(slot) = self.used.borrow_mut().get_mut(at) {
+            *slot = true;
+        }
+        self.proofs.get(at)
+    }
+
+    /// 带来的理由、不变式都得用上：用不上的，不是挂错了地方，就是多余的。
     pub fn all_used(&self) -> Result<(), String> {
-        match self.used.borrow().iter().position(|used| !used) {
-            Some(at) => Err(format!("第 {at} 条理由没有用上")),
+        if let Some(at) = self.used.borrow().iter().position(|used| !used) {
+            return Err(format!("第 {at} 条理由没有用上"));
+        }
+        match self.cited.borrow().iter().position(|cited| !cited) {
+            Some(at) => Err(format!("第 {at} 条不变式没有用上")),
             None => Ok(()),
         }
     }

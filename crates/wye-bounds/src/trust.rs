@@ -56,6 +56,9 @@ pub fn trust(program: &Program, card: &Card, bounds: &Bounds) -> String {
     if !program.proofs.is_empty() {
         out += &format!("  带着 {} 条理由：有的地方靠变量之间的关系才算得出来。理由是写程序的一侧找的，不用信——几丁照着它们再算一遍，算不出来就拒\n", program.proofs.len());
     }
+    if !program.invariants.is_empty() {
+        out += &format!("  带着 {} 条循环不变式：循环里改着的数之间一直成立的关系。也是写程序的一侧找的，不用信——几丁核对它进循环的时候成立、转一圈以后还成立，核对不了就拒\n", program.invariants.len());
+    }
 
     out += "\n信着的：检查器和执行的一方\n";
     out += "  几丁：核对程序的那份代码。它有错，上面“核对过的”就不作数\n";

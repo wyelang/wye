@@ -16,6 +16,11 @@
 //! 范围说不清的地方——`hi - lo` 会不会是负的、`for i in n..n + 8` 转几圈——靠变量之间的关系，见 `linear.rs`：
 //! 程序可以带着理由（[`wye_core::ir::Proof`]），这里照着核对；理由是 [`prove`] 找出来的，找的那部分不可信，核对的这部分才算数。
 //!
+//! 可变的整数变量本来不进关系。不算它们过不了的程序，[`prove`] 再试一次“算上”（`Program::moving`）：提到可变变量的关系
+//! 到它下一次被赋值为止；进循环之前，提到“循环体里会被赋值的变量”的关系都作废。要把一条关系带进循环，靠不变式
+//! （[`wye_core::ir::Invariant`]）：也是 [`prove`] 找，这里核对两件事——进循环时成立；转一圈以后还成立
+//! （循环变量加 1，每个计数器这一圈最多加多少、减多少取最不利的，式子没有变大）。不变式只在正式的那一遍算数。
+//!
 //! 会停，靠的是三件事：语法里没有 `while`，函数不能调用自己（S1、S9）；每个 `for` 遍历的东西都有上界（这里核对）；
 //! 标准库里没有不会停的函数。不崩溃，靠的是：没有 `unwrap`（S1、S2）；
 //! 除数不会是 0、算术不会溢出、下标不会越界（这里核对）。
@@ -25,10 +30,10 @@
 //! 在一次式子里，放数组的变量就代表它的长度，所以 `for i in 0..parts.len()` 里的 `parts[i]` 有理由可找。
 
 use wye_core::cost::{GRAIN, MAX_FILES, MAX_FILE_NAME, MAX_LISTENERS, MAX_MODE, MAX_NAME, MAX_PID, MAX_PORT, MAX_PROCS, SYSTEM};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use wye_core::ir::{At, BinOp, Block, Expr, ExprKind, FnContract, Function, Iter, LocalId, Need, Pat, Program, Rel, Stmt, UnOp, What};
-use wye_core::rules::MAX_ARRAY;
+use wye_core::rules::{HELD, MAX_ARRAY};
 use wye_core::stdlib::{Field, Func, Variant};
 use wye_core::ty::Ty;
 use wye_core::walk;
@@ -36,7 +41,7 @@ use wye_perms::card::size;
 use wye_syntax::{Diag, Span};
 
 use crate::form::Cost;
-use crate::linear::{combine, lin, search, show, sup, worst, Lin, Notes};
+use crate::linear::{Wants, combine, lin, search, show, sup, worst, Banned, Drift, Inv, Lin, Notes, NEAR};
 use crate::value::{join, reroot, strip, strip_if, Abs, Count, Range, Text};
 
 type R<T> = Result<T, Diag>;
@@ -52,6 +57,9 @@ const PASSES: usize = 3;
 /// 找理由最多来回这么多趟，一共最多花这么多力气（看一条关系算一下）。
 const ROUNDS: usize = 32;
 const WORK: u64 = 4_000_000;
+
+/// 进一个循环时，最多拿这么多条离得最近的关系试着当不变式。
+const PROPOSALS: usize = 16;
 
 /// 算出来的最坏情况。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +86,9 @@ pub fn measure_on_this_stack(program: &Program) -> R<Measured> {
 ///
 /// 只在不写理由就过不了的地方找，再加上 `for` 的圈数（有理由能转得更少的话）；所以本来就通的程序，多半一条也不会有。
 /// 这是搜索，找不到就算了：它什么都不保证，过不过由 [`measure`] 照着理由核对了才算。在自己开的栈上跑。
+///
+/// 先照老办法找：关系里只有不可变的变量。这样过得了的程序，和以前一字不差。过不了，再试一次“算上可变的变量”
+/// （`program.moving`），这一次还会找不变式；它走得更远的话，程序就换成那样的。
 pub fn prove(program: &mut Program) -> R<()> {
     wye_syntax::stack::on_own_stack(|| {
         prove_on_this_stack(program);
@@ -86,19 +97,37 @@ pub fn prove(program: &mut Program) -> R<()> {
 }
 
 pub fn prove_on_this_stack(program: &mut Program) {
-    let mut work = WORK;
-    for _ in 0..ROUNDS {
-        let Ok(notes) = Notes::seeking(program, work) else { return };
-        // 这一趟过不过不要紧：要的是路上找到的理由。带上它们再走一趟，前面卡住的地方可能就通了，能走到后面去。
-        let _ = run(program, &notes);
-        work = notes.work.get();
-        let fresh = notes.fresh();
-        if fresh.is_empty() {
-            return;
-        }
-        program.proofs.extend(fresh);
-        program.proofs.sort_by_key(|p| (p.node, p.what));
+    if seek(program).is_ok() || program.moving {
+        return;
     }
+    let mut wider = program.clone();
+    (wider.moving, wider.proofs) = (true, Vec::new());
+    let found = seek(&mut wider);
+    // 没找到理由的话，算不算可变变量没有两样：留着原来的。找到了却还是过不了：它卡住的地方更靠后，报那一处
+    // ——除非卡在检查器自己找的东西上，那不是写程序的人该看的。
+    let further = match &found {
+        Ok(_) => true,
+        Err(diag) => diag.hint.as_deref() != Some(PROOF_HINT),
+    };
+    if further && !wider.proofs.is_empty() {
+        *program = wider;
+    }
+}
+
+/// 来回找理由，找到不再有新的为止。给出最后照着理由核对的结果。
+fn seek(program: &mut Program) -> R<Measured> {
+    let (mut work, mut banned, mut wants) = (WORK, Banned::new(), Wants::new());
+    for _ in 0..ROUNDS {
+        let notes = Notes::seeking(program, work, &banned, &wants).map_err(|why| table(program, why))?;
+        // 这一趟过不过不要紧：要的是路上找到的理由。带上它们再走一趟，前面卡住的地方可能就通了，能走到后面去。
+        let done = run(program, &notes).and_then(|measured| all_used(program, &notes).map(|()| measured));
+        work = notes.work.get();
+        // 什么新的都没有：这一趟就是照着程序带着的理由核对的一趟。
+        if !notes.harvest(program, &mut banned, &mut wants) {
+            return done;
+        }
+    }
+    measure_on_this_stack(program)
 }
 
 const PROOF_HINT: &str = "理由是检查器自己找出来、跟着程序走的，不是手写的。从源程序重新检查一遍";
@@ -111,6 +140,7 @@ fn table(program: &Program, why: &str) -> Diag {
 fn all_used(program: &Program, notes: &Notes) -> R<()> {
     match notes.unused() {
         Some(_) => Err(Diag::new(span(program.at), "程序带着一条用不上的理由").hint(PROOF_HINT)),
+        None if notes.idle() => Err(Diag::new(span(program.at), "程序带着一条用不上的不变式").hint(PROOF_HINT)),
         None => Ok(()),
     }
 }
@@ -269,6 +299,42 @@ struct Seen {
     down: u128,
 }
 
+/// 正起着作用的一条不变式：是第几条，现在的样子（循环里是它自己；出了循环，循环变量换成了结尾）。
+struct Held {
+    k: u32,
+    form: Lin,
+    dead: bool,
+}
+
+/// 走到一个分岔的地方（`if`、`match`、`let … else`）：各支从同一个样子出发，走完以后对起来——
+/// 一条不变式在走得到头的每一支末尾都算数，出了分岔才算数。
+struct Fork {
+    /// 分岔的时候 `flips` 记到了第几笔、`held` 里有几条。
+    from: usize,
+    limit: usize,
+    /// 哪几条（`held` 的第几个）在某一支里变过：分岔时作废没有；有没有哪个走得到头的支末尾是作废的；几个走得到头的支动过它。
+    seen: BTreeMap<usize, (bool, bool, u32)>,
+    /// 走得到头的有几支。
+    live: u32,
+}
+
+/// 正在走的一层循环：最多转几圈；循环体里被赋过值的变量，各自一圈里最多变多少。
+struct Ring {
+    rounds: u128,
+    moved: BTreeMap<LocalId, Drift>,
+    /// 上面那笔账里，有理由说明“第几条不变式过了那一句赋值还成立”的那些赋值占的部分：核对那一条不变式的时候不算它们。
+    spared: BTreeMap<(u32, LocalId), Drift>,
+    /// 这个循环的不变式挂在第几个表达式上。
+    node: Option<u32>,
+    /// 这个循环带着的不变式（第几条，循环里的样子）。
+    entered: Vec<(u32, Lin)>,
+}
+
+/// 要写进程序里的式子：每个数都得装得进 64 位，里面至少有一个变量。
+fn small(f: &Lin) -> bool {
+    !f.terms.is_empty() && i64::try_from(f.k).is_ok() && f.terms.iter().all(|(_, c)| i64::try_from(*c).is_ok())
+}
+
 struct Cx<'a> {
     program: &'a Program,
     /// 预跑：只收集可变变量的范围，不报错。
@@ -299,9 +365,32 @@ struct Cx<'a> {
     notes: &'a Notes,
     /// 走到这里已经知道的关系：每一条都是“这个式子 ≤ 0”。出了花括号、出了分支，里面知道的就不算了。
     known: Vec<Lin>,
+    /// 和 `known` 一一对应：这一条还算不算数。提到的变量后来被赋了值就不算了；位置留着，理由里的编号不跟着变。
+    dead: Vec<bool>,
     /// 现在这一段代码（函数体或者程序体）的关系从第几条开始。理由里说的“第几条”从这里数起：
     /// 函数体里的理由各处调用共用一份，所以看不到调用方知道什么。
     base: usize,
+    /// 正起着作用的不变式。和关系一样，出了那一段代码就扔掉；理由按“第几条不变式”来指。
+    held: Vec<Held>,
+    held_base: usize,
+    /// `held` 里哪一条算不算数变过（第几个，变之前作废没有），按先后记着：分岔的地方靠它把各支对起来。
+    flips: Vec<(usize, bool)>,
+    /// 每一条不变式最近一次放在 `held` 的第几个（用的时候再认是不是它）。
+    place: HashMap<u32, usize>,
+    /// 每个可变变量：哪些地方的关系提到了它（`true` 是 `held` 里的第几个，`false` 是 `known` 里的第几条）。
+    /// 只管往里记，出了作用域的不清；作废的时候再认那个位置上还是不是提到它的关系。
+    mentions: Vec<Vec<(bool, usize)>>,
+    /// 变量现在看不看得见，和看得见的有哪些（出了作用域的从后面去掉）。
+    here: Vec<bool>,
+    scope: Vec<LocalId>,
+    /// 正在走的各层循环；现在这个函数体是从第几层开始的。
+    rings: Vec<Ring>,
+    rings_base: usize,
+    /// 正式的一遍里，`x = x + d` 的那个 `d` 算出来在什么范围里：盯着的是哪个表达式，看到了什么。
+    watch: Option<*const Expr>,
+    caught: Option<Range>,
+    /// 这是第几遍（预跑时量到的东西记在这个号下面）。
+    stamp: u64,
     /// 正在单独核对的是第几个函数，和它可能交出来的值是哪几个表达式。只有写了 `ensures` 的才有。
     promising: Option<usize>,
     leaves: HashSet<*const Expr>,
@@ -366,7 +455,7 @@ fn leaves(func: &Function) -> HashSet<*const Expr> {
 impl<'a> Cx<'a> {
     fn new(program: &'a Program, longest: u64, ranges: Vec<Range>, quiet: bool, summaries: &'a [Option<Summary>], notes: &'a Notes) -> Cx<'a> {
         let n = program.locals.len();
-        Cx { program, quiet, longest, vals: vec![None; n], ranges, seen: vec![Seen::default(); n], root_max: vec![0; n], roots: Vec::new(), undo: Vec::new(), times: 1, bytes: 0, starts: program.starts().unwrap_or_default(), returned: Vec::new(), summaries, notes, known: Vec::new(), base: 0, promising: None, leaves: HashSet::new() }
+        Cx { program, quiet, longest, vals: vec![None; n], ranges, seen: vec![Seen::default(); n], root_max: vec![0; n], roots: Vec::new(), undo: Vec::new(), times: 1, bytes: 0, starts: program.starts().unwrap_or_default(), returned: Vec::new(), summaries, notes, known: Vec::new(), dead: Vec::new(), base: 0, held: Vec::new(), held_base: 0, flips: Vec::new(), place: HashMap::new(), mentions: vec![Vec::new(); n], here: vec![false; n], scope: Vec::new(), rings: Vec::new(), rings_base: 0, watch: None, caught: None, stamp: notes.stamp(), promising: None, leaves: HashSet::new() }
     }
 
     /// 是不是在找理由：只在正式的那一遍找。
@@ -374,19 +463,180 @@ impl<'a> Cx<'a> {
         self.notes.seek && !self.quiet
     }
 
-    /// 不可变的 `Int` 变量现在在什么范围里；放数组的变量，是它的长度在什么范围里；别的什么都不知道。
+    /// 不可变的 `Int` 变量现在在什么范围里；放数组的变量，是它的长度在什么范围里；可变的 `Int` 变量，是它在整个程序里的范围；
+    /// 别的什么都不知道。
     fn range_now(&self, id: LocalId) -> (i64, i64) {
         match self.vals.get(id as usize) {
             Some(Some(Abs::Int(r) | Abs::Arr(_, r))) => (r.lo, r.hi),
-            _ => (i64::MIN, i64::MAX),
+            _ => match (self.program.locals.get(id as usize), self.ranges.get(id as usize)) {
+                (Some(l), Some(r)) if l.mutable && l.ty == Ty::Int => (r.lo, r.hi),
+                _ => (i64::MIN, i64::MAX),
+            },
         }
     }
 
     /// 记下一条关系。算不出来的、里面一个变量都没有的不记。
     fn know(&mut self, fact: Option<Lin>) {
         if let Some(fact) = fact.filter(|f| !f.terms.is_empty()) {
+            self.mention(false, self.known.len(), &fact);
             self.known.push(fact);
+            self.dead.push(false);
         }
+    }
+
+    /// 这条关系提到了哪些可变的变量，记下来：它们被赋值的时候好找到它。
+    fn mention(&mut self, held: bool, at: usize, form: &Lin) {
+        let program = self.program;
+        for (id, _) in &form.terms {
+            if program.locals.get(*id as usize).is_some_and(|l| l.mutable) {
+                self.mentions[*id as usize].push((held, at));
+            }
+        }
+    }
+
+    /// 这个变量被赋了值：提到它的关系、不变式，从这里起都不算数了。
+    fn forget(&mut self, id: LocalId) {
+        let Some(places) = self.mentions.get_mut(id as usize).map(std::mem::take) else { return };
+        let mut stay = Vec::new();
+        for (held, at) in places {
+            // 那个位置上现在也许已经是别的关系了（原来那条出了作用域）：提到这个变量的才作废。
+            if !held {
+                if self.known.get(at).is_some_and(|f| f.coef(id) != 0) {
+                    self.dead[at] = true;
+                }
+            } else if self.held.get(at).is_some_and(|h| h.form.coef(id) != 0) {
+                self.turn(at, true);
+                // 不变式以后也许重新起作用（见 [`Cx::keep`]），到时候还得找得到它。
+                stay.push((true, at));
+            }
+        }
+        stay.sort_unstable();
+        stay.dedup();
+        self.mentions[id as usize] = stay;
+    }
+
+    /// `held` 的第 `at` 条从这里起作废（或者重新算数）。真的变了就记一笔。
+    fn turn(&mut self, at: usize, dead: bool) {
+        if let Some(h) = self.held.get_mut(at).filter(|h| h.dead != dead) {
+            h.dead = dead;
+            self.flips.push((at, !dead));
+        }
+    }
+
+    /// 核对过“过了这一句赋值还成立”的不变式重新起作用。它原来那一条还在（赋值刚把它作废），就地恢复：
+    /// 这样出了里面的花括号它还在，出了分岔由 [`Cx::join`] 定它算不算数。
+    fn revive(&mut self, k: u32, form: Lin) {
+        let at = self.place.get(&k).copied().filter(|at| *at >= self.held_base && self.held.get(*at).is_some_and(|h| h.k == k && h.form == form));
+        match at {
+            Some(at) => self.turn(at, false),
+            None => self.hold(k, form),
+        }
+    }
+
+    /// 到了分岔的地方。要在 [`Cx::mark`] 的同一个时候叫。
+    fn fork(&self) -> Fork {
+        Fork { from: self.flips.len(), limit: self.held.len(), seen: BTreeMap::new(), live: 0 }
+    }
+
+    /// 一支走完了（已经退回到分岔时的 [`Cx::mark`]）。`leaves`：这一支走不到头（一定会离开）。
+    /// 记下这一支动过的不变式末尾算不算数，再把它们摆回分岔时的样子，好走下一支。
+    fn arm(&mut self, fork: &mut Fork, leaves: bool) {
+        let mut first: BTreeMap<usize, bool> = BTreeMap::new();
+        for (at, was) in self.flips.drain(fork.from.min(self.flips.len())..) {
+            if at < fork.limit {
+                first.entry(at).or_insert(was);
+            }
+        }
+        fork.live += u32::from(!leaves);
+        for (at, was) in first {
+            let Some(h) = self.held.get_mut(at) else { continue };
+            let slot = fork.seen.entry(at).or_insert((was, false, 0));
+            if !leaves {
+                slot.1 |= h.dead;
+                slot.2 += 1;
+            }
+            h.dead = slot.0;
+        }
+    }
+
+    /// 各支都走完了：一条不变式，只要有一个走得到头的支末尾它是作废的（没动过它的支，末尾就是分岔时的样子），
+    /// 出了分岔就作废；每一支都走不到头的，后面反正走不到，照分岔时的样子。
+    fn join(&mut self, fork: Fork) {
+        for (at, (was, dead, touched)) in fork.seen {
+            let now = if fork.live == 0 { was } else { dead || (touched < fork.live && was) };
+            self.turn(at, now);
+        }
+    }
+
+    /// 一段不一定会走、也说不清走几遍的代码（循环体、条件里有赋值的 `match` 的一支）走完了：
+    /// 里面动过的不变式（进去和出来不一样的，或者在分岔外面动过的），出来一律作废。`from`、`limit` 是进去之前 `flips` 记到第几笔、`held` 里有几条。
+    fn shut(&mut self, from: usize, limit: usize) {
+        let touched: Vec<usize> = self.flips.iter().skip(from).map(|(at, _)| *at).filter(|at| *at < limit).collect();
+        touched.into_iter().for_each(|at| self.turn(at, true));
+    }
+
+    /// 理由里说的那一条：编号最高位是 0 的，是这一段代码里记下的第几条关系；是 1 的，是第几条不变式，
+    /// 它得正起着作用。作废了的、出了作用域的、别的函数体里的，都不算。
+    fn fact(&self, tag: u32) -> Option<&Lin> {
+        if tag & HELD == 0 {
+            let at = self.base.checked_add(tag as usize)?;
+            return self.known.get(at).filter(|_| !self.dead[at]);
+        }
+        let k = tag & !HELD;
+        let at = *self.place.get(&k)?;
+        self.held.get(at).filter(|h| h.k == k && !h.dead && at >= self.held_base).map(|h| &h.form)
+    }
+
+    /// 一条不变式从这里起起作用。
+    fn hold(&mut self, k: u32, form: Lin) {
+        if form.terms.is_empty() {
+            return;
+        }
+        let at = self.held.len();
+        self.mention(true, at, &form);
+        self.place.insert(k, at);
+        self.held.push(Held { k, form, dead: false });
+    }
+
+    /// 式子 `f` 是照着 `among` 里某个表达式读出来的，读的是变量现在的值。这几个表达式里面要是给 `f` 提到的变量赋过值，
+    /// 算那个表达式的时候它还是赋值以前的值，和现在对不上：这样的式子不能用。
+    fn steady(&self, f: &Lin, among: &[Expr]) -> bool {
+        let mut steady = true;
+        if self.program.moving {
+            among.iter().for_each(|e| walk::assigned(e, &mut |id| steady &= f.coef(id) == 0));
+        }
+        steady
+    }
+
+    /// 从第 `from` 条起新记的关系，是照着 `among` 这几个表达式记的。见 [`Cx::steady`]：对不上的作废。
+    fn unsettle(&mut self, from: usize, among: &[Expr]) {
+        if self.program.moving && from < self.known.len() {
+            let mut moved = Vec::new();
+            among.iter().for_each(|e| walk::assigned(e, &mut |id| moved.push(id)));
+            for at in from..self.known.len() {
+                self.dead[at] |= moved.iter().any(|id| self.known[at].coef(*id) != 0);
+            }
+        }
+    }
+
+    /// 找理由的时候拿给搜索看的关系：离得最近的那些还算数的，和正起着作用的不变式；另一半是它们各自的编号。
+    fn visible(&self) -> (Vec<Lin>, Vec<u32>) {
+        let mut seen: Vec<(u32, &Lin)> = Vec::new();
+        for (at, h) in self.held.iter().enumerate().skip(self.held_base).rev() {
+            if seen.len() < NEAR && !h.dead && self.place.get(&h.k) == Some(&at) {
+                seen.push((HELD | h.k, &h.form));
+            }
+        }
+        for at in (self.base..self.known.len()).rev() {
+            if seen.len() >= NEAR {
+                break;
+            }
+            if !self.dead[at] {
+                seen.push(((at - self.base) as u32, &self.known[at]));
+            }
+        }
+        seen.reverse();
+        (seen.iter().map(|(_, form)| (*form).clone()).collect(), seen.iter().map(|(tag, _)| *tag).collect())
     }
 
     /// 接下来的代码里 `cond` 是真（或假）：里面的每一次比较，两边都是一次式子的，记成关系。
@@ -424,16 +674,17 @@ impl<'a> Cx<'a> {
 
     /// `let x = 式子`：`x` 和这个式子相等，记成两条关系。
     /// 式子是对带契约的函数的调用的话，记下的是它 `ensures` 里结果和参数之间的那几条。
+    /// 可变的变量只在程序写明关系里算上它们的时候才记。
     fn define(&mut self, id: LocalId, init: &Expr) {
         let program = self.program;
-        if !program.locals.get(id as usize).is_some_and(|l| !l.mutable && l.ty == Ty::Int) {
+        if !program.locals.get(id as usize).is_some_and(|l| l.ty == Ty::Int && (!l.mutable || program.moving)) {
             return;
         }
         let x = Lin::var(id);
         if let ExprKind::Invoke(k, args) = &init.kind {
             let promises = program.funcs.get(*k as usize).and_then(|f| f.contract.as_ref()).map_or(&[] as &[Rel], |c| c.promises.as_slice());
             for rel in promises {
-                let fact = self.instance(rel, args, Some(&x));
+                let fact = self.instance(rel, args, Some(&x)).filter(|f| self.steady(f, args));
                 self.know(fact);
             }
         } else if let Some(value) = lin(program, init) {
@@ -463,8 +714,13 @@ impl<'a> Cx<'a> {
     /// 照一条理由算出 `form` 不超过多少。算不出来（剩下的变量没有范围）是 `None`；理由写得不成样子是错。
     fn apply(&self, e: &Expr, form: Option<&Lin>, (mu, terms): &(u64, Vec<(u32, u64)>)) -> R<Option<i128>> {
         let Some(form) = form else { return self.fail(e.at, "这里挂着一条理由，可它说的不是一个用加、减、乘一个数字拼起来的式子", PROOF_HINT, None) };
-        match combine(form, &self.known[self.base..], *mu, terms) {
-            Ok(left) => Ok(sup(&left, &|id| self.range_now(id)).map(|most| most.div_euclid(i128::from(*mu)))),
+        match combine(form, &|tag| self.fact(tag), *mu, terms) {
+            Ok(left) => {
+                if !self.quiet {
+                    self.notes.cite(terms);
+                }
+                Ok(sup(&left, &|id| self.range_now(id)).map(|most| most.div_euclid(i128::from(*mu))))
+            }
             Err(why) => self.fail(e.at, &format!("这里挂着的一条理由用不上：{why}"), PROOF_HINT, None),
         }
     }
@@ -480,7 +736,18 @@ impl<'a> Cx<'a> {
     /// 找一条理由，说明 `form` 比 `below` 小（没有给 `below` 就是有个数就行）。找到了记下来。只在找理由的时候做事。
     fn find(&self, e: &Expr, what: What, form: &Lin, below: Option<i128>) {
         let Some(node) = self.notes.id(e).filter(|node| self.seeking() && self.notes.open(*node, what)) else { return };
-        if let Some(found) = search(form, &self.known[self.base..], &|id| self.range_now(id), &self.notes.work) {
+        let found = if self.program.moving {
+            // 有的关系作废了，还有不变式：挑出来给搜索看，找到以后把“第几个”换回理由里用的编号。
+            let (facts, tags) = self.visible();
+            search(form, &facts, &|id| self.range_now(id), &self.notes.work).map(|mut found| {
+                found.terms.iter_mut().for_each(|(at, _)| *at = tags[*at as usize]);
+                found.terms.sort_by_key(|(tag, _)| *tag);
+                found
+            })
+        } else {
+            search(form, &self.known[self.base..], &|id| self.range_now(id), &self.notes.work)
+        };
+        if let Some(found) = found {
             if below.is_none_or(|below| found.bound < below) {
                 self.notes.add(node, what, found);
             }
@@ -653,7 +920,7 @@ impl<'a> Cx<'a> {
             let over = Lin { terms: rel.terms.iter().map(|(i, c)| (*i, i128::from(*c))).collect(), k: i128::from(rel.constant) };
             let given = |i: LocalId| vals.get(i as usize).map_or((i64::MIN, i64::MAX), |abs| (Self::range_of(abs).lo, Self::range_of(abs).hi));
             let by_range = sup(&over, &given).is_some_and(|most| most <= 0);
-            let form = self.instance(rel, args, None);
+            let form = self.instance(rel, args, None).filter(|f| self.steady(f, args));
             if !self.proved(e, What::Requires(k as u32), form.as_ref(), !by_range)? && !by_range {
                 let name = |i: u32| self.program.locals.get(start.saturating_add(i) as usize).map_or("?", |l| l.name.as_str());
                 let names: Vec<(&str, i128)> = rel.terms.iter().map(|(i, c)| (name(*i), i128::from(*c))).collect();
@@ -808,6 +1075,8 @@ impl<'a> Cx<'a> {
     fn set(&mut self, id: LocalId, abs: Abs) {
         let i = id as usize;
         let Some(local) = self.program.locals.get(i) else { return };
+        self.here[i] = true;
+        self.scope.push(id);
         let mut abs = self.fit(abs, &local.ty);
         if local.mutable {
             if let Abs::Int(r) = abs {
@@ -902,7 +1171,12 @@ impl<'a> Cx<'a> {
                 cost.add(&c);
                 cost.add_fixed(pat_cost(pat));
                 if let Some(other) = else_ {
+                    // 对不上才走这一段，走了就离开：后面的代码看到的是没走它的样子。
+                    let mut fork = self.fork();
                     cost.add(&self.block(other)?.1);
+                    self.arm(&mut fork, other.ty == Ty::Never);
+                    fork.live += 1;
+                    self.join(fork);
                 }
                 self.bind(pat, Some(&abs));
                 if let (true, Pat::Bind(id), None) = (self.notes.active(), pat, else_) {
@@ -919,42 +1193,333 @@ impl<'a> Cx<'a> {
     fn assign(&mut self, local: LocalId, value: &Expr) -> R<Cost> {
         let i = local as usize;
         let int = self.program.locals.get(i).is_some_and(|l| l.ty == Ty::Int);
-        if self.quiet && int {
-            // `x += d`、`x -= d`：不把它当成“赋了一个新值”，而是记下它最多能把 x 推多远。
-            // 这一句最多执行 `times` 次，每次最多推 d 那么多。
-            if let ExprKind::Binary(op @ (BinOp::Add | BinOp::Sub), a, b) = &value.kind {
+        // `x = x + d`、`x = x - d`，还有反过来写的 `x = d + x`：累加。`d` 是哪个式子，是不是减。
+        let step = match &value.kind {
+            ExprKind::Binary(op @ (BinOp::Add | BinOp::Sub), a, b) if int => {
                 let is_it = |e: &Expr| matches!(e.kind, ExprKind::Local(id) if id == local);
-                // `x = x + d`、`x = x - d`，还有反过来写的 `x = d + x`。
-                let d = if is_it(a) {
-                    Some(b)
+                if is_it(a) {
+                    Some((&**b, *op == BinOp::Sub))
                 } else if *op == BinOp::Add && is_it(b) {
-                    Some(a)
+                    Some((&**a, false))
                 } else {
                     None
-                };
-                if let Some(d) = d {
-                    let (d, cost) = self.expr(d)?;
-                    let d = Self::range_of(&d);
-                    let (grow, shrink) = ((i128::from(d.hi)).max(0) as u128, (-i128::from(d.lo)).max(0) as u128);
-                    let (up, down) = if *op == BinOp::Add { (grow, shrink) } else { (shrink, grow) };
-                    let seen = &mut self.seen[i];
-                    seen.up = seen.up.saturating_add(up.saturating_mul(self.times));
-                    seen.down = seen.down.saturating_add(down.saturating_mul(self.times));
-                    return Ok(cost);
                 }
             }
+            _ => None,
+        };
+        if let (true, Some((d, minus))) = (self.quiet, step) {
+            // 预跑时不把累加当成“赋了一个新值”，而是记下它最多能把 x 推多远。
+            // 这一句最多执行 `times` 次，每次最多推 d 那么多。
+            let (d, cost) = self.expr(d)?;
+            let d = Self::range_of(&d);
+            let (grow, shrink) = ((i128::from(d.hi)).max(0) as u128, (-i128::from(d.lo)).max(0) as u128);
+            let (up, down) = if minus { (shrink, grow) } else { (grow, shrink) };
+            let seen = &mut self.seen[i];
+            seen.up = seen.up.saturating_add(up.saturating_mul(self.times));
+            seen.down = seen.down.saturating_add(down.saturating_mul(self.times));
+            self.wish(local, value, step);
+            self.changed(local, value, Some((d, minus)), &[]);
+            return Ok(cost);
         }
-        let (abs, cost) = self.expr(value)?;
+        // 正式的一遍照常把整个式子算一遍（账不变）；`d` 在什么范围里，算到它的时候顺手记下。
+        let watch = std::mem::replace(&mut self.watch, step.map(|(d, _)| std::ptr::from_ref(d)));
+        let done = self.expr(value);
+        self.watch = watch;
+        let (abs, cost) = done?;
+        let by = step.and_then(|(_, minus)| Some((self.caught.take()?, minus)));
         if let (true, Abs::Int(r)) = (int, abs) {
             let base = &mut self.seen[i].base;
             *base = Some(base.map_or(r, |b| b.hull(r)));
         }
+        self.wish(local, value, step);
+        let kept = self.keep(local, value, step)?;
+        self.changed(local, value, by, &kept);
+        // 核对过的那几条：赋值把它们作废了，现在重新起作用。
+        for (k, form) in kept {
+            self.revive(k, form);
+        }
         Ok(cost)
+    }
+
+    /// 找理由的时候：过了这一句赋值，哪些关系（换成新的值来说）成立，记下来——下一趟拿它们到外面各层循环上试着当不变式。
+    /// 加了 `d` 的：原来说 `x` 的关系，现在说的是 `x − d`。直接赋了一个一次式子的：`x` 等于它。
+    /// 预跑的时候也记：正式的那一遍碰到第一个过不去的地方就停了，走不到后面的赋值。
+    fn wish(&self, id: LocalId, value: &Expr, step: Option<(&Expr, bool)>) {
+        if !self.notes.seek || !self.program.moving {
+            return;
+        }
+        let nodes: Vec<u32> = self.rings[self.rings_base..].iter().filter_map(|ring| ring.node).collect();
+        if nodes.is_empty() {
+            return;
+        }
+        let mut forms: Vec<Lin> = Vec::new();
+        match step {
+            Some((d, minus)) => {
+                let Some(d) = lin(self.program, d).filter(|d| d.coef(id) == 0) else { return };
+                for at in (self.base.max(self.known.len().saturating_sub(NEAR))..self.known.len()).rev() {
+                    let c = self.known[at].coef(id);
+                    if forms.len() < PROPOSALS && c != 0 && !self.dead[at] {
+                        forms.extend(self.known[at].plus(&d, if minus { c } else { -c }));
+                    }
+                }
+            }
+            None => {
+                let Some(now) = lin(self.program, value).filter(|now| now.coef(id) == 0) else { return };
+                let x = Lin::var(id);
+                forms.extend(x.plus(&now, -1));
+                forms.extend(now.plus(&x, -1));
+            }
+        }
+        for form in forms.iter().filter(|form| small(form)) {
+            nodes.iter().for_each(|node| self.notes.want(*node, form));
+        }
+    }
+
+    /// 这一句赋值的右边挂着的“第几条不变式过了这一句还成立”，各自核对：不变式里这个变量换成新的值（累加的是旧值加上
+    /// 那个数，直接赋的就是右边），照理由从赋值以前还算数的关系里加出来，不超过 0 才算。只在正式的一遍做。
+    /// 那条不变式自己这时候不必还算数（前面别的赋值也许已经把它作废了）：这一句在它的循环里就行，
+    /// 核对的是“这一句以后成立”，用不着它以前成立。出了循环还起着作用的，也可以这样接着往下带。
+    /// 找理由的时候，外面各层循环带着的、提到这个变量的不变式，先各找一次。
+    /// 给出成立的那几条（第几条，式子）：赋值以后它们接着起作用，这一句也不算进它们“转一圈变了多少”。
+    fn keep(&self, id: LocalId, value: &Expr, step: Option<(&Expr, bool)>) -> R<Vec<(u32, Lin)>> {
+        let mut kept = Vec::new();
+        let Some(node) = self.notes.id(value).filter(|_| !self.quiet && self.program.moving) else { return Ok(kept) };
+        let put = |form: &Lin| -> Option<Lin> {
+            let c = form.coef(id);
+            match step {
+                Some((d, minus)) => form.plus(&lin(self.program, d)?, if minus { -c } else { c }),
+                None => form.plus(&Lin::var(id), -c)?.plus(&lin(self.program, value)?, c),
+            }
+        };
+        let rings = || self.rings[self.rings_base..].iter().rev().flat_map(|ring| &ring.entered);
+        if self.seeking() {
+            // 每一层循环各试最多 `PROPOSALS` 条，不是一共：套得深的时候，要用的那一条常常在最外面那层。
+            // 总共花多少力气，由 `work` 管着。
+            let inside = self.rings[self.rings_base..].iter().rev().flat_map(|ring| ring.entered.iter().filter(|(_, form)| form.coef(id) != 0).take(PROPOSALS));
+            let alive = self.held.iter().enumerate().skip(self.held_base).rev().filter(|(at, h)| !h.dead && self.place.get(&h.k) == Some(at) && h.form.coef(id) != 0).take(PROPOSALS);
+            let mut tried: Vec<u32> = Vec::new();
+            for (k, form) in inside.map(|(k, form)| (*k, form)).chain(alive.map(|(_, h)| (h.k, &h.form))) {
+                if tried.contains(&k) {
+                    continue;
+                }
+                tried.push(k);
+                if let Some(after) = put(form) {
+                    self.find(value, What::Kept(k), &after, Some(1));
+                }
+            }
+        }
+        for k in self.notes.kept_on(node) {
+            let Some(proof) = self.notes.get(node, What::Kept(k), true) else { continue };
+            let no = |why: &str| Diag::new(span(value.at), format!("程序带着的一条不变式用不上：{why}")).hint(PROOF_HINT);
+            // 这一句得在那条不变式的循环里（或者它出了循环还起着作用），而且它提到了这个变量。
+            let form = rings().find(|(n, _)| *n == k).map(|(_, f)| f).or_else(|| self.fact(HELD | k));
+            let Some(form) = form.filter(|f| f.coef(id) != 0) else { return Err(no("说它过了一句赋值还成立，可这一句不在它的循环里，或者它说的不是这个变量")) };
+            let Some(after) = put(form) else { return Err(no("说它过了一句赋值还成立，可赋的值不是一次式子")) };
+            let left = combine(&after, &|tag| self.fact(tag), proof.0, &proof.1).map_err(no)?;
+            // 用到了哪几条不变式。它自己不算：一条不变式不能只靠“自己守得住自己”就算用上了。
+            let others: Vec<(u32, u64)> = proof.1.iter().copied().filter(|(tag, _)| *tag != HELD | k).collect();
+            self.notes.cite(&others);
+            if sup(&left, &|id| self.range_now(id)).is_none_or(|most| most.div_euclid(i128::from(proof.0)) > 0) {
+                return Err(no("过了一句赋值不一定还成立"));
+            }
+            kept.push((k, form.clone()));
+        }
+        Ok(kept)
+    }
+
+    /// 变量 `id` 被赋了值。`by` 是累加的那个数的范围、是不是减；不是累加就是 `None`。
+    /// 只有程序写明关系里算上可变变量的时候才有事可做：外面各层循环记下它这一圈变了多少；提到它的关系作废；
+    /// 直接赋的值要是个一次式子（里面没有它自己），它从这里起就等于那个式子。
+    /// `kept` 是过了这一句还成立的那几条不变式（见 [`Cx::keep`]）：这一句另外记在它们名下。
+    fn changed(&mut self, id: LocalId, value: &Expr, by: Option<(Range, bool)>, kept: &[(u32, Lin)]) {
+        if !self.program.moving {
+            return;
+        }
+        let by = by.map(|(d, minus)| if minus { (-i128::from(d.hi), -i128::from(d.lo)) } else { (i128::from(d.lo), i128::from(d.hi)) });
+        // 从里往外：这一句在里面那层循环的一圈里最多执行 1 次，在外面一层的一圈里最多执行“里面那层的圈数”次。
+        let mut times: u128 = 1;
+        for ring in self.rings[self.rings_base..].iter_mut().rev() {
+            let most = i128::try_from(times).unwrap_or(i128::MAX);
+            ring.moved.entry(id).or_default().more(by, most);
+            for (k, _) in kept {
+                ring.spared.entry((*k, id)).or_default().more(by, most);
+            }
+            times = times.saturating_mul(ring.rounds);
+        }
+        self.forget(id);
+        if by.is_none() && self.notes.active() && self.program.locals.get(id as usize).is_some_and(|l| l.ty == Ty::Int) {
+            if let Some(now) = lin(self.program, value).filter(|f| f.coef(id) == 0) {
+                let x = Lin::var(id);
+                self.know(x.plus(&now, -1));
+                self.know(now.plus(&x, -1));
+            }
+        }
+    }
+
+    /// 一条不变式进循环的时候成不成立：循环变量换成开头，照它带的理由把已知的关系加起来。不成立的话说为什么。
+    fn starts(&self, inv: &Inv, var: Option<LocalId>, first: Option<&Lin>) -> Result<(), &'static str> {
+        // 说的只能是进循环时看得见的变量（它们在循环里要么不变，要么是计数器），和这个循环自己的循环变量。
+        if inv.form.terms.iter().any(|(id, _)| Some(*id) != var && !self.here.get(*id as usize).copied().unwrap_or(false)) {
+            return Err("里面有一个进循环时还看不见的变量");
+        }
+        let coef = var.map_or(0, |i| inv.form.coef(i));
+        let start = match (coef, var) {
+            (0, _) => Some(inv.form.clone()),
+            (_, Some(i)) => first.and_then(|first| inv.form.plus(&Lin::var(i), -coef)?.plus(first, coef)),
+            _ => None,
+        };
+        let Some(start) = start else { return Err("里面有循环变量，可循环的开头不是一次式子") };
+        let left = combine(&start, &|tag| self.fact(tag), inv.mu, &inv.by)?;
+        match sup(&left, &|id| self.range_now(id)) {
+            Some(most) if most.div_euclid(i128::from(inv.mu)) <= 0 => Ok(()),
+            _ => Err("进循环的时候不一定成立"),
+        }
+    }
+
+    /// 进循环：挂在这个循环上的不变式，各自核对“进循环时成立”。要在“循环体里会被赋值的变量”的关系作废之前做。
+    /// 给出（第几条，式子）。只在正式的一遍做；找理由的时候，还会试着提几条新的。
+    fn enter(&mut self, at: &Expr, var: Option<LocalId>, first: Option<&Lin>, touched: &[LocalId]) -> R<Vec<(u32, Lin)>> {
+        let mut entered: Vec<(u32, Lin)> = Vec::new();
+        let Some(node) = self.notes.id(at).filter(|_| !self.quiet && self.program.moving) else { return Ok(entered) };
+        let mut ids: Vec<u32> = self.notes.held_on(node).collect();
+        if self.seeking() {
+            ids.extend(self.propose(node, var, first, touched));
+            // 前几趟走循环体时想到的：进循环时成不成立，现找理由。
+            let wanted = self.notes.wanted_on(node);
+            if !wanted.is_empty() {
+                let (facts, tags) = self.visible();
+                for form in wanted {
+                    let coef = var.map_or(0, |i| form.coef(i));
+                    let start = match (coef, var) {
+                        (0, _) => Some(form.clone()),
+                        (_, Some(i)) => first.and_then(|first| form.plus(&Lin::var(i), -coef)?.plus(first, coef)),
+                        _ => None,
+                    };
+                    let found = start.and_then(|start| search(&start, &facts, &|id| self.range_now(id), &self.notes.work)).filter(|found| found.bound <= 0);
+                    if let Some(mut found) = found {
+                        found.terms.iter_mut().for_each(|(at, _)| *at = tags[*at as usize]);
+                        found.terms.sort_by_key(|(tag, _)| *tag);
+                        ids.extend(self.notes.propose(node, &form, found.mu, found.terms));
+                    }
+                }
+            }
+        }
+        for k in ids {
+            let Some(inv) = self.notes.invariant(k) else { continue };
+            let tentative = self.notes.tentative(k);
+            match self.starts(&inv, var, first) {
+                // 试着提的那些用了什么不算数：留不留下还不一定。
+                Ok(()) if !tentative => self.notes.cite(&inv.by),
+                Ok(()) => {}
+                Err(_) if tentative => continue,
+                Err(why) => return Err(Diag::new(span(at.at), format!("程序带着的一条不变式用不上：{why}")).hint(PROOF_HINT)),
+            }
+            if !entered.iter().any(|(j, _)| *j == k) {
+                entered.push((k, inv.form));
+            }
+        }
+        Ok(entered)
+    }
+
+    /// 试着提不变式（这是找，不是核对）：进循环时还算数的关系里，提到了循环体里会变的变量的，各试一条。
+    /// 预跑时量过这个循环转一圈各个变量最多变多少：关系 `R ≤ 0` 一圈最多变大 `D` 的话，
+    /// `R − D × (循环变量 − 开头) ≤ 0` 进循环时就是 `R`，转一圈也守得住。`D` 是 0 的，就是 `R` 自己。
+    fn propose(&self, node: u32, var: Option<LocalId>, first: Option<&Lin>, touched: &[LocalId]) -> Vec<u32> {
+        let Some(drift) = self.notes.drift(node) else { return Vec::new() };
+        let mut moving = touched.to_vec();
+        moving.sort_unstable();
+        let moves = |f: &Lin| f.terms.iter().any(|(id, _)| moving.binary_search(id).is_ok());
+        let first = first.filter(|f| !moves(f));
+        let mut sources: Vec<(u32, &Lin)> = Vec::new();
+        for (at, h) in self.held.iter().enumerate().skip(self.held_base).rev() {
+            if sources.len() < PROPOSALS && !h.dead && self.place.get(&h.k) == Some(&at) && moves(&h.form) {
+                sources.push((HELD | h.k, &h.form));
+            }
+        }
+        for at in (self.base.max(self.known.len().saturating_sub(NEAR))..self.known.len()).rev() {
+            if sources.len() >= PROPOSALS {
+                break;
+            }
+            if !self.dead[at] && moves(&self.known[at]) {
+                sources.push(((at - self.base) as u32, &self.known[at]));
+            }
+        }
+        let mut out = Vec::new();
+        for (tag, rel) in sources {
+            let mut grows = Some(0i128);
+            for (id, c) in &rel.terms {
+                match drift.get(id) {
+                    // 直接赋值的那几句先不算：到时候各自找“过了这一句还成立”的理由，找不到这一条自然守不住。
+                    Some(d) => grows = grows.zip(d.worst(Drift { wild: d.wild, ..Drift::default() }, *c)).and_then(|(sum, more)| sum.checked_add(more)),
+                    None if moving.binary_search(id).is_ok() => grows = None,
+                    None => {}
+                }
+            }
+            let form = match (grows, var, first) {
+                (Some(0), _, _) => Some(rel.clone()),
+                (Some(by), Some(i), Some(first)) => rel.plus(&Lin::var(i), -by).and_then(|f| f.plus(first, by)),
+                _ => None,
+            };
+            if let Some(form) = form.filter(small) {
+                out.extend(self.notes.propose(node, &form, 1, vec![(tag, 1)]));
+            }
+        }
+        out
+    }
+
+    /// 出了循环：带进去的不变式，各自核对“转一圈以后还成立”——循环变量加了 1，每个变量这一圈最多变多少取最不利的，
+    /// 式子没有变大。有理由说明“过了那一句这条不变式还成立”的赋值不算在里面：那一句以后式子不超过 0，
+    /// 从那里往后还是只会再变大“别的赋值加起来”那么多。
+    /// 成立的留下出了循环以后的样子：没有循环变量的原样；有的，循环变量换成结尾（`end` 给了才行）。
+    fn after(&mut self, entered: Vec<(u32, Lin)>, turned: Option<Ring>, var: Option<LocalId>, end: Option<&Lin>, at: &Expr) -> R<()> {
+        let Some(turned) = turned else { return Ok(()) };
+        if self.quiet {
+            // 预跑：把这一圈各个变量最多变多少记下来，正式那一遍提不变式的时候用。
+            if let Some(node) = self.notes.id(at).filter(|_| self.notes.seek) {
+                self.notes.drifted(node, self.stamp, &turned.moved);
+            }
+            return Ok(());
+        }
+        for (k, form) in entered {
+            let coef = var.map_or(0, |i| form.coef(i));
+            let mut grows = Some(coef);
+            for (id, c) in form.terms.iter().filter(|(id, _)| Some(*id) != var) {
+                if let Some(drift) = turned.moved.get(id) {
+                    let spared = turned.spared.get(&(k, *id)).copied().unwrap_or_default();
+                    grows = grows.zip(drift.worst(spared, *c)).and_then(|(sum, more)| sum.checked_add(more));
+                }
+            }
+            if grows.is_none_or(|grows| grows > 0) {
+                if self.notes.tentative(k) {
+                    self.notes.spoil(k);
+                    continue;
+                }
+                return Err(Diag::new(span(at.at), "程序带着的一条不变式用不上：转一圈以后不一定还成立").hint(PROOF_HINT));
+            }
+            let out = match (coef, var) {
+                (0, _) => Some(form),
+                (_, Some(i)) => end.and_then(|end| form.plus(&Lin::var(i), -coef)?.plus(end, coef)),
+                _ => None,
+            };
+            if let Some(out) = out {
+                self.hold(k, out);
+            }
+        }
+        Ok(())
     }
 
     fn for_(&mut self, pat: &Pat, iter: &Iter, body: &Block) -> R<Cost> {
         let mut cost = Cost::default();
-        let (mark, known) = (self.roots.len(), self.known.len());
+        let (mark, undo) = (self.roots.len(), self.mark());
+        // 循环体里会被赋值的变量：进了循环，提到它们的关系就不算数了（上一圈可能改过）。
+        let mut touched: Vec<LocalId> = Vec::new();
+        if self.program.moving {
+            walk::assigned_in(body, &mut |id| touched.push(id));
+        }
+        let still = |f: &Lin| !touched.iter().any(|id| f.coef(*id) != 0);
+        // 带进循环的不变式；循环变量（`for i in a..b` 的 i）；出了循环能用来换掉循环变量的那个结尾。
+        let entered;
+        let (mut var, mut last) = (None, None);
         // 圈数最多多少；圈数如果是“某段文字的长度加一”，是哪个根的；循环变量如果自己当根，是谁、那串值背后是哪段文字。
         let (rounds, per, own): (u128, Option<LocalId>, Option<(LocalId, Text)>) = match iter {
             Iter::Range(lo, hi) => {
@@ -997,20 +1562,29 @@ impl<'a> Cx<'a> {
                     Ok(rounds) => rounds,
                     Err((at, msg)) => self.fail(at, msg, HINT, u128::MAX)?,
                 };
-                self.bind(pat, Some(&Abs::Int(Range { lo: l.lo, hi: h.hi.saturating_sub(1).max(l.lo) })));
-                // 循环变量在两头之间：lo <= i、i < hi。
+                // 开头的式子读的是变量现在的值：算结尾的时候要是给它里面的变量赋过值，就和循环真正的开头对不上了。
+                let from = from.filter(|f| self.steady(f, std::slice::from_ref(hi)));
                 if let Pat::Bind(id) = pat {
-                    if self.program.locals.get(*id as usize).is_some_and(|l| !l.mutable && l.ty == Ty::Int) {
-                        let i = Lin::var(*id);
-                        self.know(from.and_then(|from| from.plus(&i, -1)));
-                        self.know(to.and_then(|to| i.plus(&to, -1)).and_then(|f| f.shift(1)));
-                    }
+                    var = self.program.locals.get(*id as usize).filter(|l| !l.mutable && l.ty == Ty::Int).map(|_| *id);
                 }
+                entered = self.enter(hi, var, from.as_ref(), &touched)?;
+                touched.iter().for_each(|id| self.forget(*id));
+                self.bind(pat, Some(&Abs::Int(Range { lo: l.lo, hi: h.hi.saturating_sub(1).max(l.lo) })));
+                // 循环变量在两头之间：lo <= i、i < hi。开头、结尾里要是有循环体里会变的变量，这两条就说不成。
+                if let Some(id) = var {
+                    let i = Lin::var(id);
+                    self.know(from.filter(still).and_then(|from| from.plus(&i, -1)));
+                    self.know(to.clone().filter(still).and_then(|to| i.plus(&to, -1)).and_then(|f| f.shift(1)));
+                }
+                // 出了循环，循环变量可以换成结尾：要看得出开头不比结尾大（不然一圈都没转，说的还是开头）。
+                last = to.filter(|to| l.hi <= h.lo && still(to));
                 (rounds, None, None)
             }
             Iter::Each(seq) => {
                 let (abs, c) = self.expr(seq)?;
                 cost.add(&c);
+                entered = self.enter(seq, None, None, &touched)?;
+                touched.iter().for_each(|id| self.forget(*id));
                 let (item, count) = match self.fit(abs, &seq.ty) {
                     Abs::Seq(item, count) => (*item, count),
                     // 数组：有几个成员转几圈。成员早就切好了，不用再扫，也没有“各段加起来不超过整段”这回事。
@@ -1051,15 +1625,34 @@ impl<'a> Cx<'a> {
         };
         let outer = self.times;
         self.times = outer.saturating_mul(rounds);
+        if self.program.moving {
+            let node = match iter {
+                Iter::Range(_, hi) => self.notes.id(hi),
+                Iter::Each(seq) => self.notes.id(seq),
+            };
+            self.rings.push(Ring { rounds, moved: BTreeMap::new(), spared: BTreeMap::new(), node, entered: entered.clone() });
+        }
+        let (from, limit) = (self.flips.len(), self.held.len());
+        for (k, form) in &entered {
+            self.hold(*k, form.clone());
+        }
         let body = self.block(body);
         self.times = outer;
-        self.known.truncate(known);
+        let turned = if self.program.moving { self.rings.pop() } else { None };
+        self.restore(undo);
+        // 外面的不变式在循环体里重新起过作用的：循环也许一圈没转，出来不算数。
+        self.shut(from, limit);
         // 函数在循环里 `return` 出去的那一段：它是从整段文字里切出来的，出了循环就记在整段文字名下。
         if let (Some((id, whole)), Some(Some(seen))) = (own, self.returned.last_mut()) {
             reroot(seen, id, whole.root);
         }
         // 转一圈的账：这一圈本身、对一次模式、循环体。
         let mut round = body?.1;
+        let at = match iter {
+            Iter::Range(_, hi) => hi,
+            Iter::Each(seq) => seq,
+        };
+        self.after(entered, turned, var, last.as_ref(), at)?;
         round.add_fixed(NODE + pat_cost(pat));
         self.leave(mark, &mut [&mut round], &mut Abs::Plain);
         let on_own = own.map_or(0, |(id, _)| round.take(id));
@@ -1098,6 +1691,14 @@ impl<'a> Cx<'a> {
         }
         if self.leaves.contains(&std::ptr::from_ref(e)) {
             self.kept(e, &mut abs)?;
+        }
+        if self.watch == Some(std::ptr::from_ref(e)) {
+            self.caught = match &abs {
+                Abs::Int(r) => Some(*r),
+                // 这里不会有值，说它是什么都行。
+                Abs::Nothing => Some(Range::one(0)),
+                _ => None,
+            };
         }
         Ok((abs, cost))
     }
@@ -1158,9 +1759,14 @@ impl<'a> Cx<'a> {
                 // 账照两边都算了来记。
                 let (_, mut cost) = self.expr(a)?;
                 let undo = self.mark();
+                // 右边走了或者没走：和没有 else 的 if 一样对。
+                let mut fork = self.fork();
                 self.assume(a, *op == BinOp::And);
                 let (_, c) = self.expr(b)?;
                 self.restore(undo);
+                self.arm(&mut fork, b.ty == Ty::Never);
+                fork.live += 1;
+                self.join(fork);
                 cost.add(&c);
                 (Abs::Plain, cost)
             }
@@ -1216,18 +1822,26 @@ impl<'a> Cx<'a> {
             ExprKind::If(cond, then, other) => {
                 let (_, mut cost) = self.expr(cond)?;
                 let undo = self.mark();
+                let mut fork = self.fork();
                 self.assume(cond, true);
                 let (a, then_cost) = self.block(then)?;
                 self.restore(undo);
+                self.arm(&mut fork, then.ty == Ty::Never);
                 let (b, other_cost) = match other {
                     Some(other) => {
                         self.assume(cond, false);
                         let out = self.expr(other)?;
                         self.restore(undo);
+                        self.arm(&mut fork, other.ty == Ty::Never);
                         out
                     }
-                    None => (Abs::Plain, Cost::default()),
+                    None => {
+                        // 没有 else：条件不成立就什么都没走。
+                        fork.live += 1;
+                        (Abs::Plain, Cost::default())
+                    }
                 };
+                self.join(fork);
                 // 两个分支只走一个：账取贵的那个。
                 cost.add(&then_cost.max(other_cost));
                 (join(a, b).unwrap_or_else(|| self.top(&e.ty)), cost)
@@ -1235,6 +1849,10 @@ impl<'a> Cx<'a> {
             ExprKind::Match(subject, arms) => {
                 let (subject, mut cost) = self.expr(subject)?;
                 let (mut out, mut worst) = (Some(Abs::Nothing), Cost::default());
+                // 各支的条件里要是有赋值，后面的支看到的就不是分岔时的样子了：那样不对各支，动过的不变式一律作废。
+                let mut plain = true;
+                arms.iter().filter_map(|arm| arm.guard.as_ref()).for_each(|g| walk::assigned(g, &mut |_| plain = false));
+                let mut fork = self.fork();
                 for arm in arms {
                     // 每一支的模式和条件都当作试过；分支体只走一个，取最贵的。
                     cost.add_fixed(pat_cost(&arm.pat));
@@ -1247,10 +1865,17 @@ impl<'a> Cx<'a> {
                     }
                     let (mut abs, mut body) = self.expr(&arm.body)?;
                     self.restore(undo);
+                    match plain {
+                        true => self.arm(&mut fork, arm.body.ty == Ty::Never),
+                        false => self.shut(fork.from, fork.limit),
+                    }
                     self.leave(roots, &mut [&mut guard, &mut body], &mut abs);
                     cost.add(&guard);
                     worst = worst.max(body);
                     out = out.and_then(|o| join(o, abs));
+                }
+                if plain {
+                    self.join(fork);
                 }
                 cost.add(&worst);
                 (out.unwrap_or_else(|| self.top(&e.ty)), cost)
@@ -1281,17 +1906,18 @@ impl<'a> Cx<'a> {
             cost.add(&inside);
             return Ok((abs, cost));
         }
-        let mark = self.roots.len();
+        // 函数自己的变量，连同参数，出了这次调用就看不见了。
+        let (mark, undo) = (self.roots.len(), self.mark());
         // 参数拿到值。传进来的文字要是从调用方的某个变量里切出来的，账还是记在那个变量头上；不是的话，参数自己当根。
         for (i, abs) in vals.into_iter().take(func.params as usize).enumerate() {
             self.set(start.saturating_add(i as LocalId), abs);
         }
-        // 函数体里看不到调用方知道的关系：它里面的理由是各处调用共用的。
-        let base = std::mem::replace(&mut self.base, self.known.len());
+        // 函数体里看不到调用方知道的关系：它里面的理由是各处调用共用的。调用方的不变式、调用方的循环，在函数体里也都不算。
+        let bases = (std::mem::replace(&mut self.base, self.known.len()), std::mem::replace(&mut self.held_base, self.held.len()), std::mem::replace(&mut self.rings_base, self.rings.len()));
         self.returned.push(None);
         let body = self.block(&func.body);
-        self.known.truncate(self.base);
-        self.base = base;
+        self.restore(undo);
+        (self.base, self.held_base, self.rings_base) = bases;
         let early = self.returned.pop().flatten();
         let (tail, mut inside) = match body {
             Ok(done) => done,
@@ -1524,22 +2150,29 @@ impl<'a> Cx<'a> {
             self.undo.push((id, old));
         }
         if self.notes.active() {
+            let from = self.known.len();
             self.learn(cond, truth);
+            self.unsettle(from, std::slice::from_ref(cond));
         }
     }
 
-    /// 现在收窄了几个变量、知道了几条关系：出了这一段，退回到这里。
-    fn mark(&self) -> (usize, usize) {
-        (self.undo.len(), self.known.len())
+    /// 现在收窄了几个变量、知道了几条关系、有几条不变式起着作用、看得见几个变量：出了这一段，退回到这里。
+    fn mark(&self) -> (usize, usize, usize, usize) {
+        (self.undo.len(), self.known.len(), self.held.len(), self.scope.len())
     }
 
-    fn restore(&mut self, (undo, known): (usize, usize)) {
+    fn restore(&mut self, (undo, known, held, scope): (usize, usize, usize, usize)) {
         while self.undo.len() > undo {
             if let Some((id, old)) = self.undo.pop() {
                 self.vals[id as usize] = old;
             }
         }
         self.known.truncate(known);
+        self.dead.truncate(known);
+        self.held.truncate(held);
+        for id in self.scope.drain(scope..) {
+            self.here[id as usize] = false;
+        }
     }
 
     fn facts(&self, cond: &Expr, truth: bool, out: &mut Vec<(LocalId, Range)>) {

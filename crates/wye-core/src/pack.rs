@@ -10,20 +10,22 @@
 //! - **函数、变体、字段写名字，不写编号**。标准库以后增减、调换顺序，旧包里的意思不会悄悄变成另一个函数；不认识的名字直接拒。
 //! - **不带源文件里的位置，也不带变量的名字**。它们不影响程序做什么，几丁也不看；包里只有会被核对的东西。
 //!
-//! 版本有六个（0 到 4，和 6）：没有自己定义函数的程序是版本 0，和加函数之前一个字节都不差，所以旧节点照样认；
+//! 版本有八个（0 到 4，6 到 8）：没有自己定义函数的程序是版本 0，和加函数之前一个字节都不差，所以旧节点照样认；
 //! 有函数的是版本 1，变量表后面多一张函数表（不能是空的——空的就该写成版本 0）；
 //! 有函数带着契约的是版本 2，函数表里每个函数多一段契约（至少有一个函数真的带着——都不带就该写成版本 1）；
 //! 带着理由的、或者函数的契约里写了关系的是版本 3：函数表一定写（可以是空的），每个契约后面多两串关系，
 //! 程序体后面多一张理由表（理由和关系至少要有一样——都没有就该写成前面三个版本里的一个）。
 //! 用了数组的是版本 4；修复是版本 6：契约里多两张表（`tightens`、`demotes`），多一种类型（回执）。
 //! 版本 5 是没有回执的那一版修复，不再写，也不再收：照它做的修复，“改了没有”和结论对不对得上没有人核对。
+//! 关系里算上了可变变量的（`Program::moving`）是版本 7：版本 4 的样子，理由表后面多一张不变式表（可以是空的）；
+//! 这样的修复是版本 8：版本 6 的样子，同样多一张不变式表。不这样算就过得了的程序，还是原来的版本，一个字节不差。
 //! 不认识某个版本的旧节点把整包拒掉。
 //!
 //! 包可能是故意构造的：长度、套的层数都有上限，读到一半没了、多出来、不认识，一律是报错，不会崩。
 
 use std::fmt;
 
-use crate::ir::{Arm, At, BinOp, Block, Contract, Expr, ExprKind, FnContract, Function, Grant, Iter, Limit, Local, Need, Pat, Program, Promise, Proof, Rel, Stmt, UnOp, What, VERSION, VERSION_WITHOUT_RECEIPTS, VERSION_WITH_ACTS, VERSION_WITH_ARRAYS, VERSION_WITH_CONTRACTS, VERSION_WITH_FUNCS, VERSION_WITH_PROOFS};
+use crate::ir::{Arm, At, BinOp, Block, Contract, Expr, ExprKind, FnContract, Function, Grant, Invariant, Iter, Limit, Local, Need, Pat, Program, Promise, Proof, Rel, Stmt, UnOp, What, VERSION, VERSION_WITHOUT_RECEIPTS, VERSION_WITH_ACTS, VERSION_WITH_ARRAYS, VERSION_WITH_CONTRACTS, VERSION_WITH_FUNCS, VERSION_WITH_MOVING, VERSION_WITH_MOVING_ACTS, VERSION_WITH_PROOFS};
 use crate::stdlib::{Field, Func, Variant};
 use crate::ty::{Ty, MAX_TY_DEPTH};
 
@@ -81,6 +83,10 @@ pub fn encode(p: &Program) -> Option<Vec<u8>> {
     if !acts && p.contract.acts().next().is_some() {
         return None;
     }
+    // 不变式表只有关系里算上可变变量的程序（版本 7、8）有地方写。
+    if !p.moving && (!p.invariants.is_empty() || p.proofs.iter().any(|proof| matches!(proof.what, What::Kept(_)))) {
+        return None;
+    }
     let proofs = p.version() >= VERSION_WITH_PROOFS;
     let contracts = proofs || p.version() == VERSION_WITH_CONTRACTS;
     let mut w = Writer(MAGIC.to_vec());
@@ -105,6 +111,9 @@ pub fn encode(p: &Program) -> Option<Vec<u8>> {
     w.block(&p.body);
     if proofs {
         w.list(&p.proofs, Writer::proof);
+    }
+    if p.moving {
+        w.list(&p.invariants, Writer::invariant);
     }
     (w.0.len() <= MAX_PACK).then_some(w.0)
 }
@@ -260,12 +269,33 @@ impl Writer {
                 self.num(u64::from(k));
             }
             What::Index => self.byte(5),
+            What::Kept(k) => {
+                self.byte(6);
+                self.num(u64::from(k));
+            }
         }
         self.num(p.mu);
-        self.list(&p.terms, |w, (fact, by)| {
+        self.cited(&p.terms);
+    }
+
+    /// 用到的各条关系：（第几条，乘数）。
+    fn cited(&mut self, terms: &[(u32, u64)]) {
+        self.list(terms, |w, (fact, by)| {
             w.num(u64::from(*fact));
             w.num(*by);
         });
+    }
+
+    /// 一条不变式：挂在哪个循环上；各项（变量，系数）；常数；进循环时成立的理由（`mu`，用到的各条关系）。
+    fn invariant(&mut self, inv: &Invariant) {
+        self.num(u64::from(inv.node));
+        self.list(&inv.terms, |w, (id, coef)| {
+            w.num(u64::from(*id));
+            w.int(*coef);
+        });
+        self.int(inv.constant);
+        self.num(inv.mu);
+        self.cited(&inv.by);
     }
 
     fn block(&mut self, b: &Block) {
@@ -450,7 +480,7 @@ impl Writer {
 
 /// 把一个包读成程序。读得出来只说明格式对，不说明程序守规矩——那是几丁的事。
 pub fn decode(bytes: &[u8]) -> R<Program> {
-    let mut r = Reader { bytes, at: 0, depth: 0, funcs: false, contracts: false, relations: false, arrays: false, array_seen: false, acts: false };
+    let mut r = Reader { bytes, at: 0, depth: 0, funcs: false, contracts: false, relations: false, arrays: false, array_seen: false, acts: false, moving: false };
     if bytes.len() > MAX_PACK {
         return r.bad(format!("程序包有 {} 字节，最多 {MAX_PACK}", bytes.len()));
     }
@@ -459,8 +489,8 @@ pub fn decode(bytes: &[u8]) -> R<Program> {
     }
     r.at = MAGIC.len();
     let version = r.num()?;
-    if version > u64::from(VERSION_WITH_ACTS) {
-        return r.bad(format!("程序包是版本 {version} 的，这里只认版本 {VERSION} 到 {VERSION_WITH_ARRAYS} 和版本 {VERSION_WITH_ACTS}"));
+    if version > u64::from(VERSION_WITH_MOVING_ACTS) {
+        return r.bad(format!("程序包是版本 {version} 的，这里只认版本 {VERSION} 到 {VERSION_WITH_ARRAYS} 和版本 {VERSION_WITH_ACTS} 到 {VERSION_WITH_MOVING_ACTS}"));
     }
     if version == u64::from(VERSION_WITHOUT_RECEIPTS) {
         return r.bad(format!("版本 {VERSION_WITHOUT_RECEIPTS} 的程序包是没有回执的修复，已经不收了：用现在的前端重新打包（版本 {VERSION_WITH_ACTS}）"));
@@ -469,11 +499,13 @@ pub fn decode(bytes: &[u8]) -> R<Program> {
     r.contracts = version >= u64::from(VERSION_WITH_CONTRACTS);
     r.relations = version >= u64::from(VERSION_WITH_PROOFS);
     r.arrays = version >= u64::from(VERSION_WITH_ARRAYS);
-    r.acts = version == u64::from(VERSION_WITH_ACTS);
+    r.acts = version == u64::from(VERSION_WITH_ACTS) || version == u64::from(VERSION_WITH_MOVING_ACTS);
+    r.moving = version >= u64::from(VERSION_WITH_MOVING);
+    let moving = r.moving;
     let name = r.text()?.to_string();
     let contract = r.contract()?;
     if r.acts && contract.acts().next().is_none() {
-        return r.bad(format!("版本 {VERSION_WITH_ACTS} 的程序包是修复，契约里至少要有一个动作：什么都不改的要写成检查"));
+        return r.bad(format!("版本 {version} 的程序包是修复，契约里至少要有一个动作：什么都不改的要写成检查"));
     }
     let locals = r.list(|r| Ok(Local { name: String::new(), ty: r.ty(1)?, mutable: r.flag()? }))?;
     let funcs = if r.funcs { r.list(Reader::function)? } else { Vec::new() };
@@ -491,11 +523,12 @@ pub fn decode(bytes: &[u8]) -> R<Program> {
     if version == u64::from(VERSION_WITH_ARRAYS) && !r.array_seen {
         return r.bad(format!("版本 {VERSION_WITH_ARRAYS} 的程序包里至少要有一处用到数组：没有用到的要写成前面的版本"));
     }
+    let invariants = if moving { r.list(Reader::invariant)? } else { Vec::new() };
     if r.at != bytes.len() {
         return r.bad("程序已经结束，后面还有多余的字节");
     }
     let ret = if r.acts { Ty::Outcome } else { Ty::Finding };
-    Ok(Program { name, at: At::default(), params: Vec::new(), ret, contract, locals, funcs, body, proofs })
+    Ok(Program { name, at: At::default(), params: Vec::new(), ret, contract, locals, funcs, body, proofs, moving, invariants })
 }
 
 struct Reader<'a> {
@@ -506,13 +539,15 @@ struct Reader<'a> {
     funcs: bool,
     /// 这个包是函数带契约的版本：每个函数多一段契约。
     contracts: bool,
-    /// 这个包是带理由的版本（3 或 4）：契约后面多两串关系，程序体后面多一张理由表。
+    /// 这个包是带理由的版本（3 和以后的）：契约后面多两串关系，程序体后面多一张理由表。
     relations: bool,
     /// 这个包是用了数组的版本：只有它里面可以有数组的类型、造数组、取下标、收成数组、问长度。
     arrays: bool,
+    /// 关系里算上可变变量的程序（版本 7、8）：理由里可以说“不变式过了这一句赋值还成立”。
+    moving: bool,
     /// 读到过数组的类型没有。
     array_seen: bool,
-    /// 这个包是修复（版本 6）：只有它的契约里有动作，只有它里面可以动手、可以给出修复的结论、可以有回执。
+    /// 这个包是修复（版本 6、8）：只有它的契约里有动作，只有它里面可以动手、可以给出修复的结论、可以有回执。
     acts: bool,
 }
 
@@ -679,9 +714,16 @@ impl<'a> Reader<'a> {
             3 => What::Requires(self.id()?),
             4 => What::Ensures(self.id()?),
             5 if self.arrays => What::Index,
+            6 if self.moving => What::Kept(self.id()?),
             _ => return self.bad("不认识的理由"),
         };
         Ok(Proof { node, what, mu: self.num()?, terms: self.list(|r| Ok((r.id()?, r.num()?)))? })
+    }
+
+    fn invariant(&mut self) -> R<Invariant> {
+        let node = self.id()?;
+        let terms = self.list(|r| Ok((r.id()?, r.int()?)))?;
+        Ok(Invariant { node, terms, constant: self.int()?, mu: self.num()?, by: self.list(|r| Ok((r.id()?, r.num()?)))? })
     }
 
     fn block(&mut self) -> R<Block> {
@@ -810,7 +852,7 @@ mod tests {
     }
 
     fn reader(bytes: &[u8]) -> Reader<'_> {
-        Reader { bytes, at: 0, depth: 0, funcs: false, contracts: false, relations: false, arrays: false, array_seen: false, acts: false }
+        Reader { bytes, at: 0, depth: 0, funcs: false, contracts: false, relations: false, arrays: false, array_seen: false, acts: false, moving: false }
     }
 
     #[test]
@@ -833,7 +875,7 @@ mod tests {
 
     fn tiny() -> Program {
         let pass = Expr { ty: Ty::Finding, kind: ExprKind::Call(Func::FindingPass, Vec::new()), at: At::default() };
-        Program { name: "t".into(), at: At::default(), params: Vec::new(), ret: Ty::Finding, contract: Contract { steps: Some(Limit { value: 1, at: At::default() }), total: true, ..Contract::default() }, locals: Vec::new(), funcs: Vec::new(), body: Block { stmts: Vec::new(), tail: Some(Box::new(pass)), ty: Ty::Finding }, proofs: Vec::new() }
+        Program { name: "t".into(), at: At::default(), params: Vec::new(), ret: Ty::Finding, contract: Contract { steps: Some(Limit { value: 1, at: At::default() }), total: true, ..Contract::default() }, locals: Vec::new(), funcs: Vec::new(), body: Block { stmts: Vec::new(), tail: Some(Box::new(pass)), ty: Ty::Finding }, proofs: Vec::new(), moving: false, invariants: Vec::new() }
     }
 
     /// 最小的一个包，逐个字节写出来：格式变了，这里会先知道。
@@ -1068,7 +1110,7 @@ mod tests {
         let say = Expr { ty: Ty::Outcome, kind: ExprKind::Call(Func::OutcomeNothing, vec![text("n")]), at };
         let contract = Contract { tightens: vec![Grant { path: "/a".into(), at }], steps: Some(Limit { value: 1, at }), total: true, ..Contract::default() };
         let body = Block { stmts: vec![Stmt::Let { pat: Pat::Bind(0), init: act, else_: None }], tail: Some(Box::new(say)), ty: Ty::Outcome };
-        Program { name: "t".into(), at, params: Vec::new(), ret: Ty::Outcome, contract, locals: vec![Local { name: String::new(), ty: handed, mutable: false }], funcs: Vec::new(), body, proofs: Vec::new() }
+        Program { name: "t".into(), at, params: Vec::new(), ret: Ty::Outcome, contract, locals: vec![Local { name: String::new(), ty: handed, mutable: false }], funcs: Vec::new(), body, proofs: Vec::new(), moving: false, invariants: Vec::new() }
     }
 
     #[test]
@@ -1103,8 +1145,11 @@ mod tests {
         old[4] = 5;
         assert!(decode(&old).unwrap_err().msg.contains("已经不收了"));
         let mut newer = bytes.clone();
+        newer[4] = 9;
+        assert!(decode(&newer).unwrap_err().msg.contains("只认版本 0 到 4 和版本 6 到 8"));
+        // 标成版本 7（检查）：契约里没有那两张表，读不成。
         newer[4] = 7;
-        assert!(decode(&newer).unwrap_err().msg.contains("只认版本 0 到 4 和版本 6"));
+        assert!(decode(&newer).is_err());
         // 第二种动作写在第二张表里。
         let mut q = p.clone();
         q.contract.demotes = vec![Grant { path: "/b".into(), at: At::default() }];
@@ -1145,6 +1190,76 @@ mod tests {
         // 读回来的修复，给出的是修复的结论。
         assert_eq!(decode(&bytes).unwrap().ret, Ty::Outcome);
         assert_eq!(decode(&encode(&tiny()).unwrap()).unwrap().ret, Ty::Finding);
+    }
+
+    /// 关系里算上可变变量的：版本 7，理由表后面多一张不变式表；修复是版本 8。
+    #[test]
+    fn counting_mutable_variables_makes_it_version_seven() {
+        let mut p = tiny();
+        p.moving = true;
+        assert_eq!(p.version(), 7);
+        let bytes = encode(&p).unwrap();
+        let mut want = b"WYE\0".to_vec();
+        want.push(7); // 版本
+        want.extend([1, b't', 0, 0, 0, 0, 1, 1, 0, 1]); // 名字和契约，同上
+        want.push(0); // 没有变量
+        want.push(0); // 函数表：空的也要写
+        want.extend([5, 0, 1, 5, 4, 13]);
+        want.extend(b"Finding::pass");
+        want.push(0);
+        want.push(0); // 理由表
+        want.push(0); // 不变式表：空的也要写
+        assert_eq!(bytes, want);
+        assert_eq!(decode(&bytes), Ok(p.clone()));
+        // 带上不变式：挂在第 0 个表达式上，$0 − $1 + 3 ≤ 0，mu 是 2，用到第 1 条关系（乘 5）和不变式表里的第 0 条（乘 1）。
+        p.locals = vec![Local { name: String::new(), ty: Ty::Int, mutable: true }, Local { name: String::new(), ty: Ty::Int, mutable: false }];
+        p.invariants.push(Invariant { node: 0, terms: vec![(0, 1), (1, -1)], constant: 3, mu: 2, by: vec![(1, 5), (crate::rules::HELD, 1)] });
+        p.proofs.push(Proof { node: 0, what: What::Upper, mu: 1, terms: vec![(crate::rules::HELD, 1)] });
+        let bytes = encode(&p).unwrap();
+        // 最后是不变式表：一条；第 0 个表达式；两项；常数 3；mu 2；两条关系。
+        assert!(bytes.ends_with(&[1, 0, 2, 0, 2, 1, 1, 6, 2, 2, 1, 5, 0x80, 0x80, 0x80, 0x80, 0x08, 1]), "{bytes:?}");
+        assert_eq!(decode(&bytes), Ok(p.clone()));
+        for cut in 0..bytes.len() {
+            assert!(decode(&bytes[..cut]).is_err(), "{cut}");
+        }
+        // 标成前面的版本：不变式表是多出来的字节。
+        for version in 0..7 {
+            let mut old = bytes.clone();
+            old[4] = version;
+            assert!(decode(&old).is_err(), "{version}");
+        }
+        // 不算可变变量的程序带着不变式：格式里没有地方写。
+        let mut q = p.clone();
+        q.moving = false;
+        assert_eq!(encode(&q), None);
+        // “第 0 条不变式过了这一句赋值还成立”的理由，也只有这样的程序能带：写成 6、第几条。
+        let mut kept = p.clone();
+        kept.proofs.push(Proof { node: 0, what: What::Kept(0), mu: 1, terms: Vec::new() });
+        let with = encode(&kept).unwrap();
+        assert_eq!(decode(&with), Ok(kept.clone()));
+        for version in 0..7 {
+            let mut old = with.clone();
+            old[4] = version;
+            assert!(decode(&old).is_err(), "{version}");
+        }
+        (kept.moving, kept.invariants) = (false, Vec::new());
+        assert_eq!(encode(&kept), None);
+        // 这样的修复是版本 8：版本 6 的样子，最后多一张不变式表。
+        let mut fix = tiny_fix();
+        let plain = encode(&fix).unwrap();
+        fix.moving = true;
+        assert_eq!(fix.version(), 8);
+        let bytes = encode(&fix).unwrap();
+        assert_eq!((bytes[4], &bytes[5..bytes.len() - 1], bytes[bytes.len() - 1]), (8, &plain[5..], 0));
+        assert_eq!(decode(&bytes), Ok(fix.clone()));
+        assert_eq!(decode(&bytes).unwrap().ret, Ty::Outcome);
+        // 检查标成版本 8、修复标成版本 7：都读不成。
+        let mut odd = bytes.clone();
+        odd[4] = 7;
+        assert!(decode(&odd).is_err());
+        let mut odd = encode(&p).unwrap();
+        odd[4] = 8;
+        assert!(decode(&odd).is_err());
     }
 
     #[test]

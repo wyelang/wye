@@ -1,0 +1,22 @@
+// 期望 18:15 下标可能超出数组 `levels` 的长度
+// 比的是“不超过 3”，加完可能是 4：数组只有四个。
+check t() -> Finding
+    reads "/etc/x"
+    budget steps 200_000, bytes 5K
+    total
+{
+    let Ok(text) = fs::read("/etc/x", max: 4K) else {
+        return Finding::skipped("读不了");
+    };
+    let levels = [0, 1, 1, 2];
+    let mut seen = 0;
+    for line in text.lines() {
+        if seen <= 3 && line.contains("NOPASSWD") {
+            seen += 1;
+        }
+    }
+    if levels[seen] == 2 {
+        return Finding::hit("三行以上");
+    }
+    Finding::pass()
+}
