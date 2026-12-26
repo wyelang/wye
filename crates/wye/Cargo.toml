@@ -20,3 +20,4 @@ wye-bounds = { path = "../wye-bounds" }
 # 打包之前自己先过一遍几丁：两边对不上的话，在这里就知道，不用等到节点上。
 chitin = { path = "../chitin" }
 wye-rust = { path = "../wye-rust" }
+wye-native = { path = "../wye-native" }

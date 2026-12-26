@@ -1,0 +1,169 @@
+//! 把机器码装进 Linux 认的文件里（ELF）：一种是给链接器的（`.o`），一种是自己就能跑的。
+//!
+//! 两种都是这里一个字节一个字节写出来的，不经过汇编器和链接器。
+
+use crate::lower::R;
+use crate::{show, Native};
+
+/// 自己就能跑的那一种，装进内存以后从这个地址开始。
+const BASE: u64 = 0x40_0000;
+const HEADER: usize = 64;
+const SEGMENT: usize = 56;
+const SECTION: usize = 64;
+const SYMBOL: usize = 24;
+
+#[derive(Default)]
+struct Bytes(Vec<u8>);
+
+impl Bytes {
+    fn u8(&mut self, n: u8) {
+        self.0.push(n);
+    }
+
+    fn u16(&mut self, n: u16) {
+        self.0.extend_from_slice(&n.to_le_bytes());
+    }
+
+    fn u32(&mut self, n: u32) {
+        self.0.extend_from_slice(&n.to_le_bytes());
+    }
+
+    fn u64(&mut self, n: u64) {
+        self.0.extend_from_slice(&n.to_le_bytes());
+    }
+
+    fn pad(&mut self, align: usize, with: u8) {
+        while self.0.len() % align != 0 {
+            self.0.push(with);
+        }
+    }
+
+    /// 文件最前面的 64 个字节。
+    fn header(&mut self, kind: u16, entry: u64, segments: (u64, u16), sections: (u64, u16, u16)) {
+        // 64 位、低位在前、版本 1、System V。
+        self.0.extend_from_slice(&[0x7F, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        self.u16(kind);
+        // x86-64。
+        self.u16(62);
+        self.u32(1);
+        self.u64(entry);
+        self.u64(segments.0);
+        self.u64(sections.0);
+        self.u32(0);
+        self.u16(HEADER as u16);
+        self.u16(if segments.1 > 0 { SEGMENT as u16 } else { 0 });
+        self.u16(segments.1);
+        self.u16(if sections.1 > 0 { SECTION as u16 } else { 0 });
+        self.u16(sections.1);
+        self.u16(sections.2);
+    }
+}
+
+/// 一个自己就能跑的 Linux 程序（x86-64，静态的，不依赖任何库）：
+/// 命令行上给它探针的各段文字，它把结果印出来。
+///
+/// 结束时的状态：0 是有结果；1 是有一段文字太长（印 `TooLong`）；2 是没有结果（印 `Broken`）；
+/// 64 是参数的个数不对；74 是印不出去。
+pub fn executable(native: &Native) -> R<Vec<u8>> {
+    let (code, start) = show::program(native)?;
+    let at = HEADER + 2 * SEGMENT;
+    let total = (at + code.len()) as u64;
+    let mut f = Bytes::default();
+    // 2：能跑的程序。
+    f.header(2, BASE + (at + start) as u64, (HEADER as u64, 2), (0, 0, 0));
+    // 一整段装进内存：能读、能执行，不能写。文件头也在里面，省得另外对齐。
+    f.u32(1);
+    f.u32(5);
+    f.u64(0);
+    f.u64(BASE);
+    f.u64(BASE);
+    f.u64(total);
+    f.u64(total);
+    f.u64(0x1000);
+    // 栈不能执行。
+    f.u32(0x6474_E551);
+    f.u32(6);
+    (0..5).for_each(|_| f.u64(0));
+    f.u64(16);
+    debug_assert_eq!(f.0.len(), at);
+    f.0.extend_from_slice(&code);
+    Ok(f.0)
+}
+
+/// 给链接器的文件：每个探针一个函数，名字是 `wye_` 加探针的名字，怎么调用见 [`Native`]。
+pub fn object(probes: &[Native]) -> R<Vec<u8>> {
+    // 机器码一个接一个，各自从 16 的倍数开始；空出来的地方填上“停下”。
+    let mut text = Bytes::default();
+    let mut names = Bytes::default();
+    let mut symbols = Bytes::default();
+    names.u8(0);
+    (0..SYMBOL).for_each(|_| symbols.u8(0));
+    for (i, p) in probes.iter().enumerate() {
+        if probes[..i].iter().any(|q| q.name == p.name) {
+            return Err(format!("有两个探针都叫 {}", p.name));
+        }
+        text.pad(16, 0xCC);
+        symbols.u32(names.0.len() as u32);
+        // 别的文件看得见的函数。
+        symbols.u8(0x12);
+        symbols.u8(0);
+        symbols.u16(1);
+        symbols.u64(text.0.len() as u64);
+        symbols.u64(p.code.len() as u64);
+        names.0.extend_from_slice(format!("wye_{}\0", p.name).as_bytes());
+        text.0.extend_from_slice(&p.code);
+    }
+    const SECTIONS: [&str; 6] = ["", ".text", ".symtab", ".strtab", ".shstrtab", ".note.GNU-stack"];
+    let mut titles = Bytes::default();
+    let mut title_at = Vec::new();
+    for name in SECTIONS {
+        title_at.push(titles.0.len() as u32);
+        titles.0.extend_from_slice(name.as_bytes());
+        titles.u8(0);
+    }
+
+    let mut f = Bytes::default();
+    f.0.resize(HEADER, 0);
+    let place = |f: &mut Bytes, align: usize, data: &[u8]| {
+        f.pad(align, 0);
+        let at = f.0.len() as u64;
+        f.0.extend_from_slice(data);
+        (at, data.len() as u64)
+    };
+    let text = place(&mut f, 16, &text.0);
+    let symbols = place(&mut f, 8, &symbols.0);
+    let names = place(&mut f, 1, &names.0);
+    let titles = place(&mut f, 1, &titles.0);
+    f.pad(8, 0);
+    let table = f.0.len() as u64;
+    // 每一节：名字、种类、标志、在文件的哪里、多长、和哪一节有关、附带的数、对齐、每项多长。
+    type Row = (u32, u64, (u64, u64), u32, u32, u64, u64);
+    let rows: [Row; 6] = [
+        (0, 0, (0, 0), 0, 0, 0, 0),
+        // 机器码：要装进内存、能执行。
+        (1, 2 | 4, text, 0, 0, 16, 0),
+        // 符号表：名字在第 3 节；第 1 个起是别的文件看得见的。
+        (2, 0, symbols, 3, 1, 8, SYMBOL as u64),
+        (3, 0, names, 0, 0, 1, 0),
+        (3, 0, titles, 0, 0, 1, 0),
+        // 空的一节，只是个记号：这段代码不需要能执行的栈。
+        (1, 0, (table, 0), 0, 0, 1, 0),
+    ];
+    for (i, (kind, flags, (at, len), link, info, align, each)) in rows.into_iter().enumerate() {
+        f.u32(title_at[i]);
+        f.u32(kind);
+        f.u64(flags);
+        f.u64(0);
+        f.u64(at);
+        f.u64(len);
+        f.u32(link);
+        f.u32(info);
+        f.u64(align);
+        f.u64(each);
+    }
+    // 1：给链接器的文件。节的名字在第 4 节。
+    let mut head = Bytes::default();
+    head.header(1, 0, (0, 0), (table, SECTIONS.len() as u16, 4));
+    f.0[..HEADER].copy_from_slice(&head.0);
+    Ok(f.0)
+}

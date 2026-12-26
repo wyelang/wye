@@ -1,0 +1,123 @@
+//! 把探针直接写成 x86-64 机器码。
+//!
+//! 只收几丁放行的程序（[`chitin::Admitted`]）。不经过 Rust，不经过汇编器和链接器：
+//! 核心表示进来，出去的就是处理器执行的那些字节，每一个都是这个 crate 自己写的。
+//!
+//! 出来的机器码自己是完整的：除了给它的那几段文字和它自己的栈，什么内存都不碰；
+//! 不调用外面的任何东西，没有系统调用；放在内存的哪里都能跑。
+//! 它最多用多少栈是编译的时候就知道的数（[`Native::stack`]）——没有递归，变量和算到一半的值都有固定的位置。
+//!
+//! 和写成 Rust 的那一条路（`wye-rust`）一样：不数步数（循环在结构上都是有限的，最坏多少步几丁算过了），
+//! 算术照样带检查，下标取之前再比一遍。
+//!
+//! 这一版不收用了公理的探针（外面的代码怎么接还没有做），只有 x86-64。
+//!
+//! **这个后端没有谁核对过。** 几丁核对的是核心表示；从核心表示到机器码这一步，靠的是和解释器比：
+//! `tests/same.rs` 把同一个探针、同一段文字两边各跑一遍，结果必须一样。
+
+#![forbid(unsafe_code)]
+
+mod asm;
+mod elf;
+mod lower;
+mod rt;
+mod show;
+
+use chitin::Admitted;
+use wye_core::ir::Program;
+use wye_core::ty::Ty;
+
+pub use elf::{executable, object};
+pub use lower::{words, BROKEN, MAX_FRAME, OK, TOO_LONG};
+
+/// 一个探针的机器码。
+///
+/// 入口就是 `code` 的第一个字节，照 System V 的调用约定（Linux、macOS、BSD 上 C 的那一种）：
+///
+/// ```c
+/// uint64_t probe(const struct { const uint8_t *ptr; uint64_t len; } *texts, uint64_t *out);
+/// ```
+///
+/// `texts` 是探针的各段文字，和参数一样多；`out` 指着放结果的地方，至少 `out_words` 个 8 字节。
+/// 交回来的是 [`OK`]（结果写在 `out` 里）、[`TOO_LONG`]（有一段文字比契约里写的长）、[`BROKEN`]（没有结果）。
+///
+/// 结果怎么摆（一个“字”是 8 个字节）：`Int`、`Bool` 一个字；`Str` 两个字，地址和字节数——
+/// 地址指着给进来的文字里的一截，或者机器码后面写在程序里的文字；
+/// `Option<T>` 是一个字的标记（0 是 `None`，1 是 `Some`）后面跟着 `T`；
+/// `Result<T, E>` 是一个字的标记（0 是 `Ok`，1 是 `Err`）后面留出两者里宽的那个；元组是成员一个挨一个。
+/// 标记说“没有”的时候，后面的字里是什么不一定。
+#[derive(Clone, Debug)]
+pub struct Native {
+    /// 探针的名字。
+    pub name: String,
+    /// 机器码，写在程序里的文字跟在最后。不带重定位：原样放进一块能执行的内存就能跑。
+    pub code: Vec<u8>,
+    /// 每段文字最长多少字节。
+    pub params: Vec<u64>,
+    /// 交出来的是什么。
+    pub ret: Ty,
+    pub out_words: u64,
+    /// 变量和算到一半的值一共占多少字节：进去的时候在栈上一次开出来。
+    pub frame: u64,
+    /// 从进入口到出来，栈最多往下长多少字节：`frame` 加上存下的寄存器和几层返回地址。
+    pub stack: u64,
+}
+
+/// 把一个探针写成机器码。写不了就说为什么。
+pub fn compile(probe: &Admitted) -> Result<Native, String> {
+    compile_typed(probe.program())
+}
+
+/// 同 [`compile`]，但收的是没有让几丁核对过的核心表示。
+///
+/// 只给测试用：用它造出“算术会溢出”“下标会越界”的探针，看机器码是不是停下来、而不是接着算。
+/// 出来的机器码照样只碰自己的那一块内存——这一条不靠几丁，靠的是这里每次写内存之前自己比过。
+#[doc(hidden)]
+pub fn compile_typed(program: &Program) -> Result<Native, String> {
+    let made = chitin::stack::on_own_stack(|| lower::compile(program))??;
+    if program.name.is_empty() || !program.name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err(format!("探针不能叫 {:?}：名字要当符号名用", program.name));
+    }
+    Ok(Native { name: program.name.clone(), code: made.code, params: program.params.clone(), ret: program.ret.clone(), out_words: made.out_words, frame: made.frame, stack: made.stack })
+}
+
+/// 结果怎么摆，写成给人看的几行：第几个字里是什么。
+pub fn layout(ty: &Ty) -> Result<String, String> {
+    fn go(ty: &Ty, at: &mut u64, what: &str, out: &mut String) -> Result<(), String> {
+        let mut line = |at: &mut u64, text: String| {
+            *out += &format!("  第 {at} 个字：{text}\n");
+            *at += 1;
+        };
+        match ty {
+            Ty::Int => line(at, format!("{what}（整数）")),
+            Ty::Bool => line(at, format!("{what}（0 是 false，1 是 true）")),
+            Ty::Str => {
+                line(at, format!("{what}的地址"));
+                line(at, format!("{what}的字节数"));
+            }
+            Ty::Unit | Ty::Never => {}
+            Ty::Option(inner) => {
+                line(at, format!("{what}有没有（0 是 None，1 是 Some）"));
+                go(inner, at, &format!("{what}里面的值"), out)?;
+            }
+            Ty::Result(ok, err) => {
+                line(at, format!("{what}是哪一种（0 是 Ok，1 是 Err）"));
+                let (start, width) = (*at, words(ok)?.max(words(err)?));
+                go(ok, at, &format!("{what}是 Ok 时里面的值"), out)?;
+                *at = start;
+                go(err, at, &format!("{what}是 Err 时里面的值"), out)?;
+                *at = start + width;
+            }
+            Ty::Tuple(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    go(item, at, &format!("{what}的第 {i} 个成员"), out)?;
+                }
+            }
+            other => return Err(format!("直接出机器码的后端里没有 {other} 这种值")),
+        }
+        Ok(())
+    }
+    let mut out = String::new();
+    go(ty, &mut 0, "结果", &mut out)?;
+    Ok(out)
+}

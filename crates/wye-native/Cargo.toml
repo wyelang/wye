@@ -1,0 +1,22 @@
+[package]
+name = "wye-native"
+description = "把几丁放行的探针直接写成 x86-64 机器码：不经过 Rust，不经过汇编器和链接器。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wye-core = { path = "../wye-core" }
+chitin = { path = "../chitin" }
+
+[dev-dependencies]
+wye-syntax = { path = "../wye-syntax" }
+wye-types = { path = "../wye-types" }
+wye-bounds = { path = "../wye-bounds" }
+chitin-run = { path = "../chitin-run" }
+
+# 这个库自己一行 unsafe 都没有（lib.rs 里写着 forbid）。测试要把生成的机器码装进内存里真的跑，那里躲不开。
+[lints.rust]
+unsafe_code = "deny"

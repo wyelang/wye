@@ -42,6 +42,7 @@ dependencies = [
  "chitin",
  "wye-bounds",
  "wye-core",
+ "wye-native",
  "wye-perms",
  "wye-rust",
  "wye-syntax",
@@ -51,6 +52,18 @@ dependencies = [
 [[package]]
 name = "wye-core"
 version = "0.0.1"
+
+[[package]]
+name = "wye-native"
+version = "0.0.1"
+dependencies = [
+ "chitin",
+ "chitin-run",
+ "wye-bounds",
+ "wye-core",
+ "wye-syntax",
+ "wye-types",
+]
 
 [[package]]
 name = "wye-perms"

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/wye-syntax", "crates/wye-core", "crates/wye-types", "crates/wye-perms", "crates/wye-bounds", "crates/chitin", "crates/chitin-run", "crates/wye-rust", "crates/wye"]
+members = ["crates/wye-syntax", "crates/wye-core", "crates/wye-types", "crates/wye-perms", "crates/wye-bounds", "crates/chitin", "crates/chitin-run", "crates/wye-rust", "crates/wye-native", "crates/wye"]
 
 [workspace.package]
 version = "0.0.1"

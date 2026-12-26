@@ -18,6 +18,9 @@ Wye（Y 语言）命令行
   wye build <文件> -o <程序包>       检查，然后打成节点上用的程序包（可以带 --policy）
   wye rust <文件>... -o <文件.rs>    检查，然后把探针（probe）写成 Rust，一个探针一个函数
                                      （探针用了公理的话，加 --axioms <模块路径> 说去哪里找它们，默认 super::axioms）
+  wye native <文件>... -o <文件.o>   检查，然后把探针直接写成 x86-64 机器码，不经过 Rust：出来的是给链接器的文件
+                                     （ELF），一个探针一个函数 wye_<名字>。加 --layout 印出结果怎么摆
+  wye native <文件> --exe -o <程序>  同上，出来的是一个自己就能跑的 Linux 程序：命令行上给它文字，它印出结果
   wye trust <文件或目录>...          检查，然后印出可信基清单：哪些是核对过的，哪些是信着的；
                                      程序用到的公理（axiom）一条一条列在里面
   wye parse <文件或目录>...          只检查语法
@@ -64,6 +67,7 @@ fn main() -> ExitCode {
         Some("trust") => run(Mode::Trust, &args[1..]),
         Some("build") => build(&args[1..]),
         Some("rust") => rust(&args[1..]),
+        Some("native") => native(&args[1..]),
         Some("--version" | "-V") => {
             println!("wye {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -278,6 +282,67 @@ fn rust(args: &[String]) -> ExitCode {
         let code = wye_rust::generate_with(&sources, axioms.map_or(wye_rust::AXIOMS, String::as_str))?;
         std::fs::write(output, code).map_err(|e| format!("写不了 {output}：{e}"))?;
         println!("生成  {output}\n{}", lines.join("\n"));
+        Ok::<_, String>(())
+    })();
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// 检查，过几丁，直接写成机器码。
+fn native(args: &[String]) -> ExitCode {
+    let (mut inputs, mut output, mut exe, mut layout) = (Vec::new(), None, false, false);
+    let mut rest = args.iter();
+    while let Some(a) = rest.next() {
+        match a.as_str() {
+            "-o" => output = rest.next(),
+            "--exe" => exe = true,
+            "--layout" => layout = true,
+            flag if flag.starts_with('-') => {
+                eprintln!("不认识的选项 {flag}\n\n{USAGE}");
+                return ExitCode::from(2);
+            }
+            _ => inputs.push(a),
+        }
+    }
+    let (false, Some(output)) = (inputs.is_empty(), output) else {
+        eprintln!("要给出源文件和 -o <输出文件>\n\n{USAGE}");
+        return ExitCode::from(2);
+    };
+    if exe && inputs.len() > 1 {
+        eprintln!("一个程序里只放一个探针：--exe 一次只给一个源文件\n\n{USAGE}");
+        return ExitCode::from(2);
+    }
+    let done = (|| {
+        let (mut made, mut lines) = (Vec::new(), Vec::new());
+        for input in &inputs {
+            let text = std::fs::read_to_string(input).map_err(|e| format!("读不了 {input}：{e}"))?;
+            let mut sources = Sources::new(input.as_str(), text.strip_prefix('\u{feff}').unwrap_or(&text));
+            let (program, card, bounds) = wye_bounds::check_sources(&mut sources, &beside(input), None).map_err(|d| d.render_in(&sources))?;
+            let line = wye_bounds::line(&card, &bounds);
+            let admitted = chitin::check(program).map_err(|e| format!("前端放行了，几丁却没有。这是检查器的错，不是程序的错，请报告：{e}"))?;
+            let native = wye_native::compile(&admitted)?;
+            let size = wye_perms::card::thousands;
+            lines.push(format!("  probe {}　{line}", native.name));
+            lines.push(format!("    {}：机器码 {} 字节，最多用栈 {} 字节，结果占 {} 个字", if exe { "入口".to_string() } else { format!("函数 wye_{}", native.name) }, size(native.code.len() as u64), size(native.stack), native.out_words));
+            if layout {
+                lines.extend(wye_native::layout(&native.ret)?.lines().map(|l| format!("    {l}")));
+            }
+            made.push(native);
+        }
+        let file = if exe { wye_native::executable(&made[0])? } else { wye_native::object(&made)? };
+        std::fs::write(output, &file).map_err(|e| format!("写不了 {output}：{e}"))?;
+        // 能跑的程序要有“可执行”这一位。Windows 上没有这回事，文件拿到 Linux 上要自己 chmod +x。
+        #[cfg(unix)]
+        if exe {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(output, std::fs::Permissions::from_mode(0o755)).map_err(|e| format!("改不了 {output} 的权限：{e}"))?;
+        }
+        println!("生成  {output}（{}，x86-64，{} 字节；直接出的机器码，没有经过 Rust）\n{}", if exe { "Linux 程序" } else { "给链接器的文件" }, wye_perms::card::thousands(file.len() as u64), lines.join("\n"));
         Ok::<_, String>(())
     })();
     match done {

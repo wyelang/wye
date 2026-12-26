@@ -1300,8 +1300,19 @@ impl Gen {
     /// 一个探针：两段文字进去，`name` 当名字。各最长多少字节也给出来。
     #[allow(dead_code)]
     pub fn probe(seed: u64, name: &str) -> (String, [usize; 2]) {
+        Gen::probe_with(seed, name, true)
+    }
+
+    /// 同上，但不问外面的代码要东西：一条公理也不用。
+    #[allow(dead_code)]
+    pub fn pure_probe(seed: u64, name: &str) -> (String, [usize; 2]) {
+        Gen::probe_with(seed, name, false)
+    }
+
+    #[allow(dead_code)]
+    fn probe_with(seed: u64, name: &str, outside: bool) -> (String, [usize; 2]) {
         let mut g = Gen::new(seed);
-        g.outside = true;
+        g.outside = outside;
         let helpers = g.helpers();
         let (ty, ret) = DATA[g.rng.below(DATA.len())];
         let max = [0; 2].map(|_| [1, 3, 64, 65, 200][g.rng.below(5)]);

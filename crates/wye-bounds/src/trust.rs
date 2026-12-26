@@ -64,7 +64,7 @@ pub fn trust(program: &Program, card: &Card, bounds: &Bounds) -> String {
     out += "  几丁：核对程序的那份代码。它有错，上面“核对过的”就不作数\n";
     out += "  价目表和标准库表：一步是什么、每个函数记多少步、标准库里有哪些函数\n";
     if probe {
-        out += "  把探针翻成 Rust 的代码，和它带的那一小段运行时：探针是编进别的程序里执行的，翻错了没有第二道拦着\n";
+        out += "  把探针翻成 Rust 的代码，和它带的那一小段运行时（不经过 Rust、直接出机器码的，换成出机器码的那份代码）：探针是编进别的程序里执行的，翻错了没有第二道拦着\n";
     } else {
         out += "  解释器：照着程序做、照着价目表数步数，到预算就停；结论里的话只从程序里来\n";
         let touched = system_calls(program);
