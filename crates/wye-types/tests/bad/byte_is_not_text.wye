@@ -1,0 +1,6 @@
+// 期望 4:8 `==` 两边要是同一种值，这里左边是 Str，右边是 Int
+check t() -> Finding total {
+    let s = "abc";
+    if s == b'a' { }
+    Finding::pass()
+}

@@ -1,0 +1,14 @@
+// 期望 10:13 下标可能超出文字 `text` 的长度：它最多 1024 个字节，可能比这短
+check t() -> Finding
+    reads "/etc/x"
+    budget steps 100_000, bytes 1K
+    total
+{
+    let Ok(text) = fs::read("/etc/x", max: 1K) else {
+        return Finding::skipped("读不了");
+    };
+    if text[0] == b'#' {
+        return Finding::hit("有");
+    }
+    Finding::pass()
+}

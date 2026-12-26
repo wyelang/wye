@@ -1,0 +1,16 @@
+// 期望 11:17 下标可能是负数
+check t() -> Finding
+    reads "/etc/x"
+    budget steps 100_000, bytes 1K
+    total
+{
+    let Ok(text) = fs::read("/etc/x", max: 1K) else {
+        return Finding::skipped("读不了");
+    };
+    for i in 0..text.len() {
+        if text[i - 1] == b'#' {
+            return Finding::hit("有");
+        }
+    }
+    Finding::pass()
+}

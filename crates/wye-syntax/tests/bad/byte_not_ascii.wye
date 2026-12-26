@@ -1,0 +1,5 @@
+// 期望 3:13 b' 后面要跟一个英文字符
+check f() -> Finding total {
+    if 1 == b'中' { }
+    Finding::pass()
+}

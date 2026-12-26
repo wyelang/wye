@@ -91,6 +91,11 @@ struct Tally {
     with_arrays: u32,
     refused_with_arrays: u32,
     with_index_proofs: u32,
+    /// 放行的、被拒的里面，按字节看文字的；放行的里面，没有数组、取字节的下标靠理由才过的；放行的里面两个特性位都是 1 的。
+    with_bytes: u32,
+    refused_with_bytes: u32,
+    with_byte_proofs: u32,
+    with_both_flags: u32,
     /// 把理由改坏：改了多少回；两边都还放行的（跑了）；两边都拒的。
     tampered: u32,
     tampered_still_fine: u32,
@@ -509,6 +514,7 @@ fn round(seed: u64, tally: &mut Tally) {
     let contracted = program.funcs.iter().any(|f| f.contract.is_some());
     let related = program.funcs.iter().any(|f| f.contract.as_ref().is_some_and(|c| c.relational()));
     let arrays = program.uses_arrays();
+    let bytes = program.uses_bytes();
     // 只看范围算不出来的地方，找一找有没有别的理由。找到的挂在程序上，后面两边都照着它核对。
     wye_bounds::prove_on_this_stack(&mut program);
     let proved = !program.proofs.is_empty();
@@ -524,6 +530,7 @@ fn round(seed: u64, tally: &mut Tally) {
         tally.refused_with_proofs += u32::from(proved);
         tally.refused_with_relations += u32::from(related);
         tally.refused_with_arrays += u32::from(arrays);
+        tally.refused_with_bytes += u32::from(bytes);
         return;
     };
     program.contract.steps = Some(Limit { value: worst.steps, at });
@@ -542,13 +549,22 @@ fn round(seed: u64, tally: &mut Tally) {
     tally.with_relations += u32::from(related);
     tally.with_arrays += u32::from(arrays);
     tally.with_index_proofs += u32::from(program.proofs.iter().any(|p| p.what == What::Index));
+    tally.with_bytes += u32::from(bytes);
+    tally.with_byte_proofs += u32::from(bytes && !arrays && program.proofs.iter().any(|p| p.what == What::Index));
+    tally.with_both_flags += u32::from(bytes && program.moving);
     // 关系里算上了可变变量的是版本 7（修复是 8）。不算的里面：修复是版本 6 的包；别的里面，用了数组的是版本 4，没用的还是原来的版本。
     let fix = program.is_fix();
     assert_eq!(text.starts_with("fix ") || text.contains(" fix t()"), fix, "{text}");
+    // 按字节看文字的是版本 9（修复是 10）：版本号后面跟着特性位，算没算上可变变量在那里面。
     let version = package.get(4).copied();
-    assert_eq!(version >= Some(7), program.moving, "{text}");
-    assert_eq!(version == Some(6) || version == Some(8), fix, "{text}");
-    assert!(fix || program.moving || (version == Some(4)) == arrays, "{text}");
+    assert_eq!(version >= Some(9), bytes, "{text}");
+    if bytes {
+        assert_eq!((version, package[5]), (Some(if fix { 10 } else { 9 }), 2 | u8::from(program.moving)), "{text}");
+    } else {
+        assert_eq!(version >= Some(7), program.moving, "{text}");
+        assert_eq!(version == Some(6) || version == Some(8), fix, "{text}");
+        assert!(fix || program.moving || (version == Some(4)) == arrays, "{text}");
+    }
     // 算上可变变量，是因为不算过不了：总带着理由。不变式只有这样的程序才有。
     assert!(!program.moving || !program.proofs.is_empty(), "{text}");
     assert!(program.moving || program.invariants.is_empty(), "{text}");
@@ -896,6 +912,7 @@ fn front_end_chitin_and_the_real_run_agree() {
     println!("带契约的函数：放行的里面 {} 个有，拒绝的里面 {} 个有", sum(|t| t.with_contracts), sum(|t| t.refused_with_contracts));
     println!("靠关系算出来的：放行的里面 {} 个带着理由（{} 个的契约里写了关系），拒绝的里面 {} 个带着理由（{} 个的契约里写了关系）", sum(|t| t.with_proofs), sum(|t| t.with_relations), sum(|t| t.refused_with_proofs), sum(|t| t.refused_with_relations));
     println!("数组：放行的里面 {} 个用了（{} 个的下标靠理由才过），拒绝的里面 {} 个用了", sum(|t| t.with_arrays), sum(|t| t.with_index_proofs), sum(|t| t.refused_with_arrays));
+    println!("按字节看文字：放行的里面 {} 个用了（{} 个没有数组、取字节的下标靠理由才过，{} 个同时算上了可变的变量），拒绝的里面 {} 个用了", sum(|t| t.with_bytes), sum(|t| t.with_byte_proofs), sum(|t| t.with_both_flags), sum(|t| t.refused_with_bytes));
     println!("修复：放行的里面 {} 个是；执行 {} 次：改了 {}（{} 次留下两处以上，去掉 SUID、SGID 位的留下 {} 处），不用改 {}，没改成 {}，改回去了 {}；做了又改回去 {} 次；把回执的交代改坏 {} 回，两边都拒", sum(|t| t.fixes), sum(|t| t.fix_runs), sum(|t| t.done), sum(|t| t.several), sum(|t| t.demoted), sum(|t| t.nothing), sum(|t| t.failed), sum(|t| t.reverted), sum(|t| t.undone), sum(|t| t.unsettled));
     println!("把理由改坏 {} 回（{} 回改的是不变式）：两边都拒 {} 回，两边都还放行 {} 回", sum(|t| t.tampered), sum(|t| t.tampered_invariants), sum(|t| t.tampered_refused), sum(|t| t.tampered_still_fine));
     println!("关系里算上了可变的变量：放行的里面 {} 个（{} 个带着不变式，{} 个里有不变式靠理由过了赋值）", sum(|t| t.moving), sum(|t| t.with_invariants), sum(|t| t.with_kept));
@@ -906,6 +923,7 @@ fn front_end_chitin_and_the_real_run_agree() {
     assert!(sum(|t| t.with_contracts) as u64 * 20 > count && sum(|t| t.refused_with_contracts) as u64 * 50 > count, "带契约的太少");
     assert!(sum(|t| t.with_proofs) as u64 * 30 > count && sum(|t| t.with_relations) as u64 * 60 > count, "带理由的太少");
     assert!(sum(|t| t.with_arrays) as u64 * 20 > count && sum(|t| t.refused_with_arrays) as u64 * 50 > count && sum(|t| t.with_index_proofs) as u64 * 300 > count, "用数组的太少");
+    assert!(sum(|t| t.with_bytes) as u64 * 10 > count && sum(|t| t.refused_with_bytes) as u64 * 20 > count && sum(|t| t.with_byte_proofs) as u64 * 100 > count && sum(|t| t.with_both_flags) as u64 * 1000 > count, "按字节看文字的太少");
     assert!(sum(|t| t.tampered_refused) > 0 && sum(|t| t.tampered_still_fine) > 0, "改坏的理由没有测到两头");
     assert!(sum(|t| t.moving) as u64 * 50 > count && sum(|t| t.with_invariants) as u64 * 100 > count && sum(|t| t.with_kept) as u64 * 300 > count && sum(|t| t.tampered_invariants) > 0, "带不变式的太少");
     assert!(sum(|t| t.fixes) as u64 * 40 > count && sum(|t| t.kept) > 0 && sum(|t| t.nothing) > 0 && sum(|t| t.failed) > 0 && sum(|t| t.reverted) > 0 && sum(|t| t.undone) > 0, "修复没有测到各种结局");

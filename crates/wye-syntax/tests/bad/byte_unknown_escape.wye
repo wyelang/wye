@@ -1,0 +1,5 @@
+// 期望 3:15 字节里不认识的转义
+check f() -> Finding total {
+    if 1 == b'\x41' { }
+    Finding::pass()
+}

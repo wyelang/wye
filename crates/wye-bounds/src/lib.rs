@@ -48,6 +48,7 @@ pub struct Bounds {
     arrays: u64,
     budget_steps: u64,
     budget_bytes: Option<u64>,
+    indexed: bool,
 }
 
 impl Bounds {
@@ -88,7 +89,7 @@ impl Bounds {
             (bytes, budget) if files == 0 => format!("  内存：不读文件，数组最多占 {}，预算 {}\n", size(bytes), size(budget.unwrap_or(bytes))),
             (bytes, budget) => format!("  内存：最多读进 {} 文件内容，数组最多占 {}，预算 {}\n", size(files), size(self.arrays), size(budget.unwrap_or(bytes))),
         };
-        out += if self.arrays == 0 { "  一定终止：循环都有上界；不会除以零，算术不会溢出\n" } else { "  一定终止：循环都有上界；不会除以零，算术不会溢出，下标不会越界\n" };
+        out += if self.arrays == 0 && !self.indexed { "  一定终止：循环都有上界；不会除以零，算术不会溢出\n" } else { "  一定终止：循环都有上界；不会除以零，算术不会溢出，下标不会越界\n" };
         out
     }
 
@@ -142,7 +143,15 @@ pub fn check_on_this_stack(program: &Program) -> Result<Bounds, Diag> {
     if !c.total {
         return Err(Diag::new(name, "契约里没有写 total").hint("total 的意思是：不崩溃、一定终止。这一条已经核对过了，在契约的最后加上 total"));
     }
-    Ok(Bounds { steps, bytes, arrays, budget_steps, budget_bytes: c.bytes.map(|l| l.value) })
+    Ok(Bounds { steps, bytes, arrays, budget_steps, budget_bytes: c.bytes.map(|l| l.value), indexed: indexed(program) })
+}
+
+/// 程序里有没有按下标取的地方（数组的成员，或者文字的第几个字节）。卡片和清单上“下标不会越界”那半句看它：
+/// 只取文字的字节、没有数组的程序，那半句也要有。
+pub(crate) fn indexed(program: &Program) -> bool {
+    let mut found = false;
+    wye_core::walk::exprs(program, &mut |e| found |= matches!(e.kind, wye_core::ir::ExprKind::Index(..)));
+    found
 }
 
 /// 解析、类型检查、权限检查、预算检查；给了政策的话再对一遍政策。都在同一条自己开的线程上做完。

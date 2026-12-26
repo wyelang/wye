@@ -288,6 +288,8 @@ impl Emit<'_> {
                 [other] => format!("rt::len(&{})", sub(other)?),
                 _ => return Err("生成的 Rust 里 Array.len 的参数不对".into()),
             },
+            // 文字按下标取的是字节。
+            ExprKind::Index(id, index) if self.p.locals.get(*id as usize).is_some_and(|l| l.ty == Ty::Str) => format!("rt::byte({}, {})?", self.var(*id), sub(index)?),
             ExprKind::Index(id, index) => format!("rt::at(&{}, {})?", self.var(*id), sub(index)?),
             ExprKind::Array(items) => format!("vec![{}]", all(items)?),
             ExprKind::Call(f, args) => call(*f, &args.iter().map(sub).collect::<R<Vec<_>>>()?)?,
@@ -360,6 +362,8 @@ fn call(f: Func, args: &[String]) -> R<String> {
         (Func::SeqCollect, [all, max]) => format!("rt::collect({all}, {max})"),
         (Func::StrTrim, [t]) => format!("{t}.trim()"),
         (Func::StrIsEmpty, [t]) => format!("{t}.is_empty()"),
+        (Func::StrLen, [t]) => format!("rt::bytes({t})"),
+        (Func::StrSubstr, [t, start, len]) => format!("rt::substr({t}, {start}, {len})"),
         (Func::StrParseInt, [t]) => format!("{t}.parse::<i64>().ok()"),
         (Func::StrStartsWith, [t, p]) => format!("{t}.starts_with({p})"),
         (Func::StrEndsWith, [t, p]) => format!("{t}.ends_with({p})"),

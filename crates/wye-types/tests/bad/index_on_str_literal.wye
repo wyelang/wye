@@ -1,0 +1,5 @@
+// 期望 3:8 下标只能用在变量上
+check t() -> Finding total {
+    if "abc"[0] > 0 { }
+    Finding::pass()
+}

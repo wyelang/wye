@@ -1763,14 +1763,23 @@ impl<'a> Cx<'a> {
                 let recv_ir = self.value(recv, None)?;
                 let item = match &recv_ir.ty {
                     Ty::Array(item, _) => (**item).clone(),
+                    // 文字按下标取，取到的是第几个字节（0 到 255 的整数）。
+                    Ty::Str => Ty::Int,
                     Ty::Seq(_) => return Err(Diag::new(recv.span, "一串值是边走边切出来的，不能按下标取").hint("先收成数组：let Some(parts) = … .collect(max: 8) else { … }; 再写 parts[0]。只取一个的话用 .nth(n)，它给出 Option")),
-                    Ty::Str => return Err(Diag::new(recv.span, "文字不能按下标取").hint("要看开头用 .starts_with(\"…\")，要拆开用 .split(\"…\") 或 .split_once(\"…\")")),
                     Ty::Tuple(_) => return Err(Diag::new(recv.span, "元组不能按下标取").hint("用模式把元组拆开：let (a, b) = …;")),
-                    other => return Err(Diag::new(recv.span, format!("下标只能用在数组上，这里是 {other}"))),
+                    other => return Err(Diag::new(recv.span, format!("下标只能用在数组和文字上，这里是 {other}"))),
                 };
                 let ir::ExprKind::Local(id) = recv_ir.kind else {
-                    return Err(Diag::new(recv.span, "下标只能用在变量上").hint("先给这个数组起个名字：let parts = …; 再写 parts[0]"));
+                    return Err(match recv_ir.ty {
+                        Ty::Str => Diag::new(recv.span, "下标只能用在变量上").hint("先给这段文字起个名字：let text = …; 再写 text[0]"),
+                        _ => Diag::new(recv.span, "下标只能用在变量上").hint("先给这个数组起个名字：let parts = …; 再写 parts[0]"),
+                    });
                 };
+                // 够不够长是对着“这个变量里的文字有多长”核对的：变量会变的话，这句话就说不成了。
+                if recv_ir.ty == Ty::Str && self.locals[id as usize].mutable {
+                    let name = &self.locals[id as usize].name;
+                    return Err(Diag::new(recv.span, format!("`{name}` 是可变的变量，里面的文字不能按下标取")).hint(format!("先放进一个不可变的变量里：let text = {name}; 再写 text[0]")));
+                }
                 let index_ir = self.value(index, Some(&Ty::Int))?;
                 same(&index_ir.ty, &Ty::Int, value_span(index), "下标")?;
                 (item, ir::ExprKind::Index(id, Box::new(index_ir)))

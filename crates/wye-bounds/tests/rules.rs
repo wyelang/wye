@@ -992,12 +992,14 @@ fn an_invariant_carries_a_relation_through_a_loop() {
     // 多带一条没人用的（i >= 0，成立，也守得住）。
     let idle = Invariant { terms: vec![(3, -1)], by: Vec::new(), ..invariant.clone() };
     assert_eq!(with(&|p| p.invariants.push(idle.clone())).unwrap_err(), "程序带着一条用不上的不变式");
-    // 表不成样子：重复、没排好、提到不是整数的变量、系数是 0、不算可变变量却带着不变式。
+    // 变量 0 是读进来的文字。不可变的文字变量在式子里代表它有多少字节（S22）：这一条写得成样子，只是不成立。
+    assert_eq!(with(&|p| p.invariants[0].terms[0].0 = 0).unwrap_err(), "程序带着的一条不变式用不上：进循环的时候不一定成立");
+    // 表不成样子：重复、没排好、提到不是整数的变量（可变的文字变量不算数）、系数是 0、不算可变变量却带着不变式。
     for edit in [
         (&|p: &mut wye_core::ir::Program| p.invariants.push(p.invariants[0].clone())) as &dyn Fn(&mut wye_core::ir::Program),
         &|p| p.invariants.insert(0, idle.clone()),
         &|p| p.invariants[0].terms.swap(0, 1),
-        &|p| p.invariants[0].terms[0].0 = 0,
+        &|p| (p.locals[0].mutable, p.invariants[0].terms[0].0) = (true, 0),
         &|p| p.invariants[0].terms[0].1 = 0,
         &|p| p.invariants[0].terms.clear(),
         &|p| p.invariants[0].node = u32::MAX,
@@ -1317,6 +1319,122 @@ fn a_probe_with_arrays_states_its_memory() {
     let plain = check_source("probe p(a: Str max 9) -> Bool budget steps 9, bytes 9 total { a.is_empty() }", None).unwrap_err();
     assert_eq!(plain.msg, "探针的契约里不能有这一项");
     assert!(plain.hint.unwrap().contains("用了数组的再写 bytes"));
+}
+
+/// 按字节看文字（S22）：问长度、取一个字节、切一段，各是 1 步，都不扫文字。
+/// 切出来的那一段：要的字节数说得出比原文短，就照要的字节数算（它可以和别的一段重叠，不能记在原文名下摊着算）；
+/// 说不出，就和 `trim` 一样当成原文的一部分。
+#[test]
+fn looking_at_bytes_is_a_node_each_and_no_scan() {
+    let read = 74 * 64 + 63 + 1024;
+    // 问长度：语句 1 + if 1 + 比较 1 + len 1 + 变量 1 + 数 1；结论 1。和 is_empty 一样不扫。
+    assert_eq!(steps(READS, &format!("{READ} if text.len() > 3 {{ }} {PASS}")), from_grains(read + 7 * 64));
+    // 取一个字节。里面的 if 是块的值：if 1 + 比较 1 + 下标 1 + 里面的数 1 + 字节 1 + 离开 4。被取下标的那个变量不是一个表达式，不另算。
+    let byte = |c: &str| format!("{READ} if text.len() > 3 {{ if text[3] == {c} {{ {HIT} }} }} {PASS}");
+    assert_eq!(steps(READS, &byte("b'x'")), from_grains(read + (6 + 9 + 1) * 64));
+    // 字节的字面量就是一个数：写 b'x' 和写 120 打出来的包一个字节不差。
+    let package = |body: &str| wye_core::pack::encode(&proved("", READS, body).unwrap().1).unwrap();
+    assert_eq!(package(&byte("b'x'")), package(&byte("120")));
+    assert_eq!(package(&byte("b'\\n'")), package(&byte("10")));
+    assert_ne!(package(&byte("b'x'")), package(&byte("121")));
+
+    // 切一段。let … else：语句 1 + 模式 2 + 调用 1 + 变量 1 + 两个数 2 + else 里 4；if：语句 1 + if 1 + 比较 1 + 变量 1 + 文字 1 + 离开 4；结论 1。
+    let cut = |len: &str| steps(READS, &format!("{READ} let Some(head) = text.substr(0, {len}) else {{ {LEAVE} }}; if head == \"root\" {{ {HIT} }} {PASS}"));
+    // 要 4 个字节：切出来的最长 4 个字节，比一次扫 4 + 4 个字节。
+    assert_eq!(cut("4"), from_grains(read + 21 * 64 + 63 + 4 + 4));
+    assert_eq!(cut("1023"), from_grains(read + 21 * 64 + 63 + 1023 + 4));
+    // 要的不比原文短：当成原文的一部分，比一次按原文的 1024 个字节收。再多要也是这个数。
+    assert_eq!(cut("1024"), from_grains(read + 21 * 64 + 63 + 1024 + 4));
+    assert_eq!(cut("99999"), cut("1024"));
+    // 要的是负数：一定是 None，切出来的当成空的。负号自己是一个节点，多 1 步。
+    assert_eq!(cut("-1"), from_grains(read + 22 * 64 + 63 + 4));
+    // 从哪里开始不影响价钱。
+    let from = |start: &str| steps(READS, &format!("{READ} let Some(head) = text.substr({start}, 4) else {{ {LEAVE} }}; if head == \"root\" {{ {HIT} }} {PASS}"));
+    assert_eq!((from("1020"), from("5000"), from("-5")), (cut("4"), cut("4"), cut("4") + 1));
+
+    // 要多少是算出来的：照它的上界。for：语句 1 + 两个数 2；每圈：圈 1 + 模式 1；let … else：语句 1 + 模式 2 + 调用 1 + 变量 1 + 两个变量 2 + else 里 2（语句、continue）；
+    // if 是块的值：if 1 + 比较 1 + 变量 1 + 文字 1 + 离开 4。n 最大是 8：每圈比一次扫 8 + 4 个字节。9 圈，每一圈都照最长的算——
+    // 这几段是重叠的（第 n 段是 [n, 2n)），不是“各段加起来不超过原文”。
+    let sliding = format!("{READ} for n in 0..9 {{ let Some(head) = text.substr(n, n) else {{ continue; }}; if head == \"root\" {{ {HIT} }} }} {PASS}");
+    assert_eq!(steps(READS, &sliding), from_grains(read + (3 + 9 * (2 + 9 + 8) + 1) * 64 + 9 * (63 + 8 + 4)));
+
+    // 一个字节一个字节地走每一行：不摊。for：语句 1 + lines 1 + 变量 1，切一遍扫 1024 个字节；1024 个字节最多 1025 行。
+    // 每行：圈 1 + 模式 1；里面的 for：语句 1 + 数 1 + len 1 + 变量 1；里面每圈：圈 1 + 模式 1 + if 1 + 比较 1 + 下标 1 + 变量 1 + 字节 1 + 离开 4，
+    // 最多 1024 圈——每一行都照最长的算。按分隔符切的时候“各段加起来不超过原文”，按字节走没有这一条。
+    let walk = |guard: &str| steps(READS, &format!("{READ} for line in text.lines() {{ {guard} for i in 0..line.len() {{ if line[i] == b'x' {{ {HIT} }} }} }} {PASS}"));
+    assert_eq!(walk(""), from_grains(read + 63 + 1024 + (3 + 1025 * (2 + 4 + 1024 * 11) + 1) * 64));
+    // 所以先把长的行挡住：if 语句 1 + if 1 + 比较 1 + len 1 + 变量 1 + 数 1 + 里面 2（语句、continue）。之后每行最多 16 圈。
+    assert_eq!(walk("if line.len() > 16 { continue; }"), from_grains(read + 63 + 1024 + (3 + 1025 * (2 + 8 + 4 + 16 * 11) + 1) * 64));
+
+    // 取出来的字节在 0 到 255 之间，长度在 0 到最长之间：后面的算术照这个范围核对。
+    let sum = |by: &str| format!("{READ} if text.len() > 0 {{ let wide = text[0] * {by}; if wide > 0 {{ }} }} {PASS}");
+    assert!(worst(READS, &sum("36028797018963968")).is_ok(), "255 × 2^55 装得下");
+    assert!(refused(READS, &sum("72057594037927936")).contains("超出 Int 范围"), "255 × 2^56 装不下");
+    let long = |by: &str| format!("{READ} let wide = text.len() * {by}; if wide > 0 {{ }} {PASS}");
+    assert!(worst(READS, &long("4503599627370496")).is_ok(), "1024 × 2^52 装得下");
+    assert!(refused(READS, &long("9007199254740992")).contains("超出 Int 范围"), "1024 × 2^53 装不下");
+}
+
+/// 取字节的下标不会越界。文字有多长，核对的时候只知道“最多多少”，所以取之前总要先看够不够长：
+/// 靠的是一条理由（下标 − 长度 + 1 <= 0），挂在取下标的那个式子上；线性式子里文字变量的编号代表它的长度（字节数）。
+#[test]
+fn a_byte_index_is_shown_to_be_inside_the_text() {
+    use wye_core::ir::What;
+    let whats = |body: &str| proved("", READS, &format!("{READ} {body} {PASS}")).unwrap_or_else(|d| panic!("{body}\n{}", d.msg)).1.proofs.iter().map(|p| p.what).collect::<Vec<_>>();
+    let no = |body: &str| refused(READS, &format!("{READ} {body} {PASS}"));
+    let take = |i: &str| format!("if text[{i}] == b'x' {{ {HIT} }}");
+    assert_eq!(no(&take("0")), "下标可能超出文字 `text` 的长度：它最多 1024 个字节，可能比这短");
+    assert_eq!(whats(&format!("if text.len() > 0 {{ {} }}", take("0"))), [What::Index]);
+    assert_eq!(whats(&format!("if text.len() < 4 {{ {LEAVE} }} {}", take("3"))), [What::Index]);
+    assert_eq!(whats(&format!("if text.len() == 4 {{ {} }}", take("3"))), [What::Index]);
+    assert_eq!(whats(&format!("if 3 < text.len() {{ {} }}", take("3"))), [What::Index]);
+    assert_eq!(whats(&format!("if text.len() > 3 && text[3] == b'x' {{ {HIT} }}")), [What::Index]);
+    assert_eq!(whats(&format!("if text.len() < 4 || text[3] == b'x' {{ {HIT} }}")), [What::Index]);
+    assert!(no(&format!("if text.len() < 3 {{ {LEAVE} }} {}", take("3"))).contains("下标可能超出文字 `text` 的长度"));
+    // 怎么都够不着的：不是“可能”，是一定。判断过长度以后，“最多多少”也跟着收窄。
+    assert_eq!(no(&take("1024")), "下标超出了文字 `text` 的长度：它最多 1024 个字节，下标最大到 1023");
+    assert_eq!(no(&format!("if text.len() > 8 {{ {LEAVE} }} {}", take("8"))), "下标超出了文字 `text` 的长度：它最多 8 个字节，下标最大到 7");
+    assert_eq!(no(&take("-1")), "下标可能是负数");
+    // 条件里没有离开，出了 if 就不算数；看的是另一段文字的长度，不算数——哪怕那一段是从这一段里切出来的。
+    assert!(no(&format!("if text.len() > 3 {{ }} {}", take("3"))).contains("可能比这短"));
+    assert!(no(&format!("let other = text.trim(); if other.len() > 3 {{ {} }}", take("3"))).contains("可能比这短"));
+
+    // 卡片上那半句「下标不会越界」：只取文字的字节、没有数组的程序也有；只问长度、不取字节的没有。
+    let card = |body: &str| check_source(&program(&format!("{READS} budget steps 100_000, bytes 1K total"), &format!("{READ} {body} {PASS}")), None).map(|(_, card, bounds)| wye_bounds::card(&card, &bounds)).unwrap_or_else(|d| panic!("{body}\n{}", d.msg));
+    assert!(card(&format!("if text.len() > 0 {{ {} }}", take("0"))).ends_with("  内存：最多读进 1 KB 文件内容，预算 1 KB\n  一定终止：循环都有上界；不会除以零，算术不会溢出，下标不会越界\n"));
+    assert!(card(&format!("if text.len() > 0 {{ {HIT} }}")).ends_with("  一定终止：循环都有上界；不会除以零，算术不会溢出\n"));
+
+    // 下标是循环变量：i 比长度小。一条理由。
+    assert_eq!(whats(&format!("for i in 0..text.len() {{ {} }}", take("i"))), [What::Index]);
+    // 往后多看一个要另外判断；往前多看一个，第一圈就是负数。
+    assert!(no(&format!("for i in 0..text.len() {{ {} }}", take("i + 1"))).contains("下标可能超出文字 `text` 的长度"));
+    assert_eq!(whats(&format!("for i in 0..text.len() {{ if i + 1 < text.len() {{ {} }} }}", take("i + 1"))), [What::Index]);
+    assert_eq!(no(&format!("for i in 0..text.len() {{ {} }}", take("i - 1"))), "下标可能是负数");
+    assert_eq!(whats(&format!("for i in 1..text.len() {{ if text[i - 1] == text[i] {{ {HIT} }} }}")), [What::Index, What::Index]);
+    assert!(no(&format!("for i in 0..text.len() + 1 {{ {} }}", take("i"))).contains("下标可能超出文字 `text` 的长度"));
+    // 长度先放进变量：这个变量就是长度。最后一个字节：长度减一，减出来可能是 -1，先挡住。
+    assert_eq!(whats(&format!("let n = text.len(); if n < 4 {{ {LEAVE} }} {}", take("3"))), [What::Index]);
+    assert_eq!(whats(&format!("let last = text.len() - 1; if last < 0 {{ {LEAVE} }} {}", take("last"))), [What::Index]);
+    assert_eq!(no(&format!("let last = text.len() - 1; {}", take("last"))), "下标可能是负数");
+
+    // 循环里记下位置，后面的圈里拿它去取（S19）：靠一条循环不变式（at − i <= 0），前端自己找到。
+    let cursor = format!("let mut at = 0; for i in 0..text.len() {{ if text[i] == b'=' {{ at = i; }} {} }}", take("at"));
+    let (_, program) = proved("", READS, &format!("{READ} {cursor} {PASS}")).unwrap_or_else(|d| panic!("{}", d.msg));
+    assert!(program.moving && program.invariants.len() == 1, "{:?}", program.invariants);
+    assert_eq!(program.proofs.iter().filter(|p| p.what == What::Index).count(), 2);
+    // 出了循环才用到的位置：现在找不到不变式（找，只替循环里面过不了的地方找），拒。和数组一样，不是文字才有的事。
+    let after = format!("if text.len() < 1 {{ {LEAVE} }} let mut at = 0; for i in 0..text.len() {{ if text[i] == b'=' {{ at = i; }} }} {}", take("at"));
+    assert!(no(&after).contains("下标可能超出文字 `text` 的长度"));
+
+    // 函数里也一样。带契约的函数单独核对：参数最长多少是契约说的，够不够长还是要自己判断。
+    let first = |head: &str, guard: &str| format!("fn first({head}) -> Int {{ {guard} t[0] }}");
+    let call = format!("{READ} if first(text) + first(text.trim()) > 0 {{ }} {PASS}");
+    let inside = |fns: &str| proved(fns, READS, &call).map(|(_, program)| program.proofs.iter().map(|p| p.what).collect::<Vec<_>>()).map_err(|d| d.msg);
+    assert_eq!(inside(&first("t: Str max 1K", "if t.len() < 1 { return -1; }")), Ok(vec![What::Index]));
+    assert_eq!(inside(&first("t: Str max 1K", "")), Err("下标可能超出文字 `t` 的长度：它最多 1024 个字节，可能比这短".to_string()));
+    // 不带契约的在调用的地方算：两处调用，理由还是挂在函数里的那一个式子上，一条。
+    assert_eq!(inside(&first("t: Str", "if t.len() < 1 { return -1; }")), Ok(vec![What::Index]));
+    assert_eq!(inside(&first("t: Str", "")), Err("下标可能超出文字 `t` 的长度：它最多 1024 个字节，可能比这短".to_string()));
 }
 
 /// 修复（S15、S18）：动一次手和看一次一样，另收 64 步；别的照价目表，回执不另收。修复也必须写预算和 total。

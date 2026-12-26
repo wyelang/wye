@@ -532,11 +532,18 @@ impl<'p> Vm<'p, '_> {
             ExprKind::Array(items) => Value::Array(self.all(items)?.into()),
             ExprKind::Index(id, index) => {
                 let i = self.int(index)?;
-                let Some(Some(Value::Array(items))) = self.locals.get(*id as usize) else { return broken("下标用在了不是数组的东西上") };
                 // 几丁核对过下标不会越界；这里还是看一眼，万一核对错了，也只是停下，不会读到别处去。
-                match usize::try_from(i).ok().and_then(|i| items.get(i)) {
-                    Some(v) => v.clone(),
-                    None => return broken("下标越界"),
+                match self.locals.get(*id as usize) {
+                    Some(Some(Value::Array(items))) => match usize::try_from(i).ok().and_then(|i| items.get(i)) {
+                        Some(v) => v.clone(),
+                        None => return broken("下标越界"),
+                    },
+                    // 文字的第几个字节。
+                    Some(Some(Value::Str(t))) => match t.byte(i) {
+                        Some(b) => Value::Int(i64::from(b)),
+                        None => return broken("下标越界"),
+                    },
+                    _ => return broken("下标用在了不是数组、也不是文字的东西上"),
                 }
             }
             ExprKind::Block(b) => self.block(b)?,
@@ -682,6 +689,11 @@ impl<'p> Vm<'p, '_> {
                 Value::option(fits.then(|| Value::Array(items.into())))
             }
             (Func::ArrayLen, Some(Value::Array(items)), None) => Value::Int(items.len() as i64),
+            (Func::StrLen, Some(Value::Str(t)), None) => Value::Int(t.len() as i64),
+            (Func::StrSubstr, Some(Value::Str(t)), Some(Value::Int(start))) => match args.next() {
+                Some(Value::Int(len)) => Value::option(t.substr(start, len).map(Value::Str)),
+                _ => return broken("参数对不上类型"),
+            },
             (Func::ListenerLoopback, Some(Value::Listener(all, i)), None) => Value::Bool(all[i].loopback),
             _ => return broken("参数对不上类型"),
         })

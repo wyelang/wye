@@ -1,0 +1,7 @@
+// 期望 4:21 `.substr()` 少了参数 `len`
+check t() -> Finding total {
+    let s = "abc";
+    let Some(t) = s.substr(1) else { return Finding::pass(); };
+    if t.is_empty() { }
+    Finding::pass()
+}

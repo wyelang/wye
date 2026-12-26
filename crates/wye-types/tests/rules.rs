@@ -259,6 +259,41 @@ fn operators() {
     }
 }
 
+/// 按字节看文字（S22）：`text[i]` 是第 i 个字节（Int），`text.len()` 是字节数（Int），`text.substr(从哪里, 几个)` 是 `Option<Str>`；
+/// `b'x'` 到了这里就是一个数。被取下标的只能是不可变的文字变量——核对够不够长的时候，这个变量代表它里面文字的长度。
+#[test]
+fn a_text_can_be_looked_at_byte_by_byte() {
+    let (body, locals) = core("let line = \"a=b\"; if line.len() > 1 && line[1] == b'=' { return Finding::pass(); } let Some(key) = line.substr(0, line.len() - 1) else { return Finding::pass(); }; if key.is_empty() { } Finding::pass()");
+    assert_eq!(locals, "line:Str key:Str");
+    assert!(body.contains("(> (call Str.len $0) 1)") && body.contains("(== (index $0 1) 61)"), "{body}");
+    assert!(body.contains("(let-else (Some $1) (call Str.substr $0 0 (- (call Str.len $0) 1))"), "{body}");
+    // 长度可以问任何一段文字；下标只能取变量的。模式里取出来的、函数的参数、循环变量都是不可变的变量。
+    let ok = |stmts: &str| check_source(&source(&format!("{stmts} {PASS}"))).unwrap_or_else(|d| panic!("{stmts}: {}", d.msg));
+    ok("if \"abc\".len() + \" a \".trim().len() > 3 { }");
+    ok("let Some((k, v)) = \"a=b\".split_once(\"=\") else { return Finding::pass(); }; if k[0] == v[0] { }");
+    ok("for part in \"a b\".split(\" \") { if part[0] > 32 { } }");
+    ok("let mut s = \"a\"; s = \"b\"; if s.len() > 0 { } let Some(t) = s.substr(0, 1) else { return Finding::pass(); }; if t[0] > 0 { }");
+    assert!(check_source(&with("fn first(t: Str) -> Int { t[0] }", &format!("if first(\"a\") > 0 {{ }} {PASS}"))).is_ok());
+    for (stmts, want) in [
+        ("let mut s = \"a\"; s = \"b\"; if s[0] > 0 { }", "`s` 是可变的变量，里面的文字不能按下标取"),
+        ("if \"abc\"[0] > 0 { }", "下标只能用在变量上"),
+        ("let s = \" a \"; if s.trim()[0] > 0 { }", "下标只能用在变量上"),
+        ("let s = \"abc\"; if s[0] == \"a\" { }", "两边要是同一种值"),
+        ("let s = \"abc\"; if s[true] > 0 { }", "下标要的是 Int，这里是 Bool"),
+        ("let s = \"abc\"; if s[0][0] > 0 { }", "下标只能用在数组和文字上，这里是 Int"),
+        ("let s = \"abc\"; let t: Str = s[0]; if t.is_empty() { }", "Str"),
+        ("let n = 5; if n.len() > 0 { }", "Int 没有 `.len()` 这个方法"),
+        ("let s = \"abc\"; if s.substr(0, 1) == \"a\" { }", "这里左边是 Option<Str>，右边是 Str"),
+        ("let s = \"abc\"; let Some(t) = s.substr(0) else { return Finding::pass(); }; if t.is_empty() { }", "`.substr()` 少了参数 `len`"),
+        ("let s = \"abc\"; let Some(t) = s.substr(0, 1, 2) else { return Finding::pass(); }; if t.is_empty() { }", "用不着这个参数"),
+        ("let s = \"abc\"; let Some(t) = s.substr(\"0\", 1) else { return Finding::pass(); }; if t.is_empty() { }", "Int"),
+        ("let s = \"abc\"; if s == b'a' { }", "两边要是同一种值"),
+    ] {
+        let d = err(&format!("{stmts} {PASS}"));
+        assert!(d.msg.contains(want), "{stmts}: {}", d.msg);
+    }
+}
+
 #[test]
 fn the_parser_and_checker_survive_hostile_shapes() {
     // 很宽、很长、很啰嗦的程序：要么通过，要么报错，都要很快。

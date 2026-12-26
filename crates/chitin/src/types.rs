@@ -474,8 +474,12 @@ impl Cx<'_> {
                 Ty::array(first.ty.clone(), items.len() as u32)
             }
             ExprKind::Index(id, index) => {
-                let item = match &self.local(*id)?.ty {
+                let l = self.local(*id)?;
+                let item = match &l.ty {
                     Ty::Array(item, _) => (**item).clone(),
+                    // 文字的第几个字节。第三层核对“够不够长”的时候，这个变量就代表它里面文字的长度：它不能是会变的。
+                    Ty::Str if !l.mutable => Ty::Int,
+                    Ty::Str => return Err("下标用在了可变的文字变量上".into()),
                     other => return Err(format!("下标用在了 {other} 上")),
                 };
                 self.typed(index, &Ty::Int, "下标")?;

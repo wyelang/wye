@@ -1,0 +1,40 @@
+// 旧格式做不了：要一个字节一个字节看。
+// 检查 /etc/passwd：用户名里有不该有的字节——空格、控制字符、不是 ASCII 的字符。
+// 这样的名字在 `ls -l`、`ps` 和日志里可以看起来和别的账号一模一样，是藏账号的老办法。
+//
+// `name[i]` 是第 i 个字节（0 到 255 的整数），`b'a'` 就是整数 97。
+// 够不够长是核对出来的：i 在 0..name.len() 里，所以 `name[i]` 不会越界。
+// 这条理由跟着程序包走，节点上的几丁照着再核对一遍；执行的时候取之前还会再看一眼。
+
+// 用户名里可以有的字节：字母、数字、下划线、连字符、点，和机器账号结尾的 $。
+fn plain(c: Int) -> Bool {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c == b'_' || c == b'-' || c == b'.' || c == b'$'
+}
+
+check odd_account_names() -> Finding
+    reads  "/etc/passwd"
+    budget steps 700_000, bytes 72K
+    total
+{
+    let Ok(text) = fs::read("/etc/passwd", max: 64K) else {
+        return Finding::skipped("读不到 /etc/passwd");
+    };
+    let Some(lines) = text.lines().collect(max: 256) else {
+        return Finding::skipped("/etc/passwd 超过 256 行，没有查");
+    };
+    for line in lines {
+        let Some((name, _)) = line.split_once(":") else {
+            continue;
+        };
+        // 用户名最长 32 个字节，更长的本身就不对。判断过以后，下面那个循环最多转 32 圈。
+        if name.len() > 32 {
+            return Finding::hit("有用户名超过 32 个字节");
+        }
+        for i in 0..name.len() {
+            if !plain(name[i]) {
+                return Finding::hit("有用户名里带着空格、控制字符或者不是 ASCII 的字符");
+            }
+        }
+    }
+    Finding::pass()
+}

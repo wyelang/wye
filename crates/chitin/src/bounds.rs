@@ -500,11 +500,14 @@ impl<'a> Run<'a> {
 
     // ── 关系和理由 ────────────────────────────────────────
 
-    /// 一个变量现在的范围。不可变的整数有；放数组的变量，说的是它有几个成员；可变的整数是它在整个程序里的范围；
+    /// 一个变量现在的范围。不可变的整数有；放数组的变量，说的是它有几个成员；不可变的变量里放着文字，说的是它有多少字节；
+    /// 可变的整数是它在整个程序里的范围；
     /// 别的当作什么都可能。
     fn span_now(&self, id: LocalId) -> (i64, i64) {
         match self.vals.get(id as usize) {
             Some(Some(Val::Int(Span(lo, hi)) | Val::Arr(_, Span(lo, hi)))) => (*lo, *hi),
+            // 不可变的变量里放着文字：说的是它有多少字节。
+            Some(Some(Val::Str(t))) if self.program.locals.get(id as usize).is_some_and(|l| !l.mutable) => (0, length(t.max)),
             _ => match (self.program.locals.get(id as usize), self.spans.get(id as usize)) {
                 (Some(l), Some(Span(lo, hi))) if l.mutable && l.ty == Ty::Int => (*lo, *hi),
                 _ => (i64::MIN, i64::MAX),
@@ -1409,7 +1412,8 @@ impl<'a> Run<'a> {
 
     /// `a[i]` 不会越界：`i` 不是负数，而且比数组的成员少。
     /// `e` 是整个式子，说“比成员的个数小”的理由挂在它上面；`i`、`len` 是下标和成员个数的范围。
-    fn within(&self, e: &Expr, array: LocalId, index: &Expr, i: Span, len: Span) -> R<()> {
+    /// `array` 里放的是文字的话，取的是字节，`len` 是它有多少字节（`what` 是报错里怎么叫它）。
+    fn within(&self, e: &Expr, array: LocalId, index: &Expr, i: Span, len: Span, what: &str) -> R<()> {
         if i.0 < 0 {
             self.refuse("下标可能是负数", ())?;
         }
@@ -1418,7 +1422,7 @@ impl<'a> Run<'a> {
         // 不够的要有理由：下标 − 成员的个数 + 1 ≤ 0。
         let f = proof::form(self.program, index).and_then(|f| f.add(&Form::variable(array), -1)).and_then(|f| f.moved(1));
         if !self.shown(e, What::Index, f.as_ref())? && !by_span {
-            self.refuse("下标可能超出数组的长度", ())?;
+            self.refuse(&format!("下标可能超出{what}的长度"), ())?;
         }
         Ok(())
     }
@@ -1534,8 +1538,14 @@ impl<'a> Run<'a> {
                 let val = match &self.vals[*id as usize] {
                     Some(Val::Arr(item, len)) if !l.mutable => {
                         let (item, len) = ((**item).clone(), *len);
-                        self.within(e, *id, index, int(&i)?, len)?;
+                        self.within(e, *id, index, int(&i)?, len, "数组")?;
                         item
+                    }
+                    // 文字的第几个字节（S22）。文字可以是空的：光看范围从来不够，要有理由。
+                    Some(Val::Str(t)) if !l.mutable => {
+                        let len = Span(0, length(t.max));
+                        self.within(e, *id, index, int(&i)?, len, "文字")?;
+                        Val::Int(Span(0, 255))
                     }
                     // 这个数组不会有值：这里走不到。
                     Some(Val::Void) if !l.mutable => Val::Void,
@@ -1738,6 +1748,21 @@ impl<'a> Run<'a> {
                 Some(Val::Void) => Val::Void,
                 _ => return Err(SHAPE.into()),
             },
+            // 有多少字节：只知道不超过这段文字最长多少。
+            Func::StrLen => match vals.first() {
+                Some(Val::Str(t)) => Val::Int(Span(0, length(t.max))),
+                Some(Val::Void) => Val::Void,
+                _ => return Err(SHAPE.into()),
+            },
+            // 取出来的一截不比原文长，也不比要的字节数长。要的字节数说得出比原文短的照它算，不记在原文名下
+            // （一截一截可以重叠，摊不得）；说不出的和 `trim` 一样算原文的一部分。
+            Func::StrSubstr => {
+                let most = match vals.get(2) {
+                    Some(Val::Int(Span(_, hi))) => (*hi).max(0) as u64,
+                    _ => u64::MAX,
+                };
+                opt(Val::Str(if most < recv.max { Text { from: None, max: most } } else { recv }))
+            }
             // 改了没有，或者为什么改不了。
             Func::FsTighten | Func::FsDemote => Val::Res(Box::new(Val::Opt(Box::new(Val::Any))), Box::new(Val::Any)),
             Func::FsExists | Func::FindingPass | Func::FindingHit | Func::FindingSkipped | Func::OutcomeDone | Func::OutcomeNothing | Func::OutcomeFailed | Func::OutcomeReverted | Func::ChangeWith | Func::StrStartsWith | Func::StrEndsWith | Func::StrContains | Func::StrEqIgnoreCase | Func::StrIsEmpty | Func::ListenerLoopback => Val::Any,
@@ -1795,9 +1820,10 @@ impl<'a> Run<'a> {
         self.facts(cond, truth, &mut facts);
         for (id, to) in facts {
             let slot = &mut self.vals[id as usize];
-            // 整数变量说的是它的值；放数组的变量说的是它有几个成员。
+            // 整数变量说的是它的值；放数组的变量说的是它有几个成员；放文字的变量说的是它有多少字节。
             let now = match slot {
                 Some(Val::Int(now) | Val::Arr(_, now)) => *now,
+                Some(Val::Str(t)) => Span(0, length(t.max)),
                 _ => continue,
             };
             let both = Span(now.0.max(to.0), now.1.min(to.1));
@@ -1807,6 +1833,8 @@ impl<'a> Run<'a> {
             }
             let narrowed = match slot {
                 Some(Val::Arr(item, _)) => Val::Arr(item.clone(), both),
+                // 文字只收“最长多少”那一头：它本来就可以是空的，“至少多少”靠关系。
+                Some(Val::Str(t)) => Val::Str(Text { from: t.from, max: both.1 as u64 }),
                 _ => Val::Int(both),
             };
             self.undo.push((id, slot.replace(narrowed)));
@@ -1871,11 +1899,11 @@ impl<'a> Run<'a> {
     }
 }
 
-/// 比大小的这一边说的是哪个变量：变量自己；或者数组变量的 `.len()`，那说的是它有几个成员。
+/// 比大小的这一边说的是哪个变量：变量自己；或者数组变量、文字变量的 `.len()`，那说的是它有几个成员、多少字节。
 fn about(e: &Expr) -> Option<LocalId> {
     match &e.kind {
         ExprKind::Local(id) => Some(*id),
-        ExprKind::Call(Func::ArrayLen, args) => match args.as_slice() {
+        ExprKind::Call(Func::ArrayLen | Func::StrLen, args) => match args.as_slice() {
             [Expr { kind: ExprKind::Local(id), .. }] => Some(*id),
             _ => None,
         },
@@ -1906,6 +1934,11 @@ fn side(op: BinOp, truth: bool, flipped: bool, c: i64) -> Option<Span> {
 }
 
 const OVERFLOW: &str = "算术可能超出 64 位整数的范围";
+
+/// 一段文字最长这么多字节，写成范围的一头。
+fn length(max: u64) -> i64 {
+    i64::try_from(max).unwrap_or(i64::MAX)
+}
 
 fn int(v: &Val) -> R<Span> {
     match v {

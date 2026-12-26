@@ -1,0 +1,6 @@
+// 期望 4:23 Option<Str> 没有
+check t() -> Finding total {
+    let s = "abc";
+    if s.substr(0, 1).is_empty() { }
+    Finding::pass()
+}

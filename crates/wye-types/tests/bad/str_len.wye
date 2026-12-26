@@ -1,5 +1,0 @@
-// 期望 3:14 Str 没有 `.len()` 这个方法
-check t() -> Finding total {
-    if "abc".len() > 0 { }
-    Finding::pass()
-}

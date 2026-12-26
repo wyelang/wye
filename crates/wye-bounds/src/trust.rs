@@ -42,7 +42,7 @@ pub fn trust(program: &Program, card: &Card, bounds: &Bounds) -> String {
     if !axioms.is_empty() {
         out += "  每一处调用公理，给的参数都满足它写的要求（文字不超过 max，数在 requires 的范围里）\n";
     }
-    out += if program.uses_arrays() { "  每个循环都有上界；不会除以零，算术不会溢出，下标不会越界\n" } else { "  每个循环都有上界；不会除以零，算术不会溢出\n" };
+    out += if program.uses_arrays() || crate::indexed(program) { "  每个循环都有上界；不会除以零，算术不会溢出，下标不会越界\n" } else { "  每个循环都有上界；不会除以零，算术不会溢出\n" };
     let memory = match (bounds.bytes(), bounds.arrays()) {
         (0, _) => "不读文件".to_string(),
         (bytes, 0) => format!("最多读进 {} 文件内容", size(bytes)),

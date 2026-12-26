@@ -1,0 +1,7 @@
+// 期望 4:28 Int
+check t() -> Finding total {
+    let s = "abc";
+    let Some(t) = s.substr("a", 1) else { return Finding::pass(); };
+    if t.is_empty() { }
+    Finding::pass()
+}

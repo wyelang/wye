@@ -1,0 +1,6 @@
+// 期望 4:13 下标只能用在数组和文字上，这里是 Bool
+check t() -> Finding total {
+    let b = true;
+    let x = b[0];
+    Finding::pass()
+}

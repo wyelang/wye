@@ -1,0 +1,86 @@
+// 从一行的开头切下一个词：给出（哪一种，这个词，剩下的）。剩下的再交给它，就是下一个词——
+// 一行就是这样一个词一个词切开的。按分隔符切做不了这件事：词和词之间不一定有空格（`a=1`），
+// 带引号的文字里面可以有空格和符号。
+//
+// 哪一种：1 名字（字母或下划线开头，后面是字母、数字、下划线），2 数字（一串数字），
+// 3 带引号的文字（从 `"` 到合上的 `"`，里面反斜杠后面的那个字节不管是什么都跳过），4 符号（别的一个字节）。
+// 两头的空白不算。一个词都没有、引号没有合上、开头是一个不是 ASCII 的字，是 None。
+
+fn letter(c: Int) -> Bool {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_'
+}
+
+fn digit(c: Int) -> Bool {
+    c >= b'0' && c <= b'9'
+}
+
+// 在第 at 个字节前面切一刀：前面是这个词，后面是剩下的。
+fn cut(kind: Int, text: Str, at: Int) -> Option<(Int, Str, Str)> {
+    let Some(word) = text.substr(0, at) else {
+        return None;
+    };
+    let Some(rest) = text.substr(at, text.len() - at) else {
+        return None;
+    };
+    Some((kind, word, rest))
+}
+
+probe next_token(line: Str max 4K) -> Option<(Int, Str, Str)>
+    budget steps 400_000
+    total
+{
+    let text = line.trim();
+    if text.len() < 1 {
+        return None;
+    }
+    let first = text[0];
+    // 这个词到第几个字节前面为止。先当它一直到头。
+    let mut end = text.len();
+    if letter(first) {
+        for i in 1..text.len() {
+            let c = text[i];
+            if !letter(c) && !digit(c) {
+                end = i;
+                break;
+            }
+        }
+        return cut(1, text, end);
+    }
+    if digit(first) {
+        for i in 1..text.len() {
+            if !digit(text[i]) {
+                end = i;
+                break;
+            }
+        }
+        return cut(2, text, end);
+    }
+    if first == b'"' {
+        let mut skip = false;
+        let mut closed = false;
+        for i in 1..text.len() {
+            if skip {
+                skip = false;
+                continue;
+            }
+            let c = text[i];
+            if c == b'\\' {
+                skip = true;
+                continue;
+            }
+            if c == b'"' {
+                end = i + 1;
+                closed = true;
+                break;
+            }
+        }
+        if !closed {
+            return None;
+        }
+        return cut(3, text, end);
+    }
+    if first >= 128 {
+        return None;
+    }
+    cut(4, text, 1)
+}

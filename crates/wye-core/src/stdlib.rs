@@ -45,6 +45,8 @@ pub enum Func {
     FsDemote,
     OutcomeReverted,
     ChangeWith,
+    StrLen,
+    StrSubstr,
 }
 
 pub struct Param {
@@ -84,7 +86,7 @@ impl Need {
 }
 
 impl Func {
-    pub const ALL: [Func; 31] = [
+    pub const ALL: [Func; 33] = [
         Func::FsRead,
         Func::FsReadDir,
         Func::FsExists,
@@ -116,6 +118,8 @@ impl Func {
         Func::FsDemote,
         Func::OutcomeReverted,
         Func::ChangeWith,
+        Func::StrLen,
+        Func::StrSubstr,
     ];
 
     /// 核心表示里的名字。函数是 `fs::read`；方法是 `类型.方法`，比如 `Str.trim`。
@@ -152,6 +156,8 @@ impl Func {
             Func::FsDemote => "fs::demote",
             Func::OutcomeReverted => "Outcome::reverted",
             Func::ChangeWith => "Change.with",
+            Func::StrLen => "Str.len",
+            Func::StrSubstr => "Str.substr",
         }
     }
 
@@ -202,6 +208,8 @@ impl Func {
             Func::FsDemote => "fs::demote(\"/路径\")",
             Func::OutcomeReverted => "Outcome::reverted(change, \"说明\")",
             Func::ChangeWith => "first.with(second)",
+            Func::StrLen => "text.len()",
+            Func::StrSubstr => "text.substr(0, 4)",
         }
     }
 
@@ -219,6 +227,12 @@ impl Func {
     /// 只有修复（`fix`）里能用的：动手的函数、修复的结论、把两份回执并成一份。检查、探针、模块里写了它们，类型那一层就拒。
     pub fn fix_only(self) -> bool {
         self.acts() || matches!(self, Func::OutcomeDone | Func::OutcomeNothing | Func::OutcomeFailed | Func::OutcomeReverted | Func::ChangeWith)
+    }
+
+    /// 按字节看文字的那两个（S22）：有多少个字节、从第几个字节起取几个字节。取第几个字节写成下标（`text[i]`），不在这张表里。
+    /// 用了它们的程序，程序包是带特性位的版本（[`crate::ir::VERSION_WITH_FLAGS`]）。
+    pub fn bytes(self) -> bool {
+        matches!(self, Func::StrLen | Func::StrSubstr)
     }
 
     /// 它要什么权限。`None` 是只做计算、碰不到系统的函数。
@@ -244,8 +258,8 @@ impl Func {
     pub fn scans(self) -> bool {
         match self {
             Func::StrLines | Func::StrTrim | Func::StrStartsWith | Func::StrEndsWith | Func::StrContains | Func::StrSplit | Func::StrSplitOnce | Func::StrStripPrefix | Func::StrParseInt | Func::StrEqIgnoreCase | Func::SeqNth | Func::SeqCollect => true,
-            // `is_empty`、数组的 `len` 只看长度，不扫。
-            Func::StrIsEmpty | Func::ListenerLoopback | Func::ArrayLen => false,
+            // `is_empty`、两种 `len` 只看长度，不扫。`substr` 只看两头各一个字节（是不是切在半个字符上），也不扫。
+            Func::StrIsEmpty | Func::ListenerLoopback | Func::ArrayLen | Func::StrLen | Func::StrSubstr => false,
             Func::FsRead | Func::FsReadDir | Func::FsExists | Func::FsMode | Func::HostListeners | Func::HostProcs | Func::FsTighten | Func::FsDemote => false,
             Func::FindingPass | Func::FindingHit | Func::FindingSkipped | Func::OutcomeDone | Func::OutcomeNothing | Func::OutcomeFailed | Func::OutcomeReverted | Func::ChangeWith => false,
         }
@@ -267,8 +281,9 @@ impl Func {
             Func::StrContains | Func::StrEqIgnoreCase => vec![p("text", Ty::Str)],
             Func::StrSplit | Func::StrSplitOnce => vec![p("sep", Ty::Str)],
             Func::SeqNth => vec![p("index", Ty::Int)],
+            Func::StrSubstr => vec![p("start", Ty::Int), p("len", Ty::Int)],
             Func::SeqCollect => vec![Param { name: "max", ty: Ty::Int, named: true, literal: false }],
-            Func::HostListeners | Func::HostProcs | Func::FindingPass | Func::StrLines | Func::StrTrim | Func::StrParseInt | Func::StrIsEmpty | Func::ListenerLoopback | Func::ArrayLen => Vec::new(),
+            Func::HostListeners | Func::HostProcs | Func::FindingPass | Func::StrLines | Func::StrTrim | Func::StrParseInt | Func::StrIsEmpty | Func::ListenerLoopback | Func::ArrayLen | Func::StrLen => Vec::new(),
         }
     }
 
@@ -291,14 +306,15 @@ impl Func {
             Func::StrLines | Func::StrSplit => Ty::seq(Ty::Str),
             Func::StrTrim => Ty::Str,
             Func::StrSplitOnce => Ty::option(Ty::Tuple(vec![Ty::Str, Ty::Str])),
-            Func::StrStripPrefix => Ty::option(Ty::Str),
+            // 越出去了、切在半个字符上，都是 `None`。
+            Func::StrStripPrefix | Func::StrSubstr => Ty::option(Ty::Str),
             Func::StrParseInt => Ty::option(Ty::Int),
             Func::SeqNth => match recv {
                 Some(Ty::Seq(item)) => Ty::option((**item).clone()),
                 _ => Ty::Never,
             },
             Func::SeqCollect => Ty::Never,
-            Func::ArrayLen => Ty::Int,
+            Func::ArrayLen | Func::StrLen => Ty::Int,
         }
     }
 }
@@ -541,11 +557,12 @@ mod tests {
         }
     }
 
-    /// 拿到一段文字的方法都要按字节收费，只有 `is_empty` 例外（它只看长度）；碰系统的函数另有收法。
+    /// 拿到一段文字的方法都要按字节收费，例外是只看长度的 `is_empty`、`len`，和只看两头的 `substr`；碰系统的函数另有收法。
     #[test]
     fn every_method_that_walks_a_text_is_charged_for_it() {
         let free: Vec<_> = Func::ALL.into_iter().filter(|f| f.name().starts_with("Str.") && !f.scans()).map(Func::name).collect();
-        assert_eq!(free, ["Str.is_empty"]);
+        assert_eq!(free, ["Str.is_empty", "Str.len", "Str.substr"]);
+        assert_eq!(Func::ALL.into_iter().filter(|f| f.bytes()).map(Func::name).collect::<Vec<_>>(), ["Str.len", "Str.substr"]);
         let others: Vec<_> = Func::ALL.into_iter().filter(|f| !f.name().starts_with("Str.") && f.scans()).map(Func::name).collect();
         assert_eq!(others, ["Seq.nth", "Seq.collect"]);
         assert!(Func::ALL.into_iter().all(|f| !(f.scans() && f.needs().is_some())));

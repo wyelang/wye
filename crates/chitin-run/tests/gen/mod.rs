@@ -442,6 +442,24 @@ impl Gen {
         Some(v.name.clone())
     }
 
+    /// 一个不会变的文字变量：只有它能按下标取字节。
+    fn fixed(&mut self) -> Option<String> {
+        let found: Vec<usize> = (0..self.vars.len()).filter(|i| self.vars[*i].ty == T::Str && !self.vars[*i].mutable).collect();
+        if found.is_empty() {
+            return None;
+        }
+        // 偏向刚声明的。
+        let back = self.rng.below(found.len()).min(self.rng.below(found.len()));
+        let v = &mut self.vars[found[found.len() - 1 - back]];
+        v.used = true;
+        Some(v.name.clone())
+    }
+
+    /// 一个字节：多半写成 `b'x'`，有时直接写数。
+    fn byte(&mut self) -> &'static str {
+        self.rng.pick(&["b'a'", "b':'", "b' '", "b'='", "b','", "b'\\n'", "b'\\0'", "b'\\''", "b'\\\\'", "b'~'", "0x80", "228", "255", "256", "-1"])
+    }
+
     fn text(&mut self) -> String {
         let t = self.rng.pick(&["", ":", " ", ",", "a", "ab", "::", "\\n", "yes", "PermitRootLogin", "0", "17", "x:y:z", "a a a", "一二", "=", "a,b,,c", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]);
         format!("\"{t}\"")
@@ -500,7 +518,17 @@ impl Gen {
             };
         }
         match ty {
-            T::Int => match self.rng.below(if depth == 0 { 1 } else { 11 }) {
+            T::Int => match self.rng.below(if depth == 0 { 1 } else { 14 }) {
+                // 按字节看文字：有多少字节；先看够不够长再取一个；字节的字面量。
+                11 => format!("({}).len()", self.expr(T::Str, d)),
+                12 => match self.fixed() {
+                    Some(s) => {
+                        let k = self.rng.pick(&["0", "1", "3", "40"]);
+                        format!("(if {s}.len() > {k} {{ {s}[{k}] }} else {{ {} }})", self.byte())
+                    }
+                    None => self.byte().to_string(),
+                },
+                13 => self.byte().to_string(),
                 8 if self.has(T::Strs) || self.has(T::Nums) => {
                     let ty = if self.has(T::Strs) && (!self.has(T::Nums) || self.rng.chance(60)) { T::Strs } else { T::Nums };
                     format!("{}.len()", self.expr(ty, 0))
@@ -524,7 +552,22 @@ impl Gen {
                 }
                 _ => self.rng.pick(&["0", "1", "2", "7", "13", "100", "0o644"]).to_string(),
             },
-            T::Bool => match self.rng.below(if depth == 0 { 1 } else { 14 }) {
+            T::Bool => match self.rng.below(if depth == 0 { 1 } else { 16 }) {
+                // 同下面数组的那一种，取的是文字里的字节。
+                14 | 15 => match self.fixed() {
+                    Some(s) => {
+                        let k = self.rng.pick(&["0", "1", "2", "5"]);
+                        let other = if self.rng.chance(70) { self.byte().to_string() } else { self.expr(T::Int, d.min(1)) };
+                        let (and, or) = if self.rng.chance(10) { ("||", "&&") } else { ("&&", "||") };
+                        match self.rng.below(4) {
+                            0 => format!("({s}.len() > {k} {and} {s}[{k}] == {other})"),
+                            1 => format!("({k} >= {s}.len() {or} {s}[{k}] != {other})"),
+                            2 => format!("(!({s}.len() <= {k}) {and} ({s}[{k}] >= {other} {and} {s}[0] < {other}))"),
+                            _ => format!("({s}.len() > 0 {and} {s}[{s}.len() - 1] == {other})"),
+                        }
+                    }
+                    None => "false".into(),
+                },
                 // `&&`、`||` 右边靠左边才算得过去的：下标、除数。十回里有一回方向是反的，该被拒。
                 10 | 11 if self.has(T::Strs) || self.has(T::Nums) => {
                     let ty = if self.has(T::Strs) && (!self.has(T::Nums) || self.rng.chance(60)) { T::Strs } else { T::Nums };
@@ -569,7 +612,13 @@ impl Gen {
                 _ => self.text(),
             },
             T::OptInt => format!("({}).parse_int()", self.expr(T::Str, d)),
-            T::OptStr => match self.rng.below(2) {
+            T::OptStr => match self.rng.below(3) {
+                // 从第几个字节起的几个字节：多半是小的数，有时是算出来的。
+                2 => {
+                    let t = self.expr(T::Str, d);
+                    let (from, len) = if self.rng.chance(70) { (self.rng.pick(&["0", "1", "2", "5", "-1"]).to_string(), self.rng.pick(&["0", "1", "3", "4", "100", "-2"]).to_string()) } else { (self.expr(T::Int, d.min(1)), self.expr(T::Int, d.min(1))) };
+                    format!("({t}).substr({from}, {len})")
+                }
                 0 => format!("({}).nth({})", self.expr(T::Lines, d), self.expr(T::Int, d.min(1))),
                 _ => format!("({}).strip_prefix({})", self.expr(T::Str, d), self.expr(T::Str, d.min(1))),
             },
@@ -895,7 +944,8 @@ impl Gen {
     fn stmt(&mut self, depth: u32) -> String {
         const TYPES: [T; 10] = [T::Int, T::Int, T::Bool, T::Str, T::Str, T::Lines, T::OptStr, T::Pair, T::OptPair, T::OptInt];
         let d = depth.saturating_sub(1);
-        match self.rng.below(if depth == 0 { 4 } else { 27 }) {
+        match self.rng.below(if depth == 0 { 4 } else { 29 }) {
+            27 | 28 => self.bytes(d),
             19 => self.related(d),
             26 => self.counted(d),
             21 | 22 => {
@@ -1078,6 +1128,95 @@ impl Gen {
                 format!("for {i} in {from}..{a}.len(){to} {{ let {x} = {a}[{at}]; {rest}{} ", &body[2..])
             }
         }
+    }
+
+    /// 按字节看一段文字：取一个字节（先看够不够长的、不看的、下标是算出来的）、按下标走一遍、切一段、
+    /// 一边走一边记下位置再拿这个位置去取。不看就取、走过了头、位置记过了头的那几种，两边都该拒。
+    fn bytes(&mut self, depth: u32) -> String {
+        // 要一个不可变的文字变量；没有（或者偶尔）就先起一个。
+        let found = if self.rng.chance(75) { self.fixed() } else { None };
+        let (s, mut out) = match found {
+            Some(s) => (s, String::new()),
+            None => {
+                let (e, v) = (self.expr(T::Str, 2), self.fresh());
+                self.vars.push(Var { name: v.clone(), ty: T::Str, mutable: false, used: true, wild: false });
+                (v.clone(), format!("let {v} = {e}; "))
+            }
+        };
+        let k = self.rng.pick(&["0", "0", "1", "2", "7", "40", "100"]);
+        let x = self.fresh();
+        // 该拒的那几种（不看就取、下标是随便算出来的、走过了头）是少数：多了，放行的程序就剩不下多少，别的写法也跟着测得少了。
+        out += &match self.rng.below(40) {
+            0..=6 => {
+                let bail = self.leave();
+                self.declare(&x, T::Int, false, false);
+                format!("if {s}.len() <= {k} {{ {bail} }} let {x} = {s}[{k}]; ")
+            }
+            // 长度先放进变量里：要靠“这个变量就是它的长度”。
+            7..=10 => {
+                let (n, bail) = (self.fresh(), self.leave());
+                self.declare(&x, T::Int, false, false);
+                format!("let {n} = {s}.len(); if {n} < {k} + 1 {{ {bail} }} let {x} = {s}[{k}]; ")
+            }
+            11 => {
+                self.declare(&x, T::Int, false, false);
+                format!("let {x} = {s}[{k}]; ")
+            }
+            12 => {
+                let i = self.expr(T::Int, 1);
+                self.declare(&x, T::Int, false, false);
+                format!("let {x} = {s}[{i}]; ")
+            }
+            // 最后一个字节：长度减一，可能是 -1，先挡住（有时不挡）。
+            13..=15 => {
+                let n = self.fresh();
+                // 挡的那一句只在真的要写进去的时候才造：它里面可能用到别的变量。
+                let guard = if self.rng.chance(90) { format!("if {n} < 0 {{ {} }} ", self.leave()) } else { String::new() };
+                self.declare(&x, T::Int, false, false);
+                format!("let {n} = {s}.len() - 1; {guard}let {x} = {s}[{n}]; ")
+            }
+            // 切一段：从头切、切到尾、切中间；切出来的接着看。
+            16..=23 => {
+                let bail = self.leave();
+                let (from, len) = [("0".to_string(), k.to_string()), (k.to_string(), format!("{s}.len() - {k}")), ("1".to_string(), format!("{s}.len() - 2")), (k.to_string(), "1".to_string()), (format!("{s}.len() - 1"), "1".to_string())][self.rng.below(5)].clone();
+                self.declare(&x, T::Str, false, false);
+                format!("let Some({x}) = {s}.substr({from}, {len}) else {{ {bail} }}; ")
+            }
+            // 一边走一边记下位置，后面的圈里拿它去取：靠循环不变式。记成 i + 1 的那一种该拒。
+            24..=28 => {
+                let (i, c) = (self.fresh(), self.fresh());
+                let (lit, set) = (self.byte(), if self.rng.chance(90) { i.clone() } else { format!("{i} + 1") });
+                let mark = self.vars.len();
+                self.vars.push(Var { name: i.clone(), ty: T::Int, mutable: false, used: true, wild: false });
+                self.declare(&x, T::Int, false, false);
+                self.loops += 1;
+                let body = self.block(depth);
+                self.loops -= 1;
+                let rest = self.close(mark);
+                format!("let mut {c} = 0; for {i} in 0..{s}.len() {{ if {s}[{i}] == {lit} {{ {c} = {set}; }} let {x} = {s}[{c}]; {rest}{} ", &body[2..])
+            }
+            // 一个字节一个字节地走；先把长的挡住（有时不挡：那就照最长的算，是另一个守规矩的程序）。
+            _ => {
+                let i = self.fresh();
+                let (from, to) = [("0", ""), ("0", ""), ("0", ""), ("0", ""), ("0", ""), ("0", ""), ("0", ""), ("1", ""), ("0", " - 1"), ("0", " + 1"), ("-1", "")][self.rng.below(11)];
+                let at = match self.rng.below(10) {
+                    0 => format!("{i} + 1"),
+                    1 => format!("{s}.len() - 1 - {i}"),
+                    2 => format!("{i} - 1"),
+                    _ => i.clone(),
+                };
+                let guard = if self.rng.chance(60) { format!("if {s}.len() > {} {{ {} }} ", self.rng.pick(&["8", "16", "32"]), self.leave()) } else { String::new() };
+                let mark = self.vars.len();
+                self.vars.push(Var { name: i.clone(), ty: T::Int, mutable: false, used: true, wild: false });
+                self.declare(&x, T::Int, false, false);
+                self.loops += 1;
+                let body = self.block(depth);
+                self.loops -= 1;
+                let rest = self.close(mark);
+                format!("{guard}for {i} in {from}..{s}.len(){to} {{ let {x} = {s}[{at}]; {rest}{} ", &body[2..])
+            }
+        };
+        out
     }
 
     /// 两个从文字里来的数：各自的范围很宽（有时根本没有），彼此却差不了多少。

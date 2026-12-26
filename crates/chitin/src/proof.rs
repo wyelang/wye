@@ -64,7 +64,7 @@ impl Form {
     }
 }
 
-/// 把表达式读成一次式子：数字、`Int` 变量、数组变量的 `.len()`、取负、加、减、和一个数字相乘。别的都读不成。
+/// 把表达式读成一次式子：数字、`Int` 变量、数组变量和不可变的文字变量的 `.len()`、取负、加、减、和一个数字相乘。别的都读不成。
 /// 可变的变量只在程序写明关系里算上它们的时候才读得成。读的只是式子的样子，和变量现在在什么范围里没有关系。
 pub(crate) fn form(p: &Program, e: &Expr) -> Option<Form> {
     if e.ty != Ty::Int {
@@ -81,6 +81,14 @@ pub(crate) fn form(p: &Program, e: &Expr) -> Option<Form> {
             [Expr { kind: ExprKind::Local(id), .. }] => {
                 let l = p.locals.get(*id as usize)?;
                 (!l.mutable && matches!(l.ty, Ty::Array(..))).then(|| Form::variable(*id))
+            }
+            _ => None,
+        },
+        // 文字也一样（S22）：不可变的变量里那段文字有多少字节，走到哪里都是同一个数。可变的不算。
+        ExprKind::Call(Func::StrLen, args) => match args.as_slice() {
+            [Expr { kind: ExprKind::Local(id), .. }] => {
+                let l = p.locals.get(*id as usize)?;
+                (!l.mutable && l.ty == Ty::Str).then(|| Form::variable(*id))
             }
             _ => None,
         },
@@ -182,7 +190,7 @@ impl<'a> Notes<'a> {
             }
             // 各项按变量排、不重复、系数不是 0；说的只能是整数变量，或者放数组的变量（它的长度）。
             let sorted = inv.terms.windows(2).all(|pair| pair[0].0 < pair[1].0);
-            let numbers = inv.terms.iter().all(|(id, c)| *c != 0 && p.locals.get(*id as usize).is_some_and(|l| l.ty == Ty::Int || (!l.mutable && matches!(l.ty, Ty::Array(..)))));
+            let numbers = inv.terms.iter().all(|(id, c)| *c != 0 && p.locals.get(*id as usize).is_some_and(|l| l.ty == Ty::Int || (!l.mutable && matches!(l.ty, Ty::Array(..) | Ty::Str))));
             if inv.terms.is_empty() || inv.terms.len() > MAX_TERMS || !sorted || !numbers {
                 return Err("有一条不变式写得不成样子".into());
             }

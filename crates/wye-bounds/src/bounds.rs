@@ -28,6 +28,11 @@
 //! 数组（S14）：值里记着它有几个成员（[`Abs::Arr`]）。`parts[i]` 要 `i` 不是负数、比长度小：
 //! 光看范围看得出来就过（`if parts.len() < 7 { continue; }` 以后取 `parts[6]`）；不然靠关系——
 //! 在一次式子里，放数组的变量就代表它的长度，所以 `for i in 0..parts.len()` 里的 `parts[i]` 有理由可找。
+//!
+//! 按字节看文字（S22）：`text[i]` 是第 `i` 个字节（0 到 255），`text` 只能是不可变的变量；在一次式子里这个变量就代表
+//! 它里面的文字有多少字节（和数组一样）。文字可以是空的，所以光看范围从来看不出“够长”：每一处都要有理由，
+//! 理由来自 `if i < text.len()`、`for i in 0..text.len()` 这样的关系。`text.len()` 的范围是 0 到这段文字最长多少；
+//! `text.substr(start, len)` 越出去就是 `None`，不用理由，取出来的不比原来那段长、也不比 `len` 长。
 
 use wye_core::cost::{GRAIN, MAX_FILES, MAX_FILE_NAME, MAX_LISTENERS, MAX_MODE, MAX_NAME, MAX_PID, MAX_PORT, MAX_PROCS, SYSTEM};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -463,11 +468,14 @@ impl<'a> Cx<'a> {
         self.notes.seek && !self.quiet
     }
 
-    /// 不可变的 `Int` 变量现在在什么范围里；放数组的变量，是它的长度在什么范围里；可变的 `Int` 变量，是它在整个程序里的范围；
+    /// 不可变的 `Int` 变量现在在什么范围里；放数组的变量，是它的长度在什么范围里；不可变的变量里放着文字，是它的字节数在什么范围里；
+    /// 可变的 `Int` 变量，是它在整个程序里的范围；
     /// 别的什么都不知道。
     fn range_now(&self, id: LocalId) -> (i64, i64) {
         match self.vals.get(id as usize) {
             Some(Some(Abs::Int(r) | Abs::Arr(_, r))) => (r.lo, r.hi),
+            // 不可变的变量里放着文字：说的是它有多少字节。
+            Some(Some(Abs::Str(t))) if self.program.locals.get(id as usize).is_some_and(|l| !l.mutable) => (0, length(t.max)),
             _ => match (self.program.locals.get(id as usize), self.ranges.get(id as usize)) {
                 (Some(l), Some(r)) if l.mutable && l.ty == Ty::Int => (r.lo, r.hi),
                 _ => (i64::MIN, i64::MAX),
@@ -1806,13 +1814,18 @@ impl<'a> Cx<'a> {
                 let (i, cost) = self.expr(index)?;
                 let item = match self.read(*id) {
                     Abs::Arr(item, len) => {
-                        self.within(e, *id, index, Self::range_of(&i), len)?;
+                        self.within(e, *id, index, Self::range_of(&i), len, false)?;
                         *item
+                    }
+                    // 文字的第几个字节。文字可以是空的：光看范围从来不够，要有理由。
+                    Abs::Str(text) => {
+                        self.within(e, *id, index, Self::range_of(&i), Range { lo: 0, hi: length(text.max) }, true)?;
+                        Abs::Int(Range { lo: 0, hi: 255 })
                     }
                     // 这个数组不会有值：这里走不到。
                     Abs::Nothing => Abs::Nothing,
                     _ => {
-                        self.within(e, *id, index, Self::range_of(&i), Range { lo: 0, hi: i64::from(MAX_ARRAY) })?;
+                        self.within(e, *id, index, Self::range_of(&i), Range { lo: 0, hi: i64::from(MAX_ARRAY) }, false)?;
                         self.top(&e.ty)
                     }
                 };
@@ -1937,7 +1950,8 @@ impl<'a> Cx<'a> {
 
     /// `array[index]` 不会越界：下标不是负数，而且比数组的长度小。
     /// `e` 是整个式子（说“比长度小”的理由挂在它上面），`i` 是下标的范围，`len` 是数组长度的范围。
-    fn within(&self, e: &Expr, array: LocalId, index: &Expr, mut i: Range, len: Range) -> R<()> {
+    /// `text` 是说 `array` 里放的是文字：取的是字节，`len` 是它有多少字节。
+    fn within(&self, e: &Expr, array: LocalId, index: &Expr, mut i: Range, len: Range, text: bool) -> R<()> {
         let name = self.program.locals.get(array as usize).map_or("?", |l| l.name.as_str());
         if i.lo < 0 {
             i = self.tighten(index, i)?;
@@ -1950,6 +1964,16 @@ impl<'a> Cx<'a> {
         // 不然要有理由：下标 − 长度 + 1 ≤ 0。
         let form = lin(self.program, index).and_then(|f| f.plus(&Lin::var(array), -1)).and_then(|f| f.shift(1));
         if !self.proved(e, What::Index, form.as_ref(), !by_range)? && !by_range {
+            if text {
+                let hint = match index.kind {
+                    ExprKind::Int(n) => format!("先看文字够不够长再取：if {name}.len() > {n} {{ … {name}[{n}] … }}；在循环里可以写 if {name}.len() <= {n} {{ continue; }}"),
+                    _ => format!("先判断再取：if i < {name}.len() {{ … {name}[i] … }}（i 是下标）；或者用 for i in 0..{name}.len() 来走"),
+                };
+                if len.hi <= i.lo {
+                    return self.fail(index.at, &format!("下标超出了文字 `{name}` 的长度：它最多 {} 个字节，下标最大到 {}", len.hi, len.hi - 1), "下标从 0 数起，数的是字节：有 n 个字节的文字，最后一个是 [n - 1]", ());
+                }
+                return self.fail(index.at, &format!("下标可能超出文字 `{name}` 的长度：它最多 {} 个字节，可能比这短", len.hi), &hint, ());
+            }
             let hint = match index.kind {
                 ExprKind::Int(n) => format!("先看数组够不够长再取：if {name}.len() > {n} {{ … {name}[{n}] … }}；在循环里可以写 if {name}.len() <= {n} {{ continue; }}"),
                 _ => format!("先判断再取：if i < {name}.len() {{ … {name}[i] … }}（i 是下标）；或者用 for i in 0..{name}.len() 来走"),
@@ -2061,6 +2085,21 @@ impl<'a> Cx<'a> {
                 Some(Abs::Nothing) => Abs::Nothing,
                 _ => Abs::Int(Range { lo: 0, hi: i64::from(MAX_ARRAY) }),
             },
+            // 有多少字节：不看内容，只知道不超过这段文字最长多少。
+            Func::StrLen => match vals.first() {
+                Some(Abs::Str(t)) => Abs::Int(Range { lo: 0, hi: length(t.max) }),
+                Some(Abs::Nothing) => Abs::Nothing,
+                _ => Abs::Int(Range { lo: 0, hi: length(self.longest) }),
+            },
+            // 取出来的是原来那段文字里的一截：不比它长，也不比要的字节数长。要的字节数说得出比原文短的，就照它算
+            // （这一截可以和别的一截重叠，不能记在原文名下摊着算）；说不出的，和 `trim` 一样当成原文的一部分。
+            Func::StrSubstr => {
+                let most = match vals.get(2) {
+                    Some(Abs::Int(r)) => r.hi.max(0) as u64,
+                    _ => u64::MAX,
+                };
+                Abs::Opt(Box::new(Abs::Str(if most < recv.max { Text { root: None, max: most } } else { recv })))
+            }
         };
         Ok((abs, cost))
     }
@@ -2133,7 +2172,7 @@ impl<'a> Cx<'a> {
         })
     }
 
-    /// 接下来的代码里 `cond` 是真（或假）：把能由它收窄的整数变量收窄。只管不可变的变量（或者数组变量的 `.len()`）和写明的数字比大小。
+    /// 接下来的代码里 `cond` 是真（或假）：把能由它收窄的整数变量收窄。只管不可变的变量（或者数组变量、文字变量的 `.len()`）和写明的数字比大小。
     fn assume(&mut self, cond: &Expr, truth: bool) {
         let mut facts = Vec::new();
         self.facts(cond, truth, &mut facts);
@@ -2143,6 +2182,8 @@ impl<'a> Cx<'a> {
                 Some(Some(Abs::Int(now))) => now.meet(range).map(Abs::Int),
                 // 说的是数组的长度。
                 Some(Some(Abs::Arr(item, now))) => now.meet(range).map(|len| Abs::Arr(item.clone(), len)),
+                // 说的是文字有多少字节：只收“最长多少”那一头（文字本来就可以是空的，“至少多少”靠关系）。
+                Some(Some(Abs::Str(t))) => Range { lo: 0, hi: length(t.max) }.meet(range).map(|len| Abs::Str(Text { root: t.root, max: len.hi as u64 })),
                 _ => None,
             };
             let Some(narrowed) = narrowed else { continue };
@@ -2225,16 +2266,21 @@ impl<'a> Cx<'a> {
     }
 }
 
-/// 比大小的一边说的是哪个变量：变量自己，或者数组变量的 `.len()`（那就是在说它的长度）。
+/// 比大小的一边说的是哪个变量：变量自己，或者数组变量、文字变量的 `.len()`（那就是在说它的长度）。
 fn subject(e: &Expr) -> Option<LocalId> {
     match &e.kind {
         ExprKind::Local(id) => Some(*id),
-        ExprKind::Call(Func::ArrayLen, args) => match args.as_slice() {
+        ExprKind::Call(Func::ArrayLen | Func::StrLen, args) => match args.as_slice() {
             [Expr { kind: ExprKind::Local(id), .. }] => Some(*id),
             _ => None,
         },
         _ => None,
     }
+}
+
+/// 一段文字最长这么多字节，写成 `Int` 的范围的一头。
+fn length(max: u64) -> i64 {
+    i64::try_from(max).unwrap_or(i64::MAX)
 }
 
 const OVERFLOW: &str = "这里可能算出超出 Int 范围的数";

@@ -1,0 +1,17 @@
+// 期望 12:17 下标可能超出文字 `text` 的长度
+check t() -> Finding
+    reads "/etc/x"
+    budget steps 100_000, bytes 1K
+    total
+{
+    let Ok(text) = fs::read("/etc/x", max: 1K) else {
+        return Finding::skipped("读不了");
+    };
+    let line = text.trim();
+    if line.len() > 0 {
+        if text[0] == b'#' {
+            return Finding::hit("有");
+        }
+    }
+    Finding::pass()
+}

@@ -2,7 +2,7 @@
 check t() -> Finding
     total
 {
-    if "abc".len() > 1 {
+    if "abc".length() > 1 {
         return Finding::pass();
     }
     Finding::pass()

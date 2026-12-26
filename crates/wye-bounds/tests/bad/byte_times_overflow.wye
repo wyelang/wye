@@ -1,0 +1,16 @@
+// 期望 13:16 超出 Int 范围
+check t() -> Finding
+    reads "/etc/x"
+    budget steps 100_000, bytes 1K
+    total
+{
+    let Ok(text) = fs::read("/etc/x", max: 1K) else {
+        return Finding::skipped("读不了");
+    };
+    if text.len() < 1 {
+        return Finding::skipped("空");
+    }
+    let wide = text[0] * 72057594037927936;
+    if wide > 0 { }
+    Finding::pass()
+}

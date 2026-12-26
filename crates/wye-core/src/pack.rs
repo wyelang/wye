@@ -10,7 +10,7 @@
 //! - **函数、变体、字段写名字，不写编号**。标准库以后增减、调换顺序，旧包里的意思不会悄悄变成另一个函数；不认识的名字直接拒。
 //! - **不带源文件里的位置，也不带变量的名字**。它们不影响程序做什么，几丁也不看；包里只有会被核对的东西。
 //!
-//! 版本有八个（0 到 4，6 到 8）：没有自己定义函数的程序是版本 0，和加函数之前一个字节都不差，所以旧节点照样认；
+//! 版本有十个（0 到 4，6 到 10）：没有自己定义函数的程序是版本 0，和加函数之前一个字节都不差，所以旧节点照样认；
 //! 有函数的是版本 1，变量表后面多一张函数表（不能是空的——空的就该写成版本 0）；
 //! 有函数带着契约的是版本 2，函数表里每个函数多一段契约（至少有一个函数真的带着——都不带就该写成版本 1）；
 //! 带着理由的、或者函数的契约里写了关系的是版本 3：函数表一定写（可以是空的），每个契约后面多两串关系，
@@ -19,13 +19,16 @@
 //! 版本 5 是没有回执的那一版修复，不再写，也不再收：照它做的修复，“改了没有”和结论对不对得上没有人核对。
 //! 关系里算上了可变变量的（`Program::moving`）是版本 7：版本 4 的样子，理由表后面多一张不变式表（可以是空的）；
 //! 这样的修复是版本 8：版本 6 的样子，同样多一张不变式表。不这样算就过得了的程序，还是原来的版本，一个字节不差。
+//! 版本 9（检查）和 10（修复）是带特性位的：版本号后面跟一个字节，位 0 是“关系里算上了可变变量”，位 1 是“按字节看文字”
+//! （对 `Str` 变量取下标、`Str.len`、`Str.substr`）；表的样子同版本 7 / 8，不变式表只在位 0 是 1 的时候有。
+//! 现在写成这两个版本的只有按字节看文字的程序（位 1 一定是 1）；不认识的位一律拒。以后加东西加位，不再加版本。
 //! 不认识某个版本的旧节点把整包拒掉。
 //!
 //! 包可能是故意构造的：长度、套的层数都有上限，读到一半没了、多出来、不认识，一律是报错，不会崩。
 
 use std::fmt;
 
-use crate::ir::{Arm, At, BinOp, Block, Contract, Expr, ExprKind, FnContract, Function, Grant, Invariant, Iter, Limit, Local, Need, Pat, Program, Promise, Proof, Rel, Stmt, UnOp, What, VERSION, VERSION_WITHOUT_RECEIPTS, VERSION_WITH_ACTS, VERSION_WITH_ARRAYS, VERSION_WITH_CONTRACTS, VERSION_WITH_FUNCS, VERSION_WITH_MOVING, VERSION_WITH_MOVING_ACTS, VERSION_WITH_PROOFS};
+use crate::ir::{Arm, At, BinOp, Block, Contract, Expr, ExprKind, FnContract, Function, Grant, Invariant, Iter, Limit, Local, Need, Pat, Program, Promise, Proof, Rel, Stmt, UnOp, What, VERSION, VERSION_WITHOUT_RECEIPTS, VERSION_WITH_ACTS, VERSION_WITH_ARRAYS, VERSION_WITH_CONTRACTS, VERSION_WITH_FLAGS, VERSION_WITH_FLAGS_ACTS, VERSION_WITH_FUNCS, VERSION_WITH_MOVING, VERSION_WITH_MOVING_ACTS, VERSION_WITH_PROOFS, FLAG_BYTES, FLAG_MOVING};
 use crate::stdlib::{Field, Func, Variant};
 use crate::ty::{Ty, MAX_TY_DEPTH};
 
@@ -91,6 +94,9 @@ pub fn encode(p: &Program) -> Option<Vec<u8>> {
     let contracts = proofs || p.version() == VERSION_WITH_CONTRACTS;
     let mut w = Writer(MAGIC.to_vec());
     w.num(u64::from(p.version()));
+    if p.version() >= VERSION_WITH_FLAGS {
+        w.byte(p.flags());
+    }
     w.text(&p.name);
     w.contract(&p.contract, acts);
     w.list(&p.locals, |w, l| {
@@ -480,7 +486,7 @@ impl Writer {
 
 /// 把一个包读成程序。读得出来只说明格式对，不说明程序守规矩——那是几丁的事。
 pub fn decode(bytes: &[u8]) -> R<Program> {
-    let mut r = Reader { bytes, at: 0, depth: 0, funcs: false, contracts: false, relations: false, arrays: false, array_seen: false, acts: false, moving: false };
+    let mut r = Reader { bytes, at: 0, depth: 0, funcs: false, contracts: false, relations: false, arrays: false, array_seen: false, acts: false, moving: false, by_byte: false };
     if bytes.len() > MAX_PACK {
         return r.bad(format!("程序包有 {} 字节，最多 {MAX_PACK}", bytes.len()));
     }
@@ -489,8 +495,8 @@ pub fn decode(bytes: &[u8]) -> R<Program> {
     }
     r.at = MAGIC.len();
     let version = r.num()?;
-    if version > u64::from(VERSION_WITH_MOVING_ACTS) {
-        return r.bad(format!("程序包是版本 {version} 的，这里只认版本 {VERSION} 到 {VERSION_WITH_ARRAYS} 和版本 {VERSION_WITH_ACTS} 到 {VERSION_WITH_MOVING_ACTS}"));
+    if version > u64::from(VERSION_WITH_FLAGS_ACTS) {
+        return r.bad(format!("程序包是版本 {version} 的，这里只认版本 {VERSION} 到 {VERSION_WITH_ARRAYS} 和版本 {VERSION_WITH_ACTS} 到 {VERSION_WITH_FLAGS_ACTS}"));
     }
     if version == u64::from(VERSION_WITHOUT_RECEIPTS) {
         return r.bad(format!("版本 {VERSION_WITHOUT_RECEIPTS} 的程序包是没有回执的修复，已经不收了：用现在的前端重新打包（版本 {VERSION_WITH_ACTS}）"));
@@ -499,8 +505,20 @@ pub fn decode(bytes: &[u8]) -> R<Program> {
     r.contracts = version >= u64::from(VERSION_WITH_CONTRACTS);
     r.relations = version >= u64::from(VERSION_WITH_PROOFS);
     r.arrays = version >= u64::from(VERSION_WITH_ARRAYS);
-    r.acts = version == u64::from(VERSION_WITH_ACTS) || version == u64::from(VERSION_WITH_MOVING_ACTS);
-    r.moving = version >= u64::from(VERSION_WITH_MOVING);
+    r.acts = [VERSION_WITH_ACTS, VERSION_WITH_MOVING_ACTS, VERSION_WITH_FLAGS_ACTS].into_iter().any(|v| version == u64::from(v));
+    r.moving = version == u64::from(VERSION_WITH_MOVING) || version == u64::from(VERSION_WITH_MOVING_ACTS);
+    let flagged = version >= u64::from(VERSION_WITH_FLAGS);
+    if flagged {
+        let flags = r.byte()?;
+        if flags & !(FLAG_MOVING | FLAG_BYTES) != 0 {
+            return r.bad(format!("版本 {version} 的程序包里有这里不认识的特性位（{flags:#04x}）"));
+        }
+        if flags & FLAG_BYTES == 0 {
+            return r.bad(format!("版本 {version} 的程序包是按字节看文字的程序：没有用到的要写成前面的版本"));
+        }
+        r.moving = flags & FLAG_MOVING != 0;
+        r.by_byte = true;
+    }
     let moving = r.moving;
     let name = r.text()?.to_string();
     let contract = r.contract()?;
@@ -528,7 +546,15 @@ pub fn decode(bytes: &[u8]) -> R<Program> {
         return r.bad("程序已经结束，后面还有多余的字节");
     }
     let ret = if r.acts { Ty::Outcome } else { Ty::Finding };
-    Ok(Program { name, at: At::default(), params: Vec::new(), ret, contract, locals, funcs, body, proofs, moving, invariants })
+    let program = Program { name, at: At::default(), params: Vec::new(), ret, contract, locals, funcs, body, proofs, moving, invariants };
+    // 对文字的变量取下标，读的时候看不出来（要看变量表）：读完了对一遍。一个程序只有一种编码。
+    if program.uses_bytes() != flagged {
+        return r.bad(match flagged {
+            true => format!("版本 {version} 的程序包里至少要有一处按字节看文字：没有用到的要写成前面的版本"),
+            false => format!("版本 {VERSION_WITH_FLAGS} 以前的程序包里不能按字节看文字（对文字取下标）"),
+        });
+    }
+    Ok(program)
 }
 
 struct Reader<'a> {
@@ -547,8 +573,10 @@ struct Reader<'a> {
     moving: bool,
     /// 读到过数组的类型没有。
     array_seen: bool,
-    /// 这个包是修复（版本 6、8）：只有它的契约里有动作，只有它里面可以动手、可以给出修复的结论、可以有回执。
+    /// 这个包是修复（版本 6、8、10）：只有它的契约里有动作，只有它里面可以动手、可以给出修复的结论、可以有回执。
     acts: bool,
+    /// 这个包是按字节看文字的（版本 9、10，特性位 1）：只有它里面可以有 `Str.len`、`Str.substr`、对文字取下标。
+    by_byte: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -771,6 +799,9 @@ impl<'a> Reader<'a> {
                 if matches!(f, Func::SeqCollect | Func::ArrayLen) && !self.arrays {
                     return self.bad(format!("版本 {VERSION_WITH_ARRAYS} 以前的程序包里不能用 {}", f.name()));
                 }
+                if f.bytes() && !self.by_byte {
+                    return self.bad(format!("版本 {VERSION_WITH_FLAGS} 以前的程序包里不能用 {}", f.name()));
+                }
                 if f.fix_only() && !self.acts {
                     return self.bad(format!("只有修复（版本 {VERSION_WITH_ACTS} 的程序包）里能用 {}", f.name()));
                 }
@@ -852,7 +883,7 @@ mod tests {
     }
 
     fn reader(bytes: &[u8]) -> Reader<'_> {
-        Reader { bytes, at: 0, depth: 0, funcs: false, contracts: false, relations: false, arrays: false, array_seen: false, acts: false, moving: false }
+        Reader { bytes, at: 0, depth: 0, funcs: false, contracts: false, relations: false, arrays: false, array_seen: false, acts: false, moving: false, by_byte: false }
     }
 
     #[test]
@@ -900,8 +931,8 @@ mod tests {
         want.push(0);
         assert!(decode(&want).unwrap_err().msg.contains("多余"));
         want.pop();
-        want[4] = 9;
-        assert!(decode(&want).unwrap_err().msg.contains("版本 9"));
+        want[4] = 11;
+        assert!(decode(&want).unwrap_err().msg.contains("版本 11"));
     }
 
     /// 带一个函数的最小的包：`fn one() -> Int { 1 }`，程序体里调用它一次。
@@ -1145,8 +1176,8 @@ mod tests {
         old[4] = 5;
         assert!(decode(&old).unwrap_err().msg.contains("已经不收了"));
         let mut newer = bytes.clone();
-        newer[4] = 9;
-        assert!(decode(&newer).unwrap_err().msg.contains("只认版本 0 到 4 和版本 6 到 8"));
+        newer[4] = 11;
+        assert!(decode(&newer).unwrap_err().msg.contains("只认版本 0 到 4 和版本 6 到 10"));
         // 标成版本 7（检查）：契约里没有那两张表，读不成。
         newer[4] = 7;
         assert!(decode(&newer).is_err());
@@ -1260,6 +1291,159 @@ mod tests {
         let mut odd = encode(&p).unwrap();
         odd[4] = 8;
         assert!(decode(&odd).is_err());
+    }
+
+    /// 按字节看文字的最小的包：`let s = "ab"; if 这一处 == 98 { }`，“这一处”是 `s[1]` 或者 `s.len()`。
+    fn with_bytes(len: bool) -> Program {
+        let at = At::default();
+        let int = |kind| Expr { ty: Ty::Int, kind, at };
+        let mut p = tiny();
+        p.locals.push(Local { name: String::new(), ty: Ty::Str, mutable: false });
+        p.body.stmts.push(Stmt::Let { pat: Pat::Bind(0), init: Expr { ty: Ty::Str, kind: ExprKind::Str("ab".into()), at }, else_: None });
+        let taken = match len {
+            true => int(ExprKind::Call(Func::StrLen, vec![Expr { ty: Ty::Str, kind: ExprKind::Local(0), at }])),
+            false => int(ExprKind::Index(0, Box::new(int(ExprKind::Int(1))))),
+        };
+        let cond = Expr { ty: Ty::Bool, kind: ExprKind::Binary(BinOp::Eq, Box::new(taken), Box::new(int(ExprKind::Int(98)))), at };
+        p.body.stmts.push(Stmt::Expr(Expr { ty: Ty::Unit, kind: ExprKind::If(Box::new(cond), Block { stmts: Vec::new(), tail: None, ty: Ty::Unit }, None), at }));
+        p
+    }
+
+    /// 按字节看文字的程序：版本 9，版本号后面多一个字节，一位一种特性；修复是版本 10。
+    #[test]
+    fn looking_at_bytes_makes_it_version_nine() {
+        let p = with_bytes(false);
+        assert_eq!((p.version(), p.flags(), p.uses_bytes()), (9, FLAG_BYTES, true));
+        let bytes = encode(&p).unwrap();
+        let mut want = b"WYE\0".to_vec();
+        want.push(9); // 版本
+        want.push(2); // 特性位：只有“按字节看文字”那一位
+        want.extend([1, b't', 0, 0, 0, 0, 1, 1, 0, 1]); // 名字和契约，同上
+        want.extend([1, 2, 0]); // 一个变量：Str；不可变
+        want.push(0); // 函数表：空的也要写
+        want.extend([5, 2]); // 程序体：Finding，两句话
+        want.extend([0, 1, 0]); // let，没有 else；模式是第 0 个变量
+        want.extend([2, 1, 2, b'a', b'b']); // 值：Str，写出来的文字，两个字节
+        want.extend([5, 3, 11]); // 一个表达式：Unit，没有 else 的 if
+        want.extend([1, 8, 2, b'=', b'=']); // 条件：Bool，==
+        want.extend([0, 19, 0]); // 左边：Int，取第 0 个变量的下标——和数组的下标是同一种写法，分得开靠的是变量的类型
+        want.extend([0, 0, 2]); // 下标：数字 1
+        want.extend([0, 0, 0xc4, 1]); // 右边：数字 98
+        want.extend([3, 0, 0]); // if 的块：Unit，空的
+        want.extend([1, 5, 4, 13]);
+        want.extend(b"Finding::pass");
+        want.push(0);
+        want.push(0); // 理由表：可以是空的
+        assert_eq!(bytes, want);
+        assert_eq!(decode(&bytes), Ok(p.clone()));
+        for cut in 0..bytes.len() {
+            assert!(decode(&bytes[..cut]).is_err(), "{cut}");
+        }
+        // 只换版本号（特性位那个字节留着）、连特性位一起去掉再换版本号：前面的哪个版本都读不成。
+        for version in (0..9).filter(|v| *v != 5) {
+            let mut old = bytes.clone();
+            old[4] = version;
+            assert!(decode(&old).is_err(), "{version}");
+            old.remove(5);
+            assert!(decode(&old).is_err(), "{version}");
+        }
+        // 去掉特性位、标成版本 4，别的都合规矩（带一个数组、带一条理由）：读完了对一遍，取的是文字的下标，不收。
+        let mut q = p.clone();
+        q.locals.push(Local { name: String::new(), ty: Ty::array(Ty::Int, 2), mutable: false });
+        q.proofs.push(Proof { node: 0, what: What::Upper, mu: 1, terms: Vec::new() });
+        let mut old = encode(&q).unwrap();
+        assert_eq!(decode(&old), Ok(q));
+        old.remove(5);
+        for version in [4, 7] {
+            old[4] = version;
+            // 版本 7 后面还要一张不变式表：补一张空的，换回来的时候拿掉。
+            old.extend((version == 7).then_some(0));
+            assert!(decode(&old).unwrap_err().msg.contains("版本 9 以前的程序包里不能按字节看文字（对文字取下标）"), "{version}: {:?}", decode(&old));
+        }
+        // 特性位：不认识的位不收；“按字节看文字”那一位必须是 1。
+        for (flags, why) in [(0, "没有用到的要写成前面的版本"), (1, "没有用到的要写成前面的版本"), (6, "不认识的特性位"), (0x82, "不认识的特性位"), (0xff, "不认识的特性位")] {
+            let mut odd = bytes.clone();
+            odd[5] = flags;
+            assert!(decode(&odd).unwrap_err().msg.contains(why), "{flags}: {:?}", decode(&odd));
+        }
+        // 两位都是 1：关系里算上了可变变量的，最后多一张不变式表（可以是空的）；没有这张表就是缺字节。
+        let mut both = bytes.clone();
+        both[5] = 3;
+        assert!(decode(&both).is_err());
+        both.push(0);
+        let mut moving = p.clone();
+        moving.moving = true;
+        assert_eq!((moving.version(), moving.flags()), (9, FLAG_MOVING | FLAG_BYTES));
+        assert_eq!(decode(&both), Ok(moving.clone()));
+        assert_eq!(encode(&moving).unwrap(), both);
+        // 不变式和“过了赋值还成立”的理由照旧只有算上可变变量的能带。
+        let mut q = p.clone();
+        q.proofs.push(Proof { node: 0, what: What::Kept(0), mu: 1, terms: Vec::new() });
+        assert_eq!(encode(&q), None);
+        q.moving = true;
+        assert_eq!(decode(&encode(&q).unwrap()), Ok(q));
+        // 版本 9 而哪里都没有按字节看文字：同一个程序的另一种写法，不收。
+        let mut q = tiny();
+        q.proofs.push(Proof { node: 0, what: What::Upper, mu: 1, terms: Vec::new() });
+        let mut none = encode(&q).unwrap();
+        assert_eq!(none[4], 3);
+        none[4] = 9;
+        none.insert(5, 2);
+        assert!(decode(&none).unwrap_err().msg.contains("至少要有一处按字节看文字"), "{:?}", decode(&none));
+        // 对数组取下标不算：还是版本 4。
+        assert_eq!((with_array().version(), with_array().uses_bytes()), (4, false));
+
+        // 问长度、切一段：名字认得，前面的版本里也不能用。
+        let p = with_bytes(true);
+        let bytes = encode(&p).unwrap();
+        assert!(bytes.starts_with(b"WYE\0\x09\x02\x01t"));
+        assert_eq!(decode(&bytes), Ok(p.clone()));
+        let mut q = p.clone();
+        q.proofs.push(Proof { node: 0, what: What::Upper, mu: 1, terms: Vec::new() });
+        let mut old = encode(&q).unwrap();
+        old.remove(5);
+        old[4] = 3;
+        assert!(decode(&old).unwrap_err().msg.contains("版本 9 以前的程序包里不能用 Str.len"), "{:?}", decode(&old));
+        for f in [Func::StrLen, Func::StrSubstr] {
+            assert!(f.bytes());
+            let mut q = tiny();
+            q.body.stmts.push(Stmt::Expr(Expr { ty: Ty::Int, kind: ExprKind::Call(f, Vec::new()), at: At::default() }));
+            assert_eq!(q.version(), 9);
+            let mut old = encode(&q).unwrap();
+            assert!(decode(&old).is_ok());
+            old.remove(5);
+            for version in [0, 1, 2, 3, 4, 7] {
+                old[4] = version;
+                assert!(decode(&old).is_err(), "{version}");
+            }
+            old[4] = 3;
+            assert!(decode(&old).unwrap_err().msg.contains("版本 9 以前的程序包里不能用 Str."), "{:?}", decode(&old));
+        }
+        assert_eq!(Func::ALL.iter().filter(|f| f.bytes()).count(), 2);
+
+        // 这样的修复是版本 10：版本 6 的样子，版本号后面多一个字节。
+        let plain = tiny_fix();
+        let mut fix = plain.clone();
+        let at = At::default();
+        fix.locals.push(Local { name: String::new(), ty: Ty::Str, mutable: false });
+        let asks = Expr { ty: Ty::Int, kind: ExprKind::Call(Func::StrLen, vec![Expr { ty: Ty::Str, kind: ExprKind::Local(1), at }]), at };
+        fix.body.stmts.push(Stmt::Expr(asks));
+        assert_eq!((fix.version(), fix.flags()), (10, FLAG_BYTES));
+        let bytes = encode(&fix).unwrap();
+        assert!(bytes.starts_with(b"WYE\0\x0a\x02\x01t\0\0\x01\x02/a\0"), "{bytes:?}");
+        assert_eq!(decode(&bytes), Ok(fix.clone()));
+        assert_eq!(decode(&bytes).unwrap().ret, Ty::Outcome);
+        // 修复标成版本 9、检查标成版本 10：都读不成。去掉特性位标成版本 6：不能用 Str.len。
+        let mut odd = bytes.clone();
+        odd[4] = 9;
+        assert!(decode(&odd).is_err());
+        let mut odd = encode(&p).unwrap();
+        odd[4] = 10;
+        assert!(decode(&odd).is_err());
+        let mut old = bytes.clone();
+        old.remove(5);
+        old[4] = 6;
+        assert!(decode(&old).unwrap_err().msg.contains("版本 9 以前的程序包里不能用 Str.len"), "{:?}", decode(&old));
     }
 
     #[test]

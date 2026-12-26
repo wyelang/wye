@@ -74,6 +74,23 @@ pub fn at<T: Clone>(all: &[T], i: i64) -> Result<T, Refused> {
     usize::try_from(i).ok().and_then(|i| all.get(i)).cloned().ok_or(Refused::Broken)
 }
 
+/// 文字的第 `i` 个字节。和数组的下标一样：几丁核对过不会越界，这里再看一眼。
+pub fn byte(text: &str, i: i64) -> Result<i64, Refused> {
+    usize::try_from(i).ok().and_then(|i| text.as_bytes().get(i)).map(|b| i64::from(*b)).ok_or(Refused::Broken)
+}
+
+/// 文字有多少字节。
+pub fn bytes(text: &str) -> i64 {
+    text.len() as i64
+}
+
+/// 从第 `start` 个字节起的 `len` 个字节。越出去了、切在半个字符上，都是 `None`。
+pub fn substr(text: &str, start: i64, len: i64) -> Option<&str> {
+    let start = usize::try_from(start).ok()?;
+    let end = start.checked_add(usize::try_from(len).ok()?)?;
+    text.get(start..end)
+}
+
 pub fn neg(a: i64) -> Result<i64, Refused> {
     a.checked_neg().ok_or(Refused::Broken)
 }

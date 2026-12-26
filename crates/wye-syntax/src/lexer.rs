@@ -215,6 +215,7 @@ impl Lexer<'_> {
                     }
                 }
                 b'/' if self.at(1) == b'*' => return Err(Diag::new(Span::new(here, here + 2), "Wye 没有 /* */ 这种注释").hint("注释用 //，每行一个")),
+                b'b' if self.at(1) == b'\'' => self.byte()?,
                 b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                     let len = self.bytes[here..].iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'_').count();
                     let word = &self.text[here..here + len];
@@ -323,6 +324,35 @@ impl Lexer<'_> {
         Ok(())
     }
 
+    /// 一个字节：`b'x'`，就是一个整数（那个字符的 ASCII 码）。单引号里只能是一个看得见的 ASCII 字符或者空格，
+    /// 转义只有 \n \r \t \0 \\ \'。按字节看文字的程序拿它比：`if line[i] == b':' { … }`。
+    fn byte(&mut self) -> Result<(), Diag> {
+        const HINT: &str = "写成 b'x' 这样：单引号里一个英文字符，比如 b':'、b' '、b'\\n'；别的字节直接写数字，比如 0x80";
+        let start = self.i;
+        let (value, len) = match (self.at(2), self.at(3)) {
+            (b'\\', esc) => {
+                let value = match esc {
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    b'0' => 0,
+                    b'\\' => b'\\',
+                    b'\'' => b'\'',
+                    _ => return Err(Diag::new(Span::new(start + 2, (start + 4).min(self.bytes.len())), "字节里不认识的转义").hint("只有 \\n \\r \\t \\0 \\\\ \\'")),
+                };
+                (value, 4)
+            }
+            (b'\'', _) => return Err(Diag::new(Span::new(start, start + 3), "b'' 里面是空的").hint(HINT)),
+            (c @ b' '..=b'~', _) => (c, 3),
+            _ => return Err(Diag::new(Span::new(start, start + 2), "b' 后面要跟一个英文字符").hint(HINT)),
+        };
+        if self.at(len) != b'\'' {
+            return Err(Diag::new(Span::new(start, start + len), "字节没有结束：右边少一个单引号").hint(HINT));
+        }
+        self.push(Tok::Int(u64::from(value)), len + 1);
+        Ok(())
+    }
+
     /// 字符串：双引号，不能跨行。转义只有 \n \r \t \0 \\ \" 和 \u{十六进制}。
     fn string(&mut self) -> Result<(), Diag> {
         let start = self.i;
@@ -390,6 +420,20 @@ mod tests {
         assert!(err("0x").msg.contains("没有写完"));
         assert!(err("99999999999999999999").msg.contains("太大"));
         assert!(err("99999999999G").msg.contains("太大"));
+    }
+
+    #[test]
+    fn a_byte_is_an_integer() {
+        assert_eq!(toks("b':' b' ' b'\\n' b'\\0' b'\\\\' b'\\'' b'~' b"), [Tok::Int(58), Tok::Int(32), Tok::Int(10), Tok::Int(0), Tok::Int(92), Tok::Int(39), Tok::Int(126), Tok::Ident("b".into()), Tok::Eof]);
+        // 名字照旧可以以 b 开头。
+        assert_eq!(toks("bytes b2"), [Tok::Ident("bytes".into()), Tok::Ident("b2".into()), Tok::Eof]);
+        assert_eq!(err("b''").msg, "b'' 里面是空的");
+        assert_eq!(err("b'ab'").msg, "字节没有结束：右边少一个单引号");
+        assert_eq!(err("b'a").msg, "字节没有结束：右边少一个单引号");
+        assert_eq!(err("b'\\x'").msg, "字节里不认识的转义");
+        assert_eq!(err("b'中'").msg, "b' 后面要跟一个英文字符");
+        assert_eq!(err("b'").msg, "b' 后面要跟一个英文字符");
+        assert_eq!(err("b'\\").msg, "字节里不认识的转义");
     }
 
     #[test]

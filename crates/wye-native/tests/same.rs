@@ -86,6 +86,10 @@ const WRITTEN: &[&str] = &[
     r#"probe spaces(p: Str max 80) -> (Str, Bool, Option<Int>, Int) budget steps 1 total { let t = p.trim(); let mut n = 0; for part in t.split(" ") { if part.trim().is_empty() { continue; } n += 1; } (t, t.is_empty(), t.parse_int(), n) }"#,
     // 模式里有元组套 Option、套 Result；let … else 里是多选一。
     r#"probe shapes(p: Str max 40) -> Int budget steps 1 total { let r: Result<(Int, Option<Str>), Str> = match p.split_once(":") { Some((a, b)) => match a.parse_int() { Some(n) => Ok((n, if b.is_empty() { None } else { Some(b) })), None => Err(a) }, None => Err(p) }; let (Ok((0 | 1, _)) | Err("x")) = r else { return match r { Ok((_, Some("y"))) => 5, Ok((n, None)) if n < 100 && n > -100 => n, Ok(_) => 6, Err(why) if why.is_empty() => 7, Err(_) => 8 }; }; 9 }"#,
+    // 按字节看：长度、下标、切一段（切在一个字的中间、切过了头、从负数开始都是 None）；字节的字面量就是整数。
+    r#"probe bytes(p: Str max 40) -> ((Int, Int, Int), (Option<Str>, Option<Str>, Option<Str>, Option<Str>)) budget steps 1 total { let n = p.len(); let first = if n > 0 { p[0] } else { -1 }; let mut odd = 0; for i in 0..p.len() { if p[i] == b'.' || p[i] >= 0x80 || p[i] < b' ' { odd += 1; } } ((n, first, odd + b'\n' + b'\'' + b'\\' + b'\0'), (p.substr(1, 2), p.substr(n, 0), p.substr(-1, 1), p.substr(2, n))) }"#,
+    // 一边走一边记下位置，出了循环拿这个位置去切；去掉两头空白以后的那一段也能按字节看。
+    r#"probe cursor(p: Str max 40) -> (Int, Option<Str>, Option<Str>) budget steps 1 total { let t = p.trim(); let mut at = 0; for i in 0..t.len() { if t[i] == b'=' { at = i; break; } } let last = if t.len() > 0 { t[t.len() - 1] } else { 0 }; (at + last, t.substr(at, t.len() - at), t.substr(0, at)) }"#,
 ];
 
 /// 用了公理的探针。外面的那几个函数见 [`outside`]。
@@ -347,6 +351,9 @@ const EXAMPLES: &[&str] = &[
     include_str!("../../../examples/probes/fstab_line.wye"),
     include_str!("../../../examples/probes/passwd_line.wye"),
     include_str!("../../../examples/probes/proxy_pass_line.wye"),
+    include_str!("../../../examples/probes/quoted_line.wye"),
+    // 后面只在 Linux 上跑的那几条是按位置取前面几个的：新的样例接在最后。
+    include_str!("../../../examples/probes/next_token.wye"),
 ];
 
 /// 用了模块的探针：函数写在另一个文件里，其中一个又调用了同一个模块里的另一个。
@@ -400,6 +407,32 @@ fn what_chitin_would_refuse_stops_instead_of_going_on() {
     let written = load("probe t(p: Str max 40) -> (Int, Bool) budget steps 1 total { let all = [(1, true), (2, false), (3, true)]; let Some(i) = p.parse_int() else { return (0, false); }; all[i] }");
     let entry = |n: i64, b: bool| Ok(Datum::Tuple(vec![Datum::Int(n), Datum::Bool(b)]));
     assert_eq!([written.call(&["0"]), written.call(&["2"]), written.call(&["3"]), written.call(&["-1"]), written.call(&[max])], [entry(1, true), entry(3, true), Err(BROKEN), Err(BROKEN), Err(BROKEN)]);
+
+    // 文字的下标（S22）：照这段文字现在有多少字节比。负的、等于字节数的、大得多的，都停；在里面的照常，最后一个字节也取得到。
+    let byte = load("probe t(p: Str max 40, q: Str max 40) -> Int budget steps 1 total { let Some(i) = q.parse_int() else { return -1; }; p[i] }");
+    assert_eq!([byte.call(&["abc", "0"]), byte.call(&["abc", "2"]), byte.call(&["一", "2"]), byte.call(&["\0", "0"]), byte.call(&["abc", "x"])], [int(97), int(99), int(0x80), int(0), int(-1)]);
+    for i in ["3", "4", "40", "-1", "1000000", max, min, "2305843009213693952", "-2305843009213693952", "1152921504606846976"] {
+        assert_eq!(byte.call(&["abc", i]), Err(BROKEN), "{i}");
+    }
+    assert_eq!([byte.call(&["", "0"]), byte.call(&["", "-1"])], [Err(BROKEN), Err(BROKEN)]);
+    // 切出来的一截上取：比的是这一截的字节数，不是原文的。
+    let piece = load("probe t(p: Str max 40, q: Str max 40) -> Int budget steps 1 total { let Some(i) = q.parse_int() else { return -1; }; let Some((head, _)) = p.split_once(\":\") else { return -2; }; head[i] }");
+    assert_eq!([piece.call(&["ab:cd", "0"]), piece.call(&["ab:cd", "1"]), piece.call(&["ab:cd", "2"]), piece.call(&["ab:cd", "3"]), piece.call(&[":cd", "0"]), piece.call(&["ab:cd", "-1"])], [int(97), int(98), Err(BROKEN), Err(BROKEN), Err(BROKEN), Err(BROKEN)]);
+    // `substr` 不会停，只会说没有：数是随便给的，装不下的、负的、越出去的、切在半个字上的都是 None。
+    let cut = load("probe t(p: Str max 40, q: Str max 40, r: Str max 40) -> Option<Str> budget steps 1 total { let (Some(from), Some(len)) = (q.parse_int(), r.parse_int()) else { return Some(\"?\"); }; p.substr(from, len) }");
+    let (some, none) = (|s: &str| Ok(Datum::Some(Box::new(Datum::Str(s.into())))), Ok(Datum::None));
+    assert_eq!([cut.call(&["abc", "0", "3"]), cut.call(&["abc", "1", "2"]), cut.call(&["abc", "3", "0"]), cut.call(&["abc", "0", "0"]), cut.call(&["", "0", "0"]), cut.call(&["一二", "3", "3"]), cut.call(&["一二", "0", "6"])], [some("abc"), some("bc"), some(""), some(""), some(""), some("二"), some("一二")]);
+    for (from, len) in [("0", "4"), ("4", "0"), ("3", "1"), ("-1", "1"), ("0", "-1"), ("-1", "-1"), (max, "1"), ("1", max), (max, max), (min, "0"), ("0", min), (min, min), (max, min), ("2", max)] {
+        assert_eq!(cut.call(&["abc", from, len]), none, "{from} {len}");
+    }
+    for (from, len) in [("1", "2"), ("2", "1"), ("0", "1"), ("0", "2"), ("0", "4"), ("0", "5"), ("1", "5"), ("3", "1"), ("3", "2"), ("4", "2"), ("5", "1"), ("1", "0"), ("2", "0"), ("4", "0"), ("5", "0")] {
+        assert_eq!(cut.call(&["一二", from, len]), none, "{from} {len}");
+    }
+    // 两个字节的字符、四个字节的字符：每一个后半截都认得出来。
+    for (from, len) in [("1", "1"), ("0", "1"), ("1", "0"), ("2", "1"), ("2", "2"), ("2", "3"), ("3", "3"), ("4", "2"), ("5", "1"), ("3", "0"), ("4", "0"), ("5", "0")] {
+        assert_eq!(cut.call(&["é😀", from, len]), none, "{from} {len}");
+    }
+    assert_eq!([cut.call(&["é😀", "0", "2"]), cut.call(&["é😀", "2", "4"]), cut.call(&["é😀", "2", "0"]), cut.call(&["é😀", "6", "0"])], [some("é"), some("😀"), some(""), some("")]);
 }
 
 #[test]

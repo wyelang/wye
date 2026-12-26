@@ -1,4 +1,4 @@
-//! 嵌套到上限的程序，29 种写法。前端和几丁、解释器的栈测试共用。
+//! 嵌套到上限的程序，30 种写法。前端和几丁、解释器的栈测试共用。
 
 const PASS: &str = "Finding::pass()";
 
@@ -61,6 +61,9 @@ pub fn shape(name: &str, n: usize) -> String {
         ),
         // 下标里套下标：数组里只有一个 0，取出来的还是 0，可以接着当下标。预算那一层每一层都要核对不越界。
         "index" => format!("let a = [0]; let b = {}0{}; if b > 0 {{ }} {PASS}", "a[".repeat(n), "]".repeat(n)),
+        // 一层套一层地取文字的第一个字节，每一层都先看够不够长（`&&` 的右边靠左边）：每一层带一条说下标的理由，
+        // 找的一侧要一层层钻进去找，核对的一侧要带着越摞越高的关系一层层核对进去。
+        "byte" => format!("let a = \"a\"; let b = {}0{}; if b > 0 {{ }} {PASS}", "(if a.len() > 0 && a[0] == ".repeat(n), " { 1 } else { 0 })".repeat(n)),
         // 数组的成员是一个块，块里又造一个数组：每一层一个数组、一个变量。
         "array" => format!("let a = {}[1]{}; if a[0] > 0 {{ }} {PASS}", "[{ let a = ".repeat(n), "; a[0] }]".repeat(n)),
         // 一层套一层的循环，最里面一个数到 1 就不再加的计数器，加它的有两处（光看范围它可能到 2），用它的那个除法也在最里面：
@@ -86,7 +89,7 @@ pub fn shape(name: &str, n: usize) -> String {
     format!("check t() -> Finding {grants}budget steps 100_000{bytes} total {{ {body} }}")
 }
 
-pub const SHAPES: [&str; 29] = ["fix", "receipt", "counter", "index", "array", "rel", "fn", "generic", "contract", "lets", "paren", "block", "not", "chain", "sum", "type", "some", "gap", "tuple", "if", "ifelse", "match", "for", "letelse", "mixed", "call", "lines", "cond", "narrow"];
+pub const SHAPES: [&str; 30] = ["fix", "receipt", "counter", "byte", "index", "array", "rel", "fn", "generic", "contract", "lets", "paren", "block", "not", "chain", "sum", "type", "some", "gap", "tuple", "if", "ifelse", "match", "for", "letelse", "mixed", "call", "lines", "cond", "narrow"];
 
 /// 这种形状最深能写到几层（再深就被“太深了”拒掉）。
 pub fn deepest(name: &str) -> usize {

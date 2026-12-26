@@ -29,7 +29,7 @@ fn sample_policy() -> Policy {
 /// 每个样例最坏要多少步、读进多少字节。价目表或者算法一变，这张表就会对不上：
 /// 那时要回头看的是 `wye_core::cost` 和 README 4.3，不是把新数字抄进来了事。
 /// 01、07、10 这三个数是对着价目表用手算过的（算式在 `rules.rs` 里同样写法的测试旁边）；其余的是钉在这里防止悄悄变化。
-const WORST: [(&str, u64, u64); 19] = [
+const WORST: [(&str, u64, u64); 20] = [
     // 第 17 个用了数组：64K 的文件，加上数组的 224 字节（变量 parts 一份，collect 交出来的那个值一份，各 7 × 16）。
     ("01_file_exists.wye", 69, 0),
     ("02_file_contains.wye", 8_280, 256 << 10),
@@ -50,23 +50,27 @@ const WORST: [(&str, u64, u64); 19] = [
     ("17_system_account_shell.wye", 7_180_478, (64 << 10) + 224),
     ("18_password_hash_and_min_days.wye", 4_245_746, 32 << 10),
     ("19_root_login_written_twice.wye", 2_644_127, (64 << 10) + (8 << 10)),
+    // 第 20 个按字节看文字：256 行的数组和第 19 个一样大（两份，各 256 × 16）。
+    ("20_odd_account_names.wye", 682_075, (64 << 10) + (8 << 10)),
 ];
 
 #[test]
 fn every_example_has_a_worst_case_and_a_budget_that_covers_it() {
     let all = examples();
-    assert_eq!(all.len(), 19);
+    assert_eq!(all.len(), 20);
     let policy = sample_policy();
     for ((name, text), (want_name, steps, bytes)) in all.iter().zip(WORST) {
         assert_eq!(name, want_name);
         let (program, card, bounds) = check_source(text, Some(&policy)).unwrap_or_else(|d| panic!("{}", d.render(&Source::new(text), name)));
         assert_eq!((bounds.steps(), bounds.bytes()), (steps, bytes), "{name}");
         assert_eq!(measure(&program), Ok(Measured { steps, bytes }), "{name}");
-        // 只有两个样例要靠变量之间的关系：16 带着一条理由，19 带着三条理由和一条循环不变式。
+        // 只有三个样例要靠变量之间的关系：16 带着一条理由，19 带着三条理由和一条循环不变式，
+        // 20 带着一条（`name[i]` 不越界：i 比 `name.len()` 小）。
         // 别的一条都不带——原来算得出来的，现在照原样算。
         let carried = match &name[..3] {
             "16_" => (1, 0, false),
             "19_" => (3, 1, true),
+            "20_" => (1, 0, false),
             _ => (0, 0, false),
         };
         assert_eq!((program.proofs.len(), program.invariants.len(), program.moving), carried, "{name}");
@@ -77,7 +81,7 @@ fn every_example_has_a_worst_case_and_a_budget_that_covers_it() {
         match bounds.arrays() {
             0 => assert_eq!(bounds.budget_bytes(), (bytes > 0).then_some(bytes), "{name}"),
             arrays => {
-                assert!(matches!((arrays, name.as_str()), (224, "17_system_account_shell.wye") | (8192, "19_root_login_written_twice.wye")), "{name}: {arrays}");
+                assert!(matches!((arrays, name.as_str()), (224, "17_system_account_shell.wye") | (8192, "19_root_login_written_twice.wye" | "20_odd_account_names.wye")), "{name}: {arrays}");
                 assert_eq!(bounds.budget_bytes(), Some(bytes.next_multiple_of(1 << 10)), "{name}");
             }
         }

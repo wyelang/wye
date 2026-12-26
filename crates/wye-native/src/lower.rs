@@ -271,7 +271,7 @@ pub fn compile(p: &Program) -> R<Made> {
 
 /// 交出一个字、直接留在 Rax 里的那几个函数。
 fn tests(f: Func) -> bool {
-    matches!(f, Func::StrIsEmpty | Func::StrStartsWith | Func::StrEndsWith | Func::StrContains | Func::StrEqIgnoreCase | Func::ArrayLen)
+    matches!(f, Func::StrIsEmpty | Func::StrStartsWith | Func::StrEndsWith | Func::StrContains | Func::StrEqIgnoreCase | Func::ArrayLen | Func::StrLen)
 }
 
 fn is_text(ty: &Ty) -> bool {
@@ -645,10 +645,27 @@ impl Cx<'_> {
                 self.a.storei(to.word(0)?, items.len() as i32);
             }
             ExprKind::Index(id, index) => {
-                let array = self.local(*id)?;
-                let Some(Ty::Array(member, max)) = self.p.locals.get(*id as usize).map(|l| &l.ty) else { return odd() };
-                self.scalar(index)?;
-                self.member(array, words(member)?, *max, to)?;
+                let from = self.local(*id)?;
+                match self.p.locals.get(*id as usize).map(|l| &l.ty) {
+                    Some(Ty::Array(member, max)) => {
+                        self.scalar(index)?;
+                        self.member(from, words(member)?, *max, to)?;
+                    }
+                    // 文字的第几个字节。几丁核对过不会越界；这里照这段文字现在有多少字节再比一遍
+                    // （下标是负数的话，当成没有符号的数来比就是个极大的数，一样过不去）。
+                    Some(Ty::Str) => {
+                        if from.words != 2 {
+                            return odd();
+                        }
+                        self.scalar(index)?;
+                        self.a.alu_m(Alu::Cmp, Rax, from.word(1)?);
+                        self.a.jcc(Cc::Ae, self.broken);
+                        self.a.load(Rcx, from.word(0)?);
+                        self.a.loadb(Rax, at2(Rcx, Rax, 0));
+                        self.a.store(to.word(0)?, Rax);
+                    }
+                    _ => return odd(),
+                }
             }
             ExprKind::Tuple(items) => {
                 let mut skip = 0;
@@ -892,6 +909,11 @@ impl Cx<'_> {
                     }
                 }
             }
+            // 有多少字节：就是这段文字的第二个字。
+            Func::StrLen => {
+                let [t] = self.texts(args)?;
+                self.a.load(Rax, t.word(1)?);
+            }
             Func::ArrayLen => match args {
                 // 问数组有几个成员，不用把它抄一份。
                 [Expr { kind: ExprKind::Local(id), ty: Ty::Array(..), .. }] => {
@@ -982,6 +1004,58 @@ impl Cx<'_> {
                 self.a.load(Rcx, t.word(1)?);
                 self.a.alu(Alu::Sub, Rcx, Rax);
                 self.a.store(to.word(4)?, Rcx);
+                self.a.jmp(end);
+                self.a.bind(none);
+                self.a.storei(to.word(0)?, 0);
+                self.a.bind(end);
+            }
+            Func::StrSubstr => {
+                let [t, start, len] = args else { return odd() };
+                if !is_text(&t.ty) {
+                    return odd();
+                }
+                let text = self.temp(2)?;
+                self.value(t, text)?;
+                let from = self.temp(1)?;
+                self.scalar(start)?;
+                self.a.store(from.word(0)?, Rax);
+                self.scalar(len)?;
+                let (none, end) = (self.a.label(), self.a.label());
+                // Rcx 是从第几个字节起，Rax 是要几个字节：哪个是负数都没有。
+                self.a.load(Rcx, from.word(0)?);
+                self.a.alui(Alu::Cmp, Rcx, 0);
+                self.a.jcc(Cc::L, none);
+                self.a.alui(Alu::Cmp, Rax, 0);
+                self.a.jcc(Cc::L, none);
+                // 到第几个字节为止（Rdx）：加出来装不下、比文字长，都没有。
+                self.a.mov(R9, Rax);
+                self.a.alu(Alu::Add, Rax, Rcx);
+                self.a.jcc(Cc::O, none);
+                self.a.alu_m(Alu::Cmp, Rax, text.word(1)?);
+                self.a.jcc(Cc::A, none);
+                self.a.mov(Rdx, Rax);
+                // R8 指着这一截的开头，R9 是它有多少字节。两头都不能切在半个字符上：
+                // 那个位置上要是还有字节（不是文字的末尾），它不能是一个字符的后半截。这两个字节都在这段文字里，读得到。
+                self.a.load(R8, text.word(0)?);
+                self.a.alu(Alu::Add, R8, Rcx);
+                let (head, tail) = (self.a.label(), self.a.label());
+                self.a.alu_m(Alu::Cmp, Rcx, text.word(1)?);
+                self.a.jcc(Cc::E, head);
+                self.a.loadb(Rax, at(R8, 0));
+                self.a.alui(Alu::And, Rax, 0xC0);
+                self.a.alui(Alu::Cmp, Rax, 0x80);
+                self.a.jcc(Cc::E, none);
+                self.a.bind(head);
+                self.a.alu_m(Alu::Cmp, Rdx, text.word(1)?);
+                self.a.jcc(Cc::E, tail);
+                self.a.loadb(Rax, at2(R8, R9, 0));
+                self.a.alui(Alu::And, Rax, 0xC0);
+                self.a.alui(Alu::Cmp, Rax, 0x80);
+                self.a.jcc(Cc::E, none);
+                self.a.bind(tail);
+                self.a.storei(to.word(0)?, 1);
+                self.a.store(to.word(1)?, R8);
+                self.a.store(to.word(2)?, R9);
                 self.a.jmp(end);
                 self.a.bind(none);
                 self.a.storei(to.word(0)?, 0);

@@ -47,6 +47,20 @@ impl<'p> Text<'p> {
         Text { whole: self.whole.clone(), start: self.start + from, end: self.start + to }
     }
 
+    /// 第 `i` 个字节（从 0 数起）。没有这么多字节就是 `None`。
+    pub fn byte(&self, i: i64) -> Option<u8> {
+        self.as_str().as_bytes().get(usize::try_from(i).ok()?).copied()
+    }
+
+    /// 从第 `start` 个字节起的 `len` 个字节。越出去了、两头有一头切在半个字符上，都是 `None`：
+    /// 文字从头到尾都是合法的 UTF-8，按字节切不出半个字符来。
+    pub fn substr(&self, start: i64, len: i64) -> Option<Text<'p>> {
+        let (start, len) = (usize::try_from(start).ok()?, usize::try_from(len).ok()?);
+        let end = start.checked_add(len).filter(|end| *end <= self.len())?;
+        let s = self.as_str();
+        (s.is_char_boundary(start) && s.is_char_boundary(end)).then(|| self.cut(start, end))
+    }
+
     pub fn trim(&self) -> Text<'p> {
         let s = self.as_str();
         let rest = s.trim_start();
@@ -237,5 +251,35 @@ mod tests {
         }
         let inner = Text::literal("xx a b xx").cut(2, 7);
         assert_eq!((inner.as_str(), inner.trim().as_str(), inner.len()), (" a b ", "a b", 5));
+    }
+
+    /// 按字节看：第几个字节、从哪里起的几个字节。和标准库按字节切出来的一样；切不成的（越出去、切在半个字上）是 `None`，不是崩。
+    #[test]
+    fn bytes_agree_with_the_standard_library() {
+        for text in ["", "a", "abc", "一", "a一b", "é\u{301}", "\0\n", "🦀x"] {
+            // 从头看的一段，和从更长的文字里切出来的一段，都要对。
+            for t in [Text::read(text.into()), Text::read(format!("二{text}二").into()).cut(3, 3 + text.len())] {
+                assert_eq!(t.as_str(), text);
+                for i in -2..text.len() as i64 + 3 {
+                    assert_eq!(t.byte(i), usize::try_from(i).ok().and_then(|i| text.as_bytes().get(i)).copied(), "{text:?} {i}");
+                    for len in -2..text.len() as i64 + 3 {
+                        let want = match (usize::try_from(i), usize::try_from(len)) {
+                            (Ok(i), Ok(len)) => text.get(i..i + len),
+                            _ => None,
+                        };
+                        assert_eq!(t.substr(i, len).as_ref().map(Text::as_str), want, "{text:?} {i} {len}");
+                    }
+                }
+                for big in [i64::MAX, i64::MIN, i64::MAX - 1, 1 << 40] {
+                    assert_eq!((t.byte(big), t.substr(big, 1).is_none(), t.substr(0, big).is_none(), t.substr(big, big).is_none()), (None, true, true, true));
+                }
+            }
+        }
+        // 切出来的还是原来那段文字里的一截：再切、再取，位置是对着这一截数的。
+        let line = Text::literal("key=\"一 二\"");
+        let value = line.substr(4, 9).unwrap();
+        assert_eq!((value.as_str(), value.len(), value.byte(0), value.byte(8), value.byte(9)), ("\"一 二\"", 9, Some(b'"'), Some(b'"'), None));
+        assert_eq!(value.substr(1, 7).unwrap().as_str(), "一 二");
+        assert!(value.substr(2, 3).is_none() && value.substr(1, 2).is_none() && value.substr(1, 3).is_some());
     }
 }

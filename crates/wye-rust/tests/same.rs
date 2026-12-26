@@ -75,6 +75,10 @@ const WRITTEN: &[&str] = &[
     r#"fn clamp(n: Int, top: Int) -> Int { if n < 0 { return 0; } if n > top { return top; } n } fn word(line: Str, n: Int) -> Option<Str> { let mut at = 0; for w in line.split(" ") { if w.is_empty() { continue; } if at == clamp(n, 3) { return Some(w); } at += 1; } None } probe helpers(p: Str max 60) -> (Option<Str>, Option<Str>, Int) budget steps 1 total { (word(p, 0), word(p.trim(), 7), clamp(match p.parse_int() { Some(n) => n, None => -1 }, 9)) }"#,
     // 每一支都离开；最后没有值。
     r#"probe leaves(p: Str max 40) -> Bool budget steps 1 total { if p.is_empty() { return true; } else { match p.strip_prefix("no") { Some(_) => { return false; } None => { return p.contains("yes"); } } } }"#,
+    // 按字节看：长度、下标、切一段（切在一个字的中间、切过了头、从负数开始都是 None）；字节的字面量就是整数。
+    r#"probe bytes(p: Str max 40) -> ((Int, Int, Int), (Option<Str>, Option<Str>, Option<Str>, Option<Str>)) budget steps 1 total { let n = p.len(); let first = if n > 0 { p[0] } else { -1 }; let mut odd = 0; for i in 0..p.len() { if p[i] == b'.' || p[i] >= 0x80 || p[i] < b' ' { odd += 1; } } ((n, first, odd + b'\n' + b'\'' + b'\\' + b'\0'), (p.substr(1, 2), p.substr(n, 0), p.substr(-1, 1), p.substr(2, n))) }"#,
+    // 一边走一边记下位置，出了循环拿这个位置去切；去掉两头空白以后的那一段也能按字节看。
+    r#"probe cursor(p: Str max 40) -> (Int, Option<Str>, Option<Str>) budget steps 1 total { let t = p.trim(); let mut at = 0; for i in 0..t.len() { if t[i] == b'=' { at = i; break; } } let last = if t.len() > 0 { t[t.len() - 1] } else { 0 }; (at + last, t.substr(at, t.len() - at), t.substr(0, at)) }"#,
 ];
 
 /// 用了公理的探针。外面的那几个函数两边各有一份：解释器这边是 [`gen::outside`]，生成的 Rust 那边是 [`gen::OUTSIDE_RUST`]。

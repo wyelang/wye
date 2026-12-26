@@ -422,7 +422,7 @@ fn example(name: &str) -> Admitted {
     chitin::check(program).unwrap_or_else(|e| panic!("{e} {name}"))
 }
 
-/// 十八个样例，各在有问题和没问题的环境里跑一遍；要读文件的，再试一次读不到。
+/// 二十个样例，各在有问题和没问题的环境里跑一遍；要读文件的，再试一次读不到。
 #[test]
 fn the_examples_say_what_they_should() {
     let hit = |m| Ok(Finding::Hit(m));
@@ -567,6 +567,20 @@ fn the_examples_say_what_they_should() {
         ("19_root_login_written_twice", format!("{sshd} #PermitRootLogin yes\\nPermitRootLogin no\\nPermitRootLoginX yes\\n"), pass.clone()),
         ("19_root_login_written_twice", format!("{sshd} PermitRootLogin no\\nMatch User ops\\n  PermitRootLogin yes\\n"), pass.clone()),
         ("19_root_login_written_twice", "".into(), skipped("读不到文件")),
+        // 用户名里只有字母、数字和那几个符号：没有问题。机器账号结尾的 $、空的名字、没有冒号的行都不算。
+        ("20_odd_account_names", format!("{passwd} root:x:0:0::/:\\nbob_2:x:10:0::/:\\nhost-1.lan$:x:11:0::/:\\n"), pass.clone()),
+        ("20_odd_account_names", format!("{passwd} :x:0:0::/:\\nno colon here\\n\\n"), pass.clone()),
+        // 空格、制表符、不是 ASCII 的字（这里的 о 是西里尔字母，看起来和 root 一样）。
+        ("20_odd_account_names", format!("{passwd} root:x:0:0::/:\\nbad name:x:10:0::/:\\n"), hit("有用户名里带着空格、控制字符或者不是 ASCII 的字符")),
+        ("20_odd_account_names", format!("{passwd} root:x:0:0::/:\\nro\\tot:x:10:0::/:\\n"), hit("有用户名里带着空格、控制字符或者不是 ASCII 的字符")),
+        ("20_odd_account_names", format!("{passwd} root:x:0:0::/:\\nrоot:x:0:0::/:\\n"), hit("有用户名里带着空格、控制字符或者不是 ASCII 的字符")),
+        ("20_odd_account_names", format!("{passwd} root:x:0:0::/:\\nbob/../x:x:10:0::/:\\n"), hit("有用户名里带着空格、控制字符或者不是 ASCII 的字符")),
+        // 正好 32 个字节可以，33 个不行——先看的是长度，里面是什么还没看。
+        ("20_odd_account_names", format!("{passwd} {}:x:10:0::/:\\n", "a".repeat(32)), pass.clone()),
+        ("20_odd_account_names", format!("{passwd} {}:x:10:0::/:\\n", "a".repeat(33)), hit("有用户名超过 32 个字节")),
+        ("20_odd_account_names", format!("{passwd} {} x:x:10:0::/:\\n", "a".repeat(40)), hit("有用户名超过 32 个字节")),
+        ("20_odd_account_names", format!("{passwd} {}", "a:x:1:1::/:\\n".repeat(300)), skipped("/etc/passwd 超过 256 行，没有查")),
+        ("20_odd_account_names", "".into(), skipped("读不到 /etc/passwd")),
     ];
     for (name, facts, want) in &cases {
         let admitted = example(name);
@@ -576,7 +590,7 @@ fn the_examples_say_what_they_should() {
     }
     let mut covered: Vec<_> = cases.iter().map(|c| c.0).collect();
     covered.dedup();
-    assert_eq!(covered.len(), 19);
+    assert_eq!(covered.len(), 20);
 }
 
 /// `examples/modules/` 里的程序：函数是从同一个目录下的模块引入的。走的是完整的一条路，打成包、过几丁、再执行。
@@ -793,6 +807,98 @@ fn an_axiom_is_asked_and_not_believed_blindly() {
             true => assert_eq!(got, some(&host)),
             false => assert!(matches!(got, Err(Stop::Unavailable(why)) if why == "公理 `url_host` 交出来的值不守它的保证：里面的文字比它说的最长 255 字节还长")),
         }
+    }
+}
+
+/// 按字节看文字的两个探针样例（S22）说的是对的：`next_token` 把一行一个词一个词切下来，
+/// `quoted_line` 读懂带引号的值。这两件事按分隔符切都做不了。
+#[test]
+fn a_line_is_cut_into_tokens_byte_by_byte() {
+    let load = |name: &str| {
+        let text = std::fs::read_to_string(format!("{}/../../examples/probes/{name}.wye", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        chitin::check(wye_bounds::check_source(&text, None).unwrap().0).unwrap()
+    };
+    let probe = load("next_token");
+    assert_eq!(probe.steps(), 393_412);
+    // 把剩下的再交回去，直到没有词为止。
+    let tokens = |line: &str| {
+        let (mut rest, mut all) = (line.to_string(), Vec::new());
+        loop {
+            let (got, steps) = call(&probe, &[&rest]);
+            assert!(steps <= probe.steps(), "{line}");
+            match got {
+                Ok(Datum::Some(found)) => match *found {
+                    Datum::Tuple(parts) => match parts.as_slice() {
+                        [Datum::Int(kind), Datum::Str(word), Datum::Str(after)] => {
+                            // 每切一刀都往前走：这个词不是空的，剩下的是原文的结尾。
+                            assert!(!word.is_empty() && after.len() < rest.len() && rest.trim().ends_with(after.as_str()), "{line}");
+                            all.push((*kind, word.clone()));
+                            rest = after.clone();
+                        }
+                        other => panic!("{line}：{other:?}"),
+                    },
+                    other => panic!("{line}：{other:?}"),
+                },
+                Ok(Datum::None) => return (all, rest),
+                other => panic!("{line}：{other:?}"),
+            }
+        }
+    };
+    let cut = |line: &str| {
+        let (all, rest) = tokens(line);
+        (all.iter().map(|(kind, word)| format!("{kind}:{word}")).collect::<Vec<_>>().join(" "), rest)
+    };
+    let all = |line: &str| {
+        let (said, rest) = cut(line);
+        assert!(rest.trim().is_empty(), "{line}：剩下 {rest:?}");
+        said
+    };
+    assert_eq!(all("PermitRootLogin no"), "1:PermitRootLogin 1:no");
+    assert_eq!(all("  port=8080;  "), "1:port 4:= 2:8080 4:;");
+    assert_eq!(all("a=1"), "1:a 4:= 2:1");
+    assert_eq!(all("_x9 9x_"), "1:_x9 2:9 1:x_");
+    assert_eq!(all("let s = \"a b=c\";"), "1:let 1:s 4:= 3:\"a b=c\" 4:;");
+    assert_eq!(all(r#"say "he said \"hi\"" twice"#), r#"1:say 3:"he said \"hi\"" 1:twice"#);
+    assert_eq!(all(r#""\\" x"#), r#"3:"\\" 1:x"#);
+    assert_eq!(all("x\t+=\t-1"), "1:x 4:+ 4:= 4:- 2:1");
+    assert_eq!(all(""), "");
+    assert_eq!(all(" \t "), "");
+    assert_eq!(all("0"), "2:0");
+    assert_eq!(all("\"\""), "3:\"\"");
+    // 名字后面紧跟着不是 ASCII 的字：名字切得下来，后面那个字不是词，停在那里。
+    assert_eq!(cut("abc一 d"), ("1:abc".to_string(), "一 d".to_string()));
+    assert_eq!(cut("名字"), (String::new(), "名字".to_string()));
+    // 引号里面可以有不是 ASCII 的字：合上的引号后面切一刀，正好在两个字之间。
+    assert_eq!(cut("\"一二\"三"), ("3:\"一二\"".to_string(), "三".to_string()));
+    // 引号没有合上、合上的那个是被反斜杠带着的：没有词。
+    assert_eq!(cut("a \"bc"), ("1:a".to_string(), " \"bc".to_string()));
+    assert_eq!(cut(r#""abc\""#), (String::new(), r#""abc\""#.to_string()));
+    // 最长的一行，一个字母后面全是数字（每个字节都要把「是不是字母」「是不是数字」问到底）：循环转满，也不超过算出来的上界。
+    let (said, steps) = call(&probe, &[&format!("a{}", "9".repeat(4095))]);
+    println!("最长的一个名字花了 {steps} 步，上界 {}", probe.steps());
+    assert!(matches!(said, Ok(Datum::Some(_))) && steps <= probe.steps() && steps * 4 > probe.steps(), "{steps}");
+    assert_eq!(call(&probe, &[&"a".repeat(4097)]), (Err(Stop::InputTooLong), 0));
+
+    let probe = load("quoted_line");
+    assert_eq!(probe.steps(), 225_530);
+    let pair = |name: &str, value: &str| Ok(Datum::Some(Box::new(Datum::Tuple(vec![Datum::Str(name.into()), Datum::Str(value.into())]))));
+    for (line, want) in [
+        ("NAME=\"Ubuntu\"", pair("NAME", "Ubuntu")),
+        ("PRETTY_NAME=\"Ubuntu 22.04.4 LTS\"", pair("PRETTY_NAME", "Ubuntu 22.04.4 LTS")),
+        ("  ID = ubuntu  ", pair("ID", "ubuntu")),
+        ("OPTS=\"-a=1 -b=\\\"x y\\\"\"", pair("OPTS", "-a=1 -b=\\\"x y\\\"")),
+        ("EMPTY=\"\"", pair("EMPTY", "")),
+        ("EMPTY=", pair("EMPTY", "")),
+        ("名字=\"值\"", pair("名字", "值")),
+        ("A=\"b\" c", Ok(Datum::None)),
+        ("A=\"b", Ok(Datum::None)),
+        ("A=\"b\\\"", Ok(Datum::None)),
+        ("A=\"", Ok(Datum::None)),
+        ("no equals sign", Ok(Datum::None)),
+        ("", Ok(Datum::None)),
+    ] {
+        let (got, steps) = call(&probe, &[line]);
+        assert!(got == want && steps <= probe.steps(), "{line}：{got:?}（{steps} 步）");
     }
 }
 

@@ -1,0 +1,41 @@
+// 读懂 `名字="值"` 这样的一行（/etc/os-release、/etc/default/ 下面的文件）：给出（名字，值）。
+// 值可以用双引号括起来，里面可以有空格、等号，还可以有用反斜杠带着的双引号——
+// 按分隔符切做不了这件事，要一个字节一个字节看。没有等号、引号没有合上、合上以后还有别的东西的行是 None。
+probe quoted_line(line: Str max 4K) -> Option<(Str, Str)>
+    budget steps 226_000
+    total
+{
+    let Some((name, rest)) = line.trim().split_once("=") else {
+        return None;
+    };
+    let name = name.trim();
+    let value = rest.trim();
+    // 不是引号开头的：整段就是值。
+    if value.len() < 1 || value[0] != b'"' {
+        return Some((name, value));
+    }
+    // 找合上的那个引号。反斜杠后面的那个字节不管是什么都跳过去。
+    let mut skip = false;
+    for i in 1..value.len() {
+        if skip {
+            skip = false;
+            continue;
+        }
+        let c = value[i];
+        if c == b'\\' {
+            skip = true;
+            continue;
+        }
+        if c == b'"' {
+            let Some(inside) = value.substr(1, i - 1) else {
+                return None;
+            };
+            // 引号合上以后不能再有东西。
+            if i + 1 != value.len() {
+                return None;
+            }
+            return Some((name, inside));
+        }
+    }
+    None
+}

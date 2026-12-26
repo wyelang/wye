@@ -471,6 +471,13 @@ mod tests {
             c(|a| a.loadb(Rax, at(R8, 0)), &[0x49, 0x0F, 0xB6, 0x80, 0, 0, 0, 0], "movzx rax,BYTE PTR [r8+0x0]"),
             c(|a| a.loadb(Rax, at2(R8, R9, 0)), &[0x4B, 0x0F, 0xB6, 0x84, 0x08, 0, 0, 0, 0], "movzx rax,BYTE PTR [r8+r9*1+0x0]"),
             c(|a| a.load(R9, at(Rbp, 16)), &[0x4C, 0x8B, 0x8D, 16, 0, 0, 0], "mov r9,QWORD PTR [rbp+0x10]"),
+            // 按字节看文字用到的那几种。
+            c(|a| a.loadb(Rax, at2(Rcx, Rax, 0)), &[0x48, 0x0F, 0xB6, 0x84, 0x01, 0, 0, 0, 0], "movzx rax,BYTE PTR [rcx+rax*1+0x0]"),
+            c(|a| a.alu_m(Alu::Cmp, Rcx, at(Rbp, 8)), &[0x48, 0x3B, 0x8D, 8, 0, 0, 0], "cmp rcx,QWORD PTR [rbp+0x8]"),
+            c(|a| a.store(at(Rbp, 8), R8), &[0x4C, 0x89, 0x85, 8, 0, 0, 0], "mov QWORD PTR [rbp+0x8],r8"),
+            c(|a| a.mov(R9, Rax), &[0x49, 0x89, 0xC1], "mov r9,rax"),
+            c(|a| a.alu(Alu::Add, R8, Rcx), &[0x49, 0x01, 0xC8], "add r8,rcx"),
+            c(|a| a.load(R8, at(Rbp, 16)), &[0x4C, 0x8B, 0x85, 16, 0, 0, 0], "mov r8,QWORD PTR [rbp+0x10]"),
         ]
     }
 

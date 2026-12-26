@@ -1,0 +1,7 @@
+// 期望 4:15 Int
+check t() -> Finding total {
+    let s = "abc";
+    let c = s["a"];
+    if c > 0 { }
+    Finding::pass()
+}

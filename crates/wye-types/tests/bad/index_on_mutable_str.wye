@@ -1,0 +1,8 @@
+// 期望 5:13 `s` 是可变的变量，里面的文字不能按下标取
+check t() -> Finding total {
+    let mut s = "abc";
+    s = "b";
+    let c = s[0];
+    if c > 0 { }
+    Finding::pass()
+}

@@ -1,4 +1,4 @@
-// 期望 4:13 下标只能用在数组上，这里是 Int
+// 期望 4:13 下标只能用在数组和文字上，这里是 Int
 check t() -> Finding total {
     let n = 5;
     let x = n[0];

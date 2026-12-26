@@ -27,6 +27,15 @@ pub const VERSION_WITHOUT_RECEIPTS: u32 = 5;
 /// 8 是这样的修复：版本 6 的样子，同样多一张不变式表。
 pub const VERSION_WITH_MOVING: u32 = 7;
 pub const VERSION_WITH_MOVING_ACTS: u32 = 8;
+/// 9 是带特性位的检查，10 是带特性位的修复（S22）：版本号后面跟一个字节，每一位说程序用了哪一样新东西；
+/// 表的样子同版本 7 / 8（不变式表只在 [`FLAG_MOVING`] 那一位是 1 的时候有）。以后加东西加位，不再加版本。
+/// 现在只有按字节看文字的程序（[`Program::uses_bytes`]）写成这两个版本；没用到的照旧是原来的版本，一个字节不差。
+pub const VERSION_WITH_FLAGS: u32 = 9;
+pub const VERSION_WITH_FLAGS_ACTS: u32 = 10;
+/// 特性位：关系里算上了可变变量（[`Program::moving`]）。
+pub const FLAG_MOVING: u8 = 1;
+/// 特性位：按字节看文字（[`Program::uses_bytes`]）。
+pub const FLAG_BYTES: u8 = 2;
 
 pub type LocalId = u32;
 
@@ -230,7 +239,28 @@ impl Program {
         found
     }
 
+    /// 程序有没有按字节看文字（S22）：对一个 `Str` 变量取下标，或者调用了 `Str.len`、`Str.substr`。
+    pub fn uses_bytes(&self) -> bool {
+        let mut found = false;
+        crate::walk::exprs(self, &mut |e| {
+            found |= match &e.kind {
+                ExprKind::Call(f, _) => f.bytes(),
+                ExprKind::Index(id, _) => self.locals.get(*id as usize).is_some_and(|l| l.ty == Ty::Str),
+                _ => false,
+            }
+        });
+        found
+    }
+
+    /// 带特性位的版本（9、10）里，版本号后面的那个字节。
+    pub fn flags(&self) -> u8 {
+        (if self.moving { FLAG_MOVING } else { 0 }) | (if self.uses_bytes() { FLAG_BYTES } else { 0 })
+    }
+
     pub fn version(&self) -> u32 {
+        if self.uses_bytes() {
+            return if self.is_fix() { VERSION_WITH_FLAGS_ACTS } else { VERSION_WITH_FLAGS };
+        }
         if self.moving {
             return if self.is_fix() { VERSION_WITH_MOVING_ACTS } else { VERSION_WITH_MOVING };
         }

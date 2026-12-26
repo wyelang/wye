@@ -78,7 +78,7 @@ impl Lin {
     }
 }
 
-/// 这个表达式写成一次式子。只认数字、`Int` 变量、数组变量的 `.len()`、取负、加、减、乘一个数字；别的都是 `None`。
+/// 这个表达式写成一次式子。只认数字、`Int` 变量、数组变量和不可变的文字变量的 `.len()`、取负、加、减、乘一个数字；别的都是 `None`。
 /// 可变的变量只在程序写明关系里算上它们的时候才认。
 /// 只看式子的样子，不看变量现在的范围：同一个式子，走到哪里读出来都一样。
 pub(crate) fn lin(program: &Program, e: &Expr) -> Option<Lin> {
@@ -91,6 +91,11 @@ pub(crate) fn lin(program: &Program, e: &Expr) -> Option<Lin> {
         // 数组造出来就不变，放它的变量也不可变：它的长度和一个不可变的整数一样，走到哪里都是同一个数。
         ExprKind::Call(Func::ArrayLen, args) => match args.as_slice() {
             [Expr { kind: ExprKind::Local(id), .. }] => program.locals.get(*id as usize).filter(|l| !l.mutable && matches!(l.ty, Ty::Array(..))).map(|_| Lin::var(*id)),
+            _ => None,
+        },
+        // 文字也一样：不可变的变量里的那段文字，有多少字节走到哪里都是同一个数。可变的变量不算。
+        ExprKind::Call(Func::StrLen, args) => match args.as_slice() {
+            [Expr { kind: ExprKind::Local(id), .. }] => program.locals.get(*id as usize).filter(|l| !l.mutable && l.ty == Ty::Str).map(|_| Lin::var(*id)),
             _ => None,
         },
         ExprKind::Unary(UnOp::Neg, inner) => lin(program, inner)?.times(-1),
@@ -384,9 +389,9 @@ impl Notes {
             if inv.node as usize >= ids.len() {
                 return Err("有一条不变式挂的地方不在程序里");
             }
-            // 各项按变量排、不重复、系数不是 0；说的只能是整数变量，或者放数组的变量（它的长度）。
+            // 各项按变量排、不重复、系数不是 0；说的只能是整数变量，或者放数组、放文字的不可变变量（它的长度）。
             let sorted = inv.terms.windows(2).all(|w| w[0].0 < w[1].0);
-            let numbers = inv.terms.iter().all(|(id, c)| *c != 0 && program.locals.get(*id as usize).is_some_and(|l| l.ty == Ty::Int || (!l.mutable && matches!(l.ty, Ty::Array(..)))));
+            let numbers = inv.terms.iter().all(|(id, c)| *c != 0 && program.locals.get(*id as usize).is_some_and(|l| l.ty == Ty::Int || (!l.mutable && matches!(l.ty, Ty::Array(..) | Ty::Str))));
             if inv.terms.is_empty() || inv.terms.len() > MAX_TERMS || !sorted || !numbers {
                 return Err("有一条不变式写得不成样子");
             }

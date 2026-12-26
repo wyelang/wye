@@ -1,0 +1,6 @@
+// 期望 4:8 if 的条件要的是 Bool，这里是 Int
+check t() -> Finding total {
+    let s = "abc";
+    if s[0] { }
+    Finding::pass()
+}

@@ -977,7 +977,16 @@ fn damaging_an_invariant_is_refused() {
     // 写得不成样子。
     refused("各项没有排好", &|q| q.invariants[0].terms.swap(0, 1), "写得不成样子");
     refused("系数是 0", &|q| q.invariants[0].terms[0].1 = 0, "写得不成样子");
-    refused("说的不是整数变量", &|q| q.invariants[0].terms[0].0 = 0, "写得不成样子");
+    // 变量 0 是读进来的文字：不可变的文字变量在式子里代表它有多少字节（S22），所以这一条写得成样子，只是不成立。
+    refused("说的是文字的长度", &|q| q.invariants[0].terms[0].0 = 0, "进循环的时候不一定成立");
+    // 别的变量不行。这个程序多一个 Bool 变量 `many`（变量依次是 text、n、many、count、i），不变式改成说它。
+    let other = reading("let Some(n) = text.trim().parse_int() else { return Finding::skipped(\"不是数字\"); }; if n < 0 || n > 100 { return Finding::skipped(\"不合适\"); } let many = n > 50; let mut count = 0; for i in 0..n { if i > 3 && many { count += 1; } } if 100 / (n - count + 1) > 5 { return Finding::hit(\"多\"); }");
+    assert_eq!(other.invariants.iter().map(|v| v.terms.clone()).collect::<Vec<_>>(), [vec![(3, 1), (4, -1)]]);
+    assert!(check(other.clone()).is_ok());
+    let mut about_a_bool = other;
+    about_a_bool.invariants[0].terms[0].0 = 2;
+    let refusal = check(about_a_bool).expect_err("说的不是整数变量");
+    assert!(refusal.layer == Layer::Bounds && refusal.msg.contains("写得不成样子"), "{refusal}");
     refused("说的变量不在程序里", &|q| q.invariants[0].terms[1].0 = 99, "写得不成样子");
     refused("一项都没有", &|q| q.invariants[0].terms.clear(), "写得不成样子");
     refused("重复的", &|q| q.invariants.push(q.invariants[0].clone()), "没有按先后排，或者有重复的");
@@ -1282,6 +1291,219 @@ fn damaging_an_array_is_refused() {
     let given = args[0].clone();
     args[0] = Expr { ty: one, at: given.at, kind: ExprKind::Array(vec![given]) };
     assert_eq!(check(q).expect_err("参数是数组").layer, Layer::Types);
+}
+
+/// 按字节看文字：下标、问长度、切一段、说下标的理由、特性位，改动任何一处都拒。
+#[test]
+fn damaging_a_look_at_bytes_is_refused() {
+    let text = "check t() -> Finding reads \"/etc/x\" budget steps 236, bytes 1K total { let Ok(text) = fs::read(\"/etc/x\", max: 1K) else { return Finding::skipped(\"读不了\"); }; let name = text.trim(); if name.len() > 8 { return Finding::hit(\"长\"); } for i in 0..name.len() { if name[i] == b'/' { return Finding::hit(\"有\"); } } let Some(head) = name.substr(0, 4) else { return Finding::pass(); }; if head == \"root\" { return Finding::hit(\"是\"); } Finding::pass() }";
+    let p = wye_bounds::check_source(text, None).unwrap().0;
+    // 预算是对着价目表手算的，一点不宽（算法见 wye-bounds/tests/rules.rs 里按字节看文字那几条）：
+    //   读文件 74 步、1024 字节；let name 4 步，trim 扫 1024 字节；if 长度 10 步（len 不扫）；
+    //   for 的头 4 步，判断过以后最多 8 圈，每圈 11 步（下标 1 步，不扫）；let … else 10 步（substr 不扫）；
+    //   比 head 9 步，扫 4 + 4 字节（切出来的最长 4 字节，不是 name 的 8 字节）；结论 1 步。
+    //   (74 + 4 + 10 + 4 + 8 × 11 + 10 + 9 + 1) × 64 + (63 + 1024) + (63 + 1024) + (63 + 8) = 15,045 粒，236 步。
+    let ok = check(p.clone()).unwrap();
+    assert_eq!((ok.steps(), ok.bytes()), (236, 1024));
+    // `name[i]` 靠一条理由（i 比长度小）。
+    assert_eq!(p.proofs.iter().map(|q| q.what).collect::<Vec<_>>(), [What::Index]);
+    // 按字节看文字的是版本 9 的包，版本号后面是特性位；标成前面的版本（连特性位一起去掉也一样）读不通。
+    let package = pack::encode(&p).unwrap();
+    assert!(package.starts_with(b"WYE\0\x09\x02"));
+    assert_eq!(admit(&package).unwrap().steps(), 236);
+    for version in 0..9 {
+        let mut old = package.clone();
+        old[4] = version;
+        assert!(admit(&old).is_err(), "{version}");
+        old.remove(5);
+        assert!(admit(&old).is_err(), "{version}");
+        // 版本 7、8 后面还有一张不变式表：补上空的也不行。
+        old.push(0);
+        assert!(admit(&old).is_err(), "{version}");
+    }
+    for flags in [0, 1, 4, 6, 0x42, 0x82, 0xff] {
+        let mut odd = package.clone();
+        odd[5] = flags;
+        assert!(admit(&odd).is_err(), "{flags}");
+    }
+    // 两位都是 1：最后要多一张不变式表，没有就是缺字节。补一张空的，是另一个程序（关系里算上可变的变量）——
+    // 这里没有可变的整数，算不算都一样，照样放行、一步不差。和版本 4 的程序写成版本 7 是一回事。
+    let mut both = package.clone();
+    both[5] = 3;
+    assert!(admit(&both).is_err());
+    both.push(0);
+    let moved = admit(&both).unwrap();
+    assert!(moved.program().moving && moved.steps() == 236);
+
+    let refused = |what: &str, layer: Layer, why: &str, edit: &dyn Fn(&mut Program)| {
+        let mut q = p.clone();
+        edit(&mut q);
+        let refusal = check(q).expect_err(what);
+        assert!(refusal.layer == layer && refusal.msg.contains(why), "{what}: {refusal}");
+    };
+    // 理由。
+    refused("拿掉理由", Layer::Bounds, "下标可能超出文字的长度", &|q| q.proofs.clear());
+    refused("理由不用任何关系", Layer::Bounds, "", &|q| q.proofs[0].terms.clear());
+    refused("说成是上界", Layer::Bounds, "", &|q| q.proofs[0].what = What::Upper);
+    refused("挪到后一个表达式上", Layer::Bounds, "", &|q| q.proofs[0].node += 1);
+    refused("挪到前一个表达式上", Layer::Bounds, "", &|q| q.proofs[0].node -= 1);
+    refused("式子的乘数是 0", Layer::Bounds, "乘数是 0", &|q| q.proofs[0].mu = 0);
+    refused("同一条理由带两遍", Layer::Bounds, "", &|q| q.proofs.push(q.proofs[0].clone()));
+    // 预算：少一步不行。
+    refused("步数少一步", Layer::Bounds, "", &|q| q.contract.steps.as_mut().unwrap().value = 235);
+    // 变量：被取下标的文字不能是可变的——它在理由里代表自己的长度。
+    let local = |name: &str| p.locals.iter().position(|l| l.name == name).unwrap();
+    let (whole, name, head, i) = (local("text"), local("name"), local("head"), local("i"));
+    refused("文字放进可变的变量", Layer::Types, "下标用在了可变的文字变量上", &|q| q.locals[name].mutable = true);
+    for other in [Ty::Int, Ty::Bool, Ty::option(Ty::Str), Ty::seq(Ty::Str), Ty::array(Ty::Int, 8), Ty::array(Ty::Str, 8)] {
+        refused("变量的类型换一个", Layer::Types, "", &|q| q.locals[name].ty = other.clone());
+    }
+
+    // 程序里的每一处。
+    let each = |what: &str, layer: Layer, why: &str, change: &dyn Fn(&mut Expr) -> bool| {
+        let all = each_change(&p, &|part| match part {
+            Part::Expr(e) => change(e),
+            _ => false,
+        });
+        assert!(!all.is_empty(), "{what}");
+        for q in all {
+            let refusal = check(q).expect_err(what);
+            assert!(refusal.layer == layer && refusal.msg.contains(why), "{what}: {refusal}");
+        }
+    };
+    let (whole, name, head, i) = (whole as u32, name as u32, head as u32, i as u32);
+    let set = |e: &mut Expr, n: i64| match &mut e.kind {
+        ExprKind::Index(_, index) => {
+            index.kind = ExprKind::Int(n);
+            true
+        }
+        _ => false,
+    };
+    // 写死的下标：循环里只知道 i 比长度小、i 不是负数——长度至少是 1，再多就说不上了。
+    each("下标写成 1", Layer::Bounds, "下标可能超出文字的长度", &|e| set(e, 1));
+    each("下标写成 8", Layer::Bounds, "下标可能超出文字的长度", &|e| set(e, 8));
+    each("下标是负数", Layer::Bounds, "下标可能是负数", &|e| set(e, -1));
+    each("下标多一", Layer::Bounds, "下标可能超出文字的长度", &|e| match &mut e.kind {
+        ExprKind::Index(_, index) => {
+            let at = index.at;
+            let int = |kind| Box::new(Expr { ty: Ty::Int, kind, at });
+            index.kind = ExprKind::Binary(wye_core::ir::BinOp::Add, int(ExprKind::Local(i)), int(ExprKind::Int(1)));
+            true
+        }
+        _ => false,
+    });
+    // 取另一段文字的下标：i 比 name 的长度小，不说明它比别的文字的长度小。
+    each("取整个文件的下标", Layer::Bounds, "", &|e| match &mut e.kind {
+        ExprKind::Index(id, _) => {
+            *id = whole;
+            true
+        }
+        _ => false,
+    });
+    for other in [i, u32::MAX] {
+        each("取不是文字的东西的下标", Layer::Types, "", &|e| match &mut e.kind {
+            ExprKind::Index(id, _) => {
+                *id = other;
+                true
+            }
+            _ => false,
+        });
+    }
+    each("下标不是数", Layer::Types, "", &|e| match &mut e.kind {
+        ExprKind::Index(_, index) => {
+            **index = Expr { ty: Ty::Bool, kind: ExprKind::Bool(true), at: index.at };
+            true
+        }
+        _ => false,
+    });
+    each("取出来的说成是文字", Layer::Types, "", &|e| match &e.kind {
+        ExprKind::Index(..) => {
+            e.ty = Ty::Str;
+            true
+        }
+        _ => false,
+    });
+    // 问长度、切一段。
+    each("问长度的换成数组的那一个", Layer::Types, "", &|e| match &mut e.kind {
+        ExprKind::Call(f @ Func::StrLen, _) => {
+            *f = Func::ArrayLen;
+            true
+        }
+        _ => false,
+    });
+    each("长度说成是文字", Layer::Types, "", &|e| match &e.kind {
+        ExprKind::Call(Func::StrLen, _) => {
+            e.ty = Ty::Str;
+            true
+        }
+        _ => false,
+    });
+    each("问一个数的长度", Layer::Types, "", &|e| match &mut e.kind {
+        ExprKind::Call(Func::StrLen, args) => {
+            args[0] = Expr { ty: Ty::Int, kind: ExprKind::Local(i), at: args[0].at };
+            true
+        }
+        _ => false,
+    });
+    for drop in [0, 1, 2] {
+        each("切一段少一个参数", Layer::Types, "", &|e| match &mut e.kind {
+            ExprKind::Call(Func::StrSubstr, args) => {
+                args.remove(drop);
+                true
+            }
+            _ => false,
+        });
+    }
+    for at in [1, 2] {
+        each("切一段的参数不是数", Layer::Types, "", &|e| match &mut e.kind {
+            ExprKind::Call(Func::StrSubstr, args) => {
+                args[at] = Expr { ty: Ty::Str, kind: ExprKind::Local(head), at: args[at].at };
+                true
+            }
+            _ => false,
+        });
+    }
+    each("切出来的直接当文字", Layer::Types, "", &|e| match &e.kind {
+        ExprKind::Call(Func::StrSubstr, _) => {
+            e.ty = Ty::Str;
+            true
+        }
+        _ => false,
+    });
+    // 判断放宽一个字节：循环多转一圈，步数不够了。
+    each("长度的判断放宽", Layer::Bounds, "", &|e| match &mut e.kind {
+        ExprKind::Int(8) => {
+            e.kind = ExprKind::Int(9);
+            true
+        }
+        _ => false,
+    });
+    // 下标写成 0 是另一个守规矩的程序（进了循环，文字就不是空的；原来那条理由加上“i 不是负数”正好说明这件事）：照样放行，一步不差。
+    let zero = each_change(&p, &|part| match part {
+        Part::Expr(e) => set(e, 0),
+        _ => false,
+    });
+    assert_eq!(zero.len(), 1);
+    assert_eq!(check(zero.into_iter().next().unwrap()).unwrap().steps(), 236);
+    // 切得短一点也是守规矩的程序：照样放行。后面那次比较少扫一个字节，不到一步，步数凑巧一样。
+    // 切得和 name 一样长、更长：要的字节数不比 name 短，切出来的就当成 name 的一部分，和 trim 一样记在整个文件名下——
+    // 比一次按 1024 字节收：(200 × 64 + 1087 + 1087 + 63 + 1024 + 4) 粒是 252 步，预算不够。
+    for (len, steps) in [(3, Some(236)), (7, Some(236)), (8, None), (9, None)] {
+        let other = each_change(&p, &|part| match part {
+            Part::Expr(Expr { kind: ExprKind::Call(Func::StrSubstr, args), .. }) => {
+                args[2].kind = ExprKind::Int(len);
+                true
+            }
+            _ => false,
+        });
+        assert_eq!(other.len(), 1);
+        match (check(other.into_iter().next().unwrap()), steps) {
+            (Ok(admitted), Some(steps)) => assert_eq!(admitted.steps(), steps, "{len}"),
+            (Err(refusal), None) => assert!(refusal.layer == Layer::Bounds && refusal.msg == "最坏要 252 步，契约只给了 236 步", "{len}: {refusal}"),
+            (got, _) => panic!("{len}: {got:?}"),
+        }
+    }
+    let _ = name;
 }
 
 /// 契约里写的关系也是程序的一部分：写得不成样子的在类型那一层拒，守不住的在预算那一层拒。

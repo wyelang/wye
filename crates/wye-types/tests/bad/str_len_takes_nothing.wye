@@ -1,6 +1,6 @@
-// 期望 4:13 文字不能按下标取
+// 期望 4:14 `.len()` 用不着这个参数
 check t() -> Finding total {
     let s = "abc";
-    let c = s[0];
+    if s.len(1) > 0 { }
     Finding::pass()
 }
