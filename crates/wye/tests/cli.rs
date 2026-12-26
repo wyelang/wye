@@ -241,11 +241,10 @@ fn a_probe_becomes_rust_and_never_a_package() {
 fn a_probe_becomes_machine_code_without_going_through_rust() {
     let made = scratch("made.o", b"");
     std::fs::remove_file(&made).unwrap();
-    // 检查、修复、用了公理的探针、没过检查的：都不出，什么都不写。
+    // 检查、修复、没过检查的：都不出，什么都不写。
     for (file, says) in [
         ("examples/07_ssh_password_login.wye", "是一项检查，不是探针"),
         ("examples/fixes/crontab_world_writable.wye", "是一项修复，不是探针"),
-        ("examples/probes/allow_line.wye", "用了公理 `host_bits`：直接出机器码的后端这一版还不收用了公理的探针"),
         ("crates/wye-perms/tests/bad/probe_reads_undeclared.wye", "探针里不能调用"),
     ] {
         let (code, _, err) = wye(&["native", file, "-o", &made]);
@@ -274,6 +273,24 @@ fn a_probe_becomes_machine_code_without_going_through_rust() {
     let file = std::fs::read(&made).unwrap();
     let holds = |name: &[u8]| file.windows(name.len()).any(|w| w == name);
     assert!(file.starts_with(b"\x7fELF\x02\x01\x01") && file[16..20] == [1, 0, 62, 0] && holds(b"\0wye_passwd_line\0wye_fstab_line\0"), "{:?}", &file[..20]);
+    // 没有用公理的：文件里没有“要别人填的地方”那张表。
+    assert!(!holds(b".rela") && !out.contains("要外面给的函数"), "{out}");
+    // 用了公理的探针：多印一段“要外面给的函数”，怎么摆也印出来；文件里有它的名字和那张表。出不了自己能跑的程序。
+    let allow = "examples/probes/allow_line.wye";
+    let (code, out, err) = wye(&["native", allow, "-o", &made, "--layout"]);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    assert!(
+        out.ends_with(
+            "    要外面给的函数 wye_axiom_host_bits(args, out)：给它 2 个字，它交 1 个字；它用的栈不算在上面\n      args 指着的：\n        第 0 个字：第 0 个参数的地址\n        第 1 个字：第 0 个参数的字节数\n      out 指着的：\n        第 0 个字：结果（整数）\n"
+        ),
+        "{out}"
+    );
+    let file = std::fs::read(&made).unwrap();
+    let holds = |name: &[u8]| file.windows(name.len()).any(|w| w == name);
+    assert!(holds(b"\0wye_allow_line\0wye_axiom_host_bits\0") && holds(b"\0.rela.text\0"));
+    std::fs::remove_file(&made).unwrap();
+    let (code, _, err) = wye(&["native", allow, "--exe", "-o", &made]);
+    assert!(code == 1 && err.contains("用了公理 `host_bits`") && err.contains("不带 --exe") && !Path::new(&made).exists(), "{err}");
     // 不加 --layout 就不印怎么摆。
     let (code, out, _) = wye(&["native", passwd, "-o", &made]);
     assert!(code == 0 && out.lines().count() == 3 && !out.contains("第 0 个字"), "{out}");

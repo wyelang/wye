@@ -48,6 +48,8 @@ pub fn at2(base: Reg, index: Reg, disp: i32) -> Mem {
 pub enum Alu {
     Add = 0x00,
     Or = 0x08,
+    /// 加，再加上上一次加法进上来的那一位：两个字拼成的大数，高的那个字这样加。
+    Adc = 0x10,
     And = 0x20,
     Sub = 0x28,
     Xor = 0x30,
@@ -85,6 +87,8 @@ pub struct Asm {
     labels: Vec<Option<usize>>,
     /// 这个位置上的四个字节要填“到那个记号有多远”（从这四个字节的后面算起）。
     fixups: Vec<(usize, Label)>,
+    /// 这个位置上的四个字节要填“到外面的第几个函数有多远”。外面的函数在哪里这里不知道：留着零，交给接这段机器码的一方去填。
+    pub outside: Vec<(usize, usize)>,
 }
 
 impl Asm {
@@ -239,6 +243,11 @@ impl Asm {
         self.code.extend_from_slice(&[0xF3, 0x48, 0xA5]);
     }
 
+    /// 把 Rax 往 Rdi 指的地方写 Rcx 遍，每遍 8 字节，从低到高。
+    pub fn rep_stosq(&mut self) {
+        self.code.extend_from_slice(&[0xF3, 0x48, 0xAB]);
+    }
+
     pub fn push(&mut self, r: Reg) {
         if r.n() >= 8 {
             self.code.push(0x41);
@@ -296,6 +305,11 @@ impl Asm {
         self.op_reg(true, &[0x0F, 0xAF], dst.n(), src.n());
     }
 
+    /// 有符号地把 Rax 乘上 `r`，结果两个字都留着：低的在 Rax，高的在 Rdx。装得下，不会溢出。
+    pub fn imul_wide(&mut self, r: Reg) {
+        self.op_reg(true, &[0xF7], 5, r.n());
+    }
+
     pub fn imuli(&mut self, dst: Reg, src: Reg, imm: i32) {
         self.op_reg(true, &[0x69], dst.n(), src.n());
         self.imm(imm);
@@ -340,6 +354,13 @@ impl Asm {
     pub fn call(&mut self, l: Label) {
         self.code.push(0xE8);
         self.rel(l);
+    }
+
+    /// 调用外面的第 `k` 个函数。往哪里跳现在填不了，位置记在 [`Asm::outside`] 里。
+    pub fn call_outside(&mut self, k: usize) {
+        self.code.push(0xE8);
+        self.outside.push((self.code.len(), k));
+        self.code.extend_from_slice(&[0; 4]);
     }
 
     pub fn ret(&mut self) {
@@ -433,6 +454,23 @@ mod tests {
             c(|a| a.push_zero(), &[0x6A, 0x00], "push 0x0"),
             c(|a| a.ret(), &[0xC3], "ret"),
             c(|a| a.syscall(), &[0x0F, 0x05], "syscall"),
+            // 调用外面的函数用到的那几种。
+            c(|a| a.store(at(Rbp, 8), Rsp), &[0x48, 0x89, 0xA5, 8, 0, 0, 0], "mov QWORD PTR [rbp+0x8],rsp"),
+            c(|a| a.load(Rsp, at(Rbp, 8)), &[0x48, 0x8B, 0xA5, 8, 0, 0, 0], "mov rsp,QWORD PTR [rbp+0x8]"),
+            c(|a| a.alui(Alu::And, Rsp, -16), &[0x48, 0x81, 0xE4, 0xF0, 0xFF, 0xFF, 0xFF], "and rsp,0xfffffffffffffff0"),
+            c(|a| a.call_outside(0), &[0xE8, 0, 0, 0, 0], "call 0x5"),
+            c(|a| a.rep_stosq(), &[0xF3, 0x48, 0xAB], "rep stos QWORD PTR es:[rdi],rax"),
+            c(|a| a.imul_wide(Rcx), &[0x48, 0xF7, 0xE9], "imul rcx"),
+            c(|a| a.alu(Alu::Add, R8, Rax), &[0x49, 0x01, 0xC0], "add r8,rax"),
+            c(|a| a.alu(Alu::Adc, R9, Rdx), &[0x49, 0x11, 0xD1], "adc r9,rdx"),
+            c(|a| a.alui(Alu::And, Rax, 0xC0), &[0x48, 0x81, 0xE0, 0xC0, 0, 0, 0], "and rax,0xc0"),
+            c(|a| a.alu(Alu::Cmp, R9, Rcx), &[0x49, 0x39, 0xC9], "cmp r9,rcx"),
+            c(|a| a.alu(Alu::Sub, Rcx, Rax), &[0x48, 0x29, 0xC1], "sub rcx,rax"),
+            c(|a| a.mov(Rax, R8), &[0x4C, 0x89, 0xC0], "mov rax,r8"),
+            c(|a| a.test(R8, R8), &[0x4D, 0x85, 0xC0], "test r8,r8"),
+            c(|a| a.loadb(Rax, at(R8, 0)), &[0x49, 0x0F, 0xB6, 0x80, 0, 0, 0, 0], "movzx rax,BYTE PTR [r8+0x0]"),
+            c(|a| a.loadb(Rax, at2(R8, R9, 0)), &[0x4B, 0x0F, 0xB6, 0x84, 0x08, 0, 0, 0, 0], "movzx rax,BYTE PTR [r8+r9*1+0x0]"),
+            c(|a| a.load(R9, at(Rbp, 16)), &[0x4C, 0x8B, 0x8D, 16, 0, 0, 0], "mov r9,QWORD PTR [rbp+0x10]"),
         ]
     }
 

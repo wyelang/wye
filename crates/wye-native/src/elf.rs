@@ -65,6 +65,12 @@ impl Bytes {
 /// 结束时的状态：0 是有结果；1 是有一段文字太长（印 `TooLong`）；2 是没有结果（印 `Broken`）；
 /// 64 是参数的个数不对；74 是印不出去。
 pub fn executable(native: &Native) -> R<Vec<u8>> {
+    if let Some(called) = native.outside.first() {
+        return Err(format!(
+            "{} 用了公理 `{}`：函数体在程序外面，自己就能跑的程序里没有地方放它。出给链接器的文件（不带 --exe），和给出 wye_axiom_{} 的代码接在一起",
+            native.name, called.name, called.name
+        ));
+    }
     let (code, start) = show::program(native)?;
     let at = HEADER + 2 * SEGMENT;
     let total = (at + code.len()) as u64;
@@ -91,11 +97,29 @@ pub fn executable(native: &Native) -> R<Vec<u8>> {
 }
 
 /// 给链接器的文件：每个探针一个函数，名字是 `wye_` 加探针的名字，怎么调用见 [`Native`]。
+///
+/// 探针用了公理的话，文件里另有几个“要别人给”的符号，名字是 `wye_axiom_` 加公理的名字（见 [`crate::Called`]），
+/// 和一张表，写着机器码的哪几处要填上它们的地址——链接器照着填。没有用公理的，文件里没有这两样。
 pub fn object(probes: &[Native]) -> R<Vec<u8>> {
+    // 外面的函数：几个探针用了同一个名字，找的就是同一个函数，写的得一样。
+    let mut wanted: Vec<&crate::Called> = Vec::new();
+    for called in probes.iter().flat_map(|p| &p.outside) {
+        match wanted.iter().find(|w| w.name == called.name) {
+            Some(w) if w.params != called.params || w.ret != called.ret => {
+                return Err(format!("有两个探针都用了公理 `{}`，写的却不一样：接在一起以后它们找的是同一个函数 wye_axiom_{}", called.name, called.name));
+            }
+            Some(_) => {}
+            None => wanted.push(called),
+        }
+        if probes.iter().any(|p| p.name == format!("axiom_{}", called.name)) {
+            return Err(format!("探针 axiom_{} 和公理 `{}` 在文件里是同一个名字 wye_axiom_{}：给探针换一个名字", called.name, called.name, called.name));
+        }
+    }
     // 机器码一个接一个，各自从 16 的倍数开始；空出来的地方填上“停下”。
     let mut text = Bytes::default();
     let mut names = Bytes::default();
     let mut symbols = Bytes::default();
+    let mut fills = Bytes::default();
     names.u8(0);
     (0..SYMBOL).for_each(|_| symbols.u8(0));
     for (i, p) in probes.iter().enumerate() {
@@ -103,6 +127,20 @@ pub fn object(probes: &[Native]) -> R<Vec<u8>> {
             return Err(format!("有两个探针都叫 {}", p.name));
         }
         text.pad(16, 0xCC);
+        for called in &p.outside {
+            // 符号表里：空的一个，各个探针，然后是外面的函数。
+            let symbol = 1 + probes.len() + wanted.iter().position(|w| w.name == called.name).ok_or("外面的函数没有登记上")?;
+            for site in &called.sites {
+                if site + 4 > p.code.len() {
+                    return Err("调用外面的函数的地方不在机器码里面".into());
+                }
+                // 这四个字节里填：那个函数的地址，减去这四个字节后面的地址（所以是 -4）。
+                // 种类 4 是“调用一个函数”，链接器可以直接接过去，也可以经过它自己的跳板。
+                fills.u64((text.0.len() + site) as u64);
+                fills.u64((symbol as u64) << 32 | 4);
+                fills.u64(-4i64 as u64);
+            }
+        }
         symbols.u32(names.0.len() as u32);
         // 别的文件看得见的函数。
         symbols.u8(0x12);
@@ -113,10 +151,21 @@ pub fn object(probes: &[Native]) -> R<Vec<u8>> {
         names.0.extend_from_slice(format!("wye_{}\0", p.name).as_bytes());
         text.0.extend_from_slice(&p.code);
     }
-    const SECTIONS: [&str; 6] = ["", ".text", ".symtab", ".strtab", ".shstrtab", ".note.GNU-stack"];
+    for called in &wanted {
+        symbols.u32(names.0.len() as u32);
+        // 别的文件看得见、这里没有的：在哪一节、多长都是零。
+        symbols.u8(0x10);
+        symbols.u8(0);
+        symbols.u16(0);
+        symbols.u64(0);
+        symbols.u64(0);
+        names.0.extend_from_slice(format!("wye_axiom_{}\0", called.name).as_bytes());
+    }
+    // 要填的那张表只在用得到的时候才有：没有用公理的探针，出来的文件和以前一个字节不差。
+    let sections: &[&str] = if fills.0.is_empty() { &["", ".text", ".symtab", ".strtab", ".shstrtab", ".note.GNU-stack"] } else { &["", ".text", ".symtab", ".strtab", ".shstrtab", ".note.GNU-stack", ".rela.text"] };
     let mut titles = Bytes::default();
     let mut title_at = Vec::new();
-    for name in SECTIONS {
+    for name in sections {
         title_at.push(titles.0.len() as u32);
         titles.0.extend_from_slice(name.as_bytes());
         titles.u8(0);
@@ -134,11 +183,12 @@ pub fn object(probes: &[Native]) -> R<Vec<u8>> {
     let symbols = place(&mut f, 8, &symbols.0);
     let names = place(&mut f, 1, &names.0);
     let titles = place(&mut f, 1, &titles.0);
+    let fills = place(&mut f, 8, &fills.0);
     f.pad(8, 0);
     let table = f.0.len() as u64;
     // 每一节：名字、种类、标志、在文件的哪里、多长、和哪一节有关、附带的数、对齐、每项多长。
     type Row = (u32, u64, (u64, u64), u32, u32, u64, u64);
-    let rows: [Row; 6] = [
+    let rows: [Row; 7] = [
         (0, 0, (0, 0), 0, 0, 0, 0),
         // 机器码：要装进内存、能执行。
         (1, 2 | 4, text, 0, 0, 16, 0),
@@ -148,8 +198,10 @@ pub fn object(probes: &[Native]) -> R<Vec<u8>> {
         (3, 0, titles, 0, 0, 1, 0),
         // 空的一节，只是个记号：这段代码不需要能执行的栈。
         (1, 0, (table, 0), 0, 0, 1, 0),
+        // 要填的地方：带着加数的那一种；符号在第 2 节，填的是第 1 节（标志 0x40 说的就是“附带的数是一节的编号”）。
+        (4, 0x40, fills, 2, 1, 8, 24),
     ];
-    for (i, (kind, flags, (at, len), link, info, align, each)) in rows.into_iter().enumerate() {
+    for (i, (kind, flags, (at, len), link, info, align, each)) in rows.into_iter().enumerate().take(sections.len()) {
         f.u32(title_at[i]);
         f.u32(kind);
         f.u64(flags);
@@ -163,7 +215,7 @@ pub fn object(probes: &[Native]) -> R<Vec<u8>> {
     }
     // 1：给链接器的文件。节的名字在第 4 节。
     let mut head = Bytes::default();
-    head.header(1, 0, (0, 0), (table, SECTIONS.len() as u16, 4));
+    head.header(1, 0, (0, 0), (table, sections.len() as u16, 4));
     f.0[..HEADER].copy_from_slice(&head.0);
     Ok(f.0)
 }

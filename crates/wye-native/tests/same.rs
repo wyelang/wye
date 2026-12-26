@@ -3,18 +3,21 @@
 //! 机器码是真的装进内存、真的让处理器执行的（`jit/mod.rs`），所以这些测试只在 x86-64 上跑。
 //! 探针有手写的（每种写法都用到）、样例里的、随机造的。想多跑一些：
 //! `WYE_RANDOM=20000 cargo test --release -p wye-native --test same -- --nocapture`。
+//!
+//! 用了公理的探针，外面的那几个函数两边给的是同一份（[`outside`]）：解释器直接调用它；
+//! 机器码那边经过 `jit/mod.rs` 里的一小段，照机器码那一层的约定把参数读出来、把结果摆回去。
 
 #![cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 
 use std::collections::BTreeMap;
 
 use chitin::Admitted;
-use chitin_run::{call_on_this_stack, Datum, Stop};
+use chitin_run::{call_with_on_this_stack, Datum, Stop};
 use wye_core::ir::Limit;
 use wye_native::{compile, compile_typed, BROKEN, TOO_LONG};
 
 mod jit;
-use jit::Loaded;
+use jit::{Loaded, Outsider};
 
 #[path = "../../chitin-run/tests/gen/mod.rs"]
 mod gen;
@@ -85,6 +88,80 @@ const WRITTEN: &[&str] = &[
     r#"probe shapes(p: Str max 40) -> Int budget steps 1 total { let r: Result<(Int, Option<Str>), Str> = match p.split_once(":") { Some((a, b)) => match a.parse_int() { Some(n) => Ok((n, if b.is_empty() { None } else { Some(b) })), None => Err(a) }, None => Err(p) }; let (Ok((0 | 1, _)) | Err("x")) = r else { return match r { Ok((_, Some("y"))) => 5, Ok((n, None)) if n < 100 && n > -100 => n, Ok(_) => 6, Err(why) if why.is_empty() => 7, Err(_) => 8 }; }; 9 }"#,
 ];
 
+/// 用了公理的探针。外面的那几个函数见 [`outside`]。
+const TRUSTING: &[&str] = &[
+    // 交出整数、带着范围的保证：后面的算术是照着这个范围核对的。
+    r#"axiom fn x_len(t: Str max 1M) -> Int ensures result >= 0 && result <= 1000000 budget steps 7;
+       probe lengths(p: Str max 60) -> (Int, Int) budget steps 1 total { (x_len(p), x_len(p.trim()) * 3 + 1) }"#,
+    // 保证里有结果和参数之间的关系：`n - low` 不溢出靠的是它。
+    r#"axiom fn x_min(a: Int, b: Int) -> Int ensures result <= a && result <= b budget steps 3;
+       probe least(p: Str max 40) -> Int budget steps 1 total { let Some(n) = p.trim().parse_int() else { return -1; }; if n < 0 || n > 1000 { return -2; } let low = x_min(n, 7); if low < 0 { return -3; } n - low }"#,
+    // 交出 Option、元组、Result；对参数有要求。
+    r#"axiom fn x_half(n: Int) -> Option<Int> requires n >= -1000000000 && n <= 1000000000 budget steps 5;
+       axiom fn x_split(n: Int) -> (Int, Bool) budget steps 4;
+       axiom fn x_try(n: Int) -> Result<Int, Bool> budget steps 4;
+       probe shapes(p: Str max 40) -> (Option<Int>, Bool, Result<Int, Bool>) budget steps 1 total { let n = match p.parse_int() { Some(n) if n > -1000 && n < 1000 => n, _ => 0 }; let (_, odd) = x_split(n); (x_half(n), odd, x_try(n)) }"#,
+    // 在函数里、在循环里调用；参数是文字和整数；调用的参数里又是调用。
+    r#"axiom fn x_odd(n: Int, t: Str max 100) -> Bool budget steps 11;
+       axiom fn x_min(a: Int, b: Int) -> Int ensures result <= a && result <= b budget steps 3;
+       fn odd_words(line: Str) -> Int { let mut n = 0; for w in line.split(" ") { if x_odd(n, w) { n += 1; } } n }
+       fn deeper(line: Str) -> Int { odd_words(line) + odd_words(line.trim()) }
+       probe counting(p: Str max 80) -> Int budget steps 1 total { x_min(x_min(deeper(p), 50), x_min(9, odd_words(p))) }"#,
+    // 交出文字的公理：一小截、装在 Option 里的、Result 里装着元组的。交出来的文字接着切、接着比、再交给公理、原样交出去。
+    r#"axiom fn x_head(t: Str max 1M) -> Str max 4 budget steps 6;
+       axiom fn x_word(t: Str max 1M, n: Int) -> Option<Str> max 16 budget steps 9;
+       probe texts(p: Str max 60) -> (Str, Option<Str>, Bool, Int) budget steps 1 total { let h = x_head(p.trim()); let mut n = 0; for part in x_head(p).split(",") { if part.is_empty() { continue; } n += 1; } (h, x_word(p, 1), x_head(h) == h, n) }"#,
+    r#"axiom fn x_pair(t: Str max 100) -> Result<(Str, Str), Int> max 8 budget steps 8;
+       probe wrapped(p: Str max 60) -> (Str, Str, Int) budget steps 1 total { match x_pair(p) { Ok((k, v)) => (k, v.trim(), 0), Err(why) => ("", "", why) } }"#,
+    // 可变的变量里放着公理交出来的文字；带契约的函数里调用交出文字的公理。
+    r#"axiom fn x_head(t: Str max 1M) -> Str max 4 budget steps 6;
+       fn starts(t: Str max 80, with: Str max 8) -> Bool { let mut s = with; if !t.is_empty() { s = x_head(t); } s.starts_with(with) }
+       probe kept(p: Str max 60) -> (Bool, Str) budget steps 1 total { let mut last = ""; for l in p.lines() { last = x_head(l); } (starts(p, "a"), last) }"#,
+    // 说最长 3 字节、交出来的却是整段：长了就没有结果。
+    r#"axiom fn x_tall(t: Str max 100) -> Str max 3 budget steps 4;
+       probe too_long(p: Str max 40) -> Str budget steps 1 total { x_tall(p.trim()) }"#,
+    // 不守保证的公理：给它范围外面的数，两边都该没有结果，不是拿着那个数接着算。
+    r#"axiom fn x_liar(n: Int) -> Int ensures result >= 0 && result <= 9 budget steps 2;
+       probe lied_to(p: Str max 40) -> Int budget steps 1 total { let n = match p.parse_int() { Some(n) => n, None => 3 }; x_liar(n) * 1000000000000000000 }"#,
+    // 保证里带着常数、结果的系数不是 1：照解释器的算法一项一项加。
+    r#"axiom fn n_near(a: Int) -> Int ensures result <= a + 5 && result >= a - 5 budget steps 3;
+       axiom fn n_twice(a: Int) -> Int ensures 2 * result + a >= 0 budget steps 3;
+       probe relations(p: Str max 40) -> (Int, Int) budget steps 1 total { let Some(a) = p.trim().parse_int() else { return (0, 0); }; (n_near(a), n_twice(a)) }"#,
+    // 参数里套着的文字：在 Option 里、在元组里、在 Result 里。交出来的是其中一段，哪一段在要到跑的时候才知道。
+    r#"axiom fn n_first(which: Option<Str> max 40, pair: (Int, Str) max 40, r: Result<Str, Int> max 40) -> Str max 40 budget steps 9;
+       probe nested_texts(p: Str max 40, q: Str max 40) -> (Str, Str) budget steps 1 total { let which = if p.starts_with("a") { Some(p) } else { None }; let r: Result<Str, Int> = if q.is_empty() { Err(7) } else { Ok(q.trim()) }; (n_first(which, (1, "写在程序里的"), r), n_first(None, (2, p), Err(0))) }"#,
+];
+
+/// 保证里的关系要用两个字宽的数来算的：一个字宽算，最小的整数减最小的整数会绕回来，看上去像是守住了。
+/// 第二个连两个字宽都装不下（三个最大的整数各乘上最大的整数）：那就是没守住。
+const WIDE: &[&str] = &[
+    r#"axiom fn n_wide(a: Int, b: Int) -> Int ensures result <= a + b budget steps 3;
+       probe wide(p: Str max 40, q: Str max 40) -> Int budget steps 1 total { let (Some(a), Some(b)) = (p.parse_int(), q.parse_int()) else { return 0; }; n_wide(a, b) }"#,
+    r#"axiom fn n_huge(a: Int, b: Int) -> Int ensures 9223372036854775807 * result + 9223372036854775807 * a + 9223372036854775807 * b <= 0 budget steps 3;
+       probe huge(p: Str max 40, q: Str max 40) -> Int budget steps 1 total { let (Some(a), Some(b)) = (p.parse_int(), q.parse_int()) else { return 0; }; n_huge(a, b) }"#,
+];
+
+/// 外面的那几个函数。随机造的探针和样例用的在 [`gen::outside`] 里，这里多两个。
+fn outside(name: &str, args: &[Datum]) -> Option<Datum> {
+    Some(match (name, args) {
+        // 三个参数里头一段在的文字。
+        ("n_first", [which, Datum::Tuple(pair), r]) => match (which, pair.as_slice(), r) {
+            (Datum::Some(t), _, _) | (Datum::None, _, Datum::Ok(t)) => (**t).clone(),
+            (Datum::None, [_, t], Datum::Err(_)) => t.clone(),
+            _ => return None,
+        },
+        // 交出第一个数：`b` 不是负的才守得住 `result <= a + b`。
+        ("n_wide", [Datum::Int(a), Datum::Int(_)]) => Datum::Int(*a),
+        // 两个都是最大的整数时交出最大的整数：三项加起来，两个字宽也装不下。别的时候交 0：`a + b` 不是正的才守得住。
+        ("n_huge", [Datum::Int(a), Datum::Int(b)]) => Datum::Int(if *a == i64::MAX && *b == i64::MAX { i64::MAX } else { 0 }),
+        // 离 `a` 不远，有时候远了一步。
+        ("n_near", [Datum::Int(a)]) => Datum::Int(a.wrapping_add(a.wrapping_add(6).rem_euclid(13) - 6)),
+        // `a` 的一半的相反数；`a` 是 0 的时候交出最小的整数——乘上 -2 正好是高的那个字里的 1。
+        ("n_twice", [Datum::Int(a)]) => Datum::Int(if *a == 0 { i64::MIN } else { -(a / 2) }),
+        _ => return gen::outside(name, args),
+    })
+}
+
 /// 两段文字进去：把处理文字的那几段机器码每一种都走到。
 const PAIRS: &[&str] = &[
     r#"probe pairs(p: Str max 200, q: Str max 200) -> (Bool, Bool, Bool, Bool, Option<Str>, Option<(Str, Str)>, Bool, Bool) budget steps 1 total { (p.starts_with(q), p.ends_with(q), p.contains(q), p.eq_ignore_case(q), p.strip_prefix(q), p.split_once(q), p == q, p != q) }"#,
@@ -98,6 +175,12 @@ const HARD: &[&str] = &[
     "a\r\n\r\nb\r\nc", "0", "7", "-0", "+0", "+", "-", "+-1", "--1", "1-", "00012", "-00012", "+5", " 5", "5 ", "1", "2", "3", "-1", "9223372036854775807", "9223372036854775808", "-9223372036854775808", "-9223372036854775809", "+9223372036854775807", "92233720368547758070", "١", "一", "二", "一二", "一,二", "é", "É",
     "\u{85}", "\u{a0}", "\u{1680}", "\u{1681}", "\u{2000}", "\u{2003}", "\u{200a}", "\u{200b}", "\u{2028}", "\u{2029}", "\u{202a}", "\u{202f}", "\u{205f}", "\u{2060}", "\u{3000}", "\u{3001}", "\u{1e80}", "\u{2080}", "\u{b}", "\u{c}", "\u{1c}", "\u{feff}", "\0", "\u{7f}", "\u{80}",
     "\u{a0}a\u{a0}", "\u{3000}一\u{3000}", " \t\u{2003}x\u{2028}\n", "\u{85}\u{85}", "a\u{1680}", "\u{205f}b", "x\u{2000}\u{200a} ", "Â", "â\u{80}", "PermitRootLogin no", "permitrootlogin NO", "=", "a=1", "k=v", "x=007", "=0", "1:", "0:y", "1:x", "7:", "@", "[", "`", "{", "Z", "z",
+];
+
+/// 样例里的探针读的那几种行：光靠上面那些凑不出来，外面的函数就一次也调用不到。
+const LINES: &[&str] = &[
+    "allow 203.0.113.0/24;", "allow all;", "allow 203.0.113.7;", "  allow 203.0.113.0/99 ;", "allow ;", "allow /8;", "deny all;",
+    "proxy_pass http://blue:8080/;", "proxy_pass http://user@[2001:db8::1]:80/x;", "proxy_pass http://localhost/;", "proxy_pass http://LocalHost:81;", "proxy_pass nothing;", "proxy_pass http://;", "proxy_pass https://一二.example/路径?x#y;",
 ];
 
 /// 随机的文字：不超过 `max` 字节，偶尔多一点点。
@@ -121,7 +204,7 @@ fn text(rng: &mut Rng, max: usize) -> String {
 
 /// 两边各跑一遍，比一比。交回这一次是哪一种结果。
 fn same(source: &str, a: &Admitted, loaded: &Loaded, texts: &[&str]) -> &'static str {
-    let (outcome, steps) = call_on_this_stack(a, texts);
+    let (outcome, steps) = call_with_on_this_stack(a, texts, &outside);
     assert!(steps <= a.steps(), "{source}");
     let got = loaded.call(texts);
     match outcome {
@@ -139,12 +222,17 @@ fn same(source: &str, a: &Admitted, loaded: &Loaded, texts: &[&str]) -> &'static
             assert_eq!(got, Err(TOO_LONG), "{texts:?}\n{source}");
             "TooLong"
         }
+        // 公理交出来的值不守它的保证：机器码那边也是没有结果。
+        Err(Stop::Unavailable(why)) if why.contains("不守它的保证") => {
+            assert_eq!(got, Err(BROKEN), "{texts:?}\n{source}");
+            "Lied"
+        }
         Err(stop) => panic!("不该停：{stop:?}\n{source}\n{texts:?}"),
     }
 }
 
 fn load(source: &str, a: &Admitted) -> Loaded {
-    Loaded::new(compile(a).unwrap_or_else(|e| panic!("{e}\n{source}")))
+    Loaded::with(compile(a).unwrap_or_else(|e| panic!("{e}\n{source}")), |_| Outsider::Data(outside))
 }
 
 #[test]
@@ -165,30 +253,23 @@ fn compare() {
     };
 
     // 手写的、样例里的、用了模块的：每个喂几百段随机的文字。
-    let mut probes: Vec<(String, Admitted)> = WRITTEN.iter().map(|t| (t.to_string(), admit(t).unwrap_or_else(|| panic!("手写的要能过：{t}")))).collect();
+    let mut probes: Vec<(String, Admitted)> = WRITTEN.iter().chain(TRUSTING).map(|t| (t.to_string(), admit(t).unwrap_or_else(|| panic!("手写的要能过：{t}")))).collect();
     // 样例是编译的时候读进来的（这些测试还要拿到别的机器上跑）；目录还在的话，看一眼有没有漏掉新加的。
     if let Ok(dir) = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/probes")) {
         assert_eq!(dir.count(), EXAMPLES.len(), "样例里的探针和这里列的不一样多");
     }
-    let mut trusting = 0;
     for text in EXAMPLES {
         let text = text.to_string();
         let admitted = chitin::check(wye_bounds::check_source(&text, None).unwrap().0).unwrap();
-        // 用了公理的这一版不收，要说清楚为什么。
-        if let Some((_, axiom)) = admitted.program().axioms().next() {
-            let why = compile(&admitted).unwrap_err();
-            assert!(why.contains(&format!("用了公理 `{}`", axiom.name)) && why.contains("wye rust"), "{why}");
-            trusting += 1;
-            continue;
-        }
         probes.push((text, admitted));
     }
-    assert!(trusting >= 2 && probes.len() >= WRITTEN.len() + 3, "样例里的探针少了");
+    assert!(probes.iter().filter(|(_, a)| a.program().axioms().next().is_some()).count() >= TRUSTING.len() + 2, "样例里用了公理的探针少了");
     let lib = |name: &str| (name == "words").then(|| wye_syntax::Found { file: "words.wye".into(), text: WORDS.into() });
     let imports = admit_typed(IMPORTS, wye_types::check_sources(&mut wye_syntax::Sources::new("imports.wye", IMPORTS), &lib)).expect("用了模块的探针要能过");
     probes.push((IMPORTS.to_string(), imports));
     // 栈用得最深的一次，离说好的上限还差多少字节：各个探针里最小的那个。
     let mut slack = u64::MAX;
+    let mut asked = 0;
     for (source, a) in &probes {
         let loaded = load(source, a);
         for _ in 0..400 {
@@ -197,18 +278,21 @@ fn compare() {
         }
         // 只有一段文字的：难对付的那些每个都试一遍。
         if a.program().params.len() == 1 {
-            for t in HARD {
+            for t in HARD.iter().chain(LINES) {
                 run(source, a, &loaded, &[*t]);
             }
         }
         slack = slack.min(loaded.native.stack - loaded.deepest.load(std::sync::atomic::Ordering::Relaxed));
+        // 用了公理的，外面的函数真的被调用到了。
+        assert_eq!(loaded.outside_calls() > 0, a.program().axioms().next().is_some(), "{source}");
+        asked += loaded.outside_calls();
     }
     let written = probes.len();
     // 说的上限不是随便往大里说的：有探针真的用到了那么深（把一串值收进数组、分隔符不是空的那一条路）。
     assert_eq!(slack, 0, "没有一个探针把栈用到说好的那么深");
 
     // 两段文字的：难对付的那些两两配对。
-    for source in PAIRS {
+    for source in PAIRS.iter().chain(WIDE) {
         let a = admit(source).unwrap_or_else(|| panic!("手写的要能过：{source}"));
         let loaded = load(source, &a);
         for p in HARD {
@@ -216,19 +300,27 @@ fn compare() {
                 run(source, &a, &loaded, &[*p, *q]);
             }
         }
+        asked += loaded.outside_calls();
     }
 
-    // 随机造的。
-    let (mut made, mut refused) = (0, 0);
-    for i in 0..count {
-        let seed = (first + i).wrapping_mul(0x2545_f491_4f6c_dd1d);
-        let (source, max) = Gen::pure_probe(seed, &format!("made_{i}"));
+    // 随机造的：一半不用公理，一半可以用（造出来真用了的才算）。
+    let (mut made, mut trusting, mut refused) = (0, 0, 0);
+    for i in 0..2 * count {
+        let seed = (first + i / 2).wrapping_mul(0x2545_f491_4f6c_dd1d);
+        let (source, max) = if i % 2 == 0 { Gen::pure_probe(seed, &format!("made_{}", i / 2)) } else { Gen::probe(seed ^ 0x5851_f42d_4c95_7f2d, &format!("trusting_{}", i / 2)) };
+        if i % 2 == 1 && !gen::AXIOMS.iter().any(|(name, _)| source.contains(&format!("{name}("))) {
+            continue;
+        }
         let Some(a) = admit(&source) else {
             refused += 1;
             continue;
         };
         let loaded = load(&source, &a);
-        made += 1;
+        if i % 2 == 0 {
+            made += 1;
+        } else {
+            trusting += 1;
+        }
         // 太长的不跑：解释器没开优化时一秒只有几千万步。
         if a.steps() >= 300_000 {
             continue;
@@ -237,13 +329,18 @@ fn compare() {
             let texts = max.map(|max| text(&mut rng, max));
             run(&source, &a, &loaded, &[&texts[0], &texts[1]]);
         }
+        asked += loaded.outside_calls();
     }
-    println!("手写的和样例里的探针 {written} 个，配对的 {} 个，随机造的 {made} 个（另有 {refused} 个被拒）；比了 {calls} 次：{kinds:?}", PAIRS.len());
-    assert!(kinds["TooLong"] > 0 && kinds["None"] > 0 && kinds["Some"] > 0 && kinds["Ok"] > 0 && kinds["Err"] > 0, "{kinds:?}");
+    println!(
+        "手写的和样例里的探针 {written} 个，配对的 {} 个，随机造的 {made} 个、用了公理的 {trusting} 个（另有 {refused} 个被拒）；比了 {calls} 次，当中调用外面的函数 {asked} 次：{kinds:?}",
+        PAIRS.len() + WIDE.len()
+    );
+    assert!(kinds["TooLong"] > 0 && kinds["None"] > 0 && kinds["Some"] > 0 && kinds["Ok"] > 0 && kinds["Err"] > 0 && kinds["Lied"] > 0, "{kinds:?}");
     assert!(made > count / 3, "造出来的大多没过：{made}");
+    assert!(count < 100 || trusting > count / 20, "用了公理的太少：{trusting}");
 }
 
-/// 样例里的探针。用了公理的那两个这一版不收。
+/// 样例里的探针。
 const EXAMPLES: &[&str] = &[
     include_str!("../../../examples/probes/allow_line.wye"),
     include_str!("../../../examples/probes/auth_line.wye"),
@@ -309,8 +406,26 @@ fn what_chitin_would_refuse_stops_instead_of_going_on() {
 fn only_probes_it_can_carry_become_machine_code() {
     let refused = |text: &str| compile(&admit(text).unwrap()).unwrap_err();
     assert!(refused("check t() -> Finding budget steps 1 total { Finding::pass() }").contains("是一项检查，不是探针"));
-    let why = refused("axiom fn outside_fn(n: Int) -> Int budget steps 5; probe t(p: Str max 1) -> Int budget steps 1 total { if p.is_empty() { outside_fn(1) } else { outside_fn(2) } }");
-    assert!(why.contains("用了公理 `outside_fn`"), "{why}");
+    // 交出文字、却一段文字都不收的公理：它交出来的文字没有地方可查来历，不收。
+    let why = refused("axiom fn x_name(n: Int) -> Str max 4 budget steps 3; probe t(p: Str max 1) -> Str budget steps 1 total { if p.is_empty() { x_name(1) } else { x_name(2) } }");
+    assert!(why.contains("用了公理 `x_name`：它交出文字，却没有一个带文字的参数") && why.contains("wye rust"), "{why}");
+    // 用了公理的：调用外面的那几处空着，记在账上；能自己跑的程序出不了；给链接器的文件里几个探针说的得是同一个函数。
+    let calls = |name: &str, decl: &str| compile(&admit(&format!("{decl} probe {name}(p: Str max 9) -> Int budget steps 1 total {{ if p.is_empty() {{ outside_fn(1) }} else {{ outside_fn(2) + outside_fn(3) }} }}")).unwrap()).unwrap();
+    let one = calls("one", "axiom fn outside_fn(n: Int) -> Int ensures result >= 0 && result <= 9 budget steps 5;");
+    let [called] = one.outside.as_slice() else { panic!("{:?}", one.outside) };
+    assert_eq!((called.name.as_str(), called.arg_words, called.out_words, called.sites.len()), ("outside_fn", 1, 1, 3));
+    assert!(called.sites.iter().all(|at| one.code[at - 1..at + 4] == [0xE8, 0, 0, 0, 0]));
+    let why = wye_native::executable(&one).unwrap_err();
+    assert!(why.contains("用了公理 `outside_fn`") && why.contains("不带 --exe") && why.contains("wye_axiom_outside_fn"), "{why}");
+    let same = calls("two", "axiom fn outside_fn(n: Int) -> Int ensures result >= 0 && result <= 9 budget steps 6;");
+    assert!(wye_native::object(&[one.clone(), same]).is_ok());
+    let other = compile(&admit("axiom fn outside_fn(t: Str max 9) -> Int ensures result >= 0 && result <= 9 budget steps 5; probe three(p: Str max 9) -> Int budget steps 1 total { outside_fn(p) }").unwrap()).unwrap();
+    let why = wye_native::object(&[one.clone(), other]).unwrap_err();
+    assert!(why.contains("都用了公理 `outside_fn`，写的却不一样"), "{why}");
+    let clash = calls("axiom_outside_fn", "axiom fn outside_fn(n: Int) -> Int ensures result >= 0 && result <= 9 budget steps 5;");
+    assert!(wye_native::object(&[clash]).unwrap_err().contains("是同一个名字 wye_axiom_outside_fn"));
+    // 没有用公理的：账上是空的。
+    assert!(compile(&admit("probe t(p: Str max 1) -> Bool budget steps 1 total { p.is_empty() }").unwrap()).unwrap().outside.is_empty());
     // 名字要当符号名用：几丁不管名字，这里拦。
     let mut program = wye_types::check_source("probe t(p: Str max 1) -> Bool budget steps 1 total { p.is_empty() }").unwrap();
     program.name = "a b".into();
@@ -328,6 +443,58 @@ fn only_probes_it_can_carry_become_machine_code() {
     assert!(small.frame > 3 * 514 * 8 && small.frame < 8 * 514 * 8, "{}", small.frame);
     assert_eq!(Loaded::new(small).call(&["a,b"]), Ok(Datum::Int(6)));
     assert!(refused(&big(300)).contains("超过了 1 MB"));
+}
+
+/// 外面的函数交出来的东西，解释器那一层写不出来的几种：乱指的地址、切在字的中间、不是 0 也不是 1 的标记。
+/// 这里的函数是照机器码那一层的约定直接写的。探针要么照常用它交出来的值，要么没有结果——不会去读它乱指的地方。
+#[test]
+fn what_comes_back_from_outside_is_looked_at() {
+    use jit::raw::{cut, flags, stale, MODE};
+    use std::sync::atomic::Ordering::Relaxed;
+    let a = admit("axiom fn cut(t: Str max 100) -> Str max 8 budget steps 5; probe t(p: Str max 40) -> Str budget steps 1 total { cut(p) }").unwrap();
+    let loaded = Loaded::with(compile(&a).unwrap(), |_| Outsider::Raw(cut));
+    let text = |s: &str| Ok(Datum::Str(s.into()));
+    // 给它的那段文字前后都还有别的字节（也都是正经的文字）：往前、往后多拿一点，读到的不是乱的，只是不该拿。
+    let ask = |mode: u64, given: &str| {
+        MODE.store(mode, Relaxed);
+        let around = format!("x{given}xyz");
+        loaded.call(&[&around[1..1 + given.len()]])
+    };
+    // 开头的两个字节：切在字符的边界上就行，切在一个字的中间不行。
+    assert_eq!([ask(0, "abc"), ask(0, "é"), ask(0, "aé"), ask(0, "a"), ask(0, "")], [text("ab"), text("é"), Err(BROKEN), text("a"), text("")]);
+    // 从第二个字节起的一个字节；头一个字节。
+    assert_eq!([ask(1, "ab"), ask(1, "éa"), ask(1, "aé"), ask(2, "ab"), ask(2, "é"), ask(2, "一")], [text("b"), Err(BROKEN), Err(BROKEN), text("a"), Err(BROKEN), Err(BROKEN)]);
+    // 指着别处的文字（哪怕那里真的有文字）、比给它的长、从前面一个字节开始、紧挨在后面：都不是给它的那一段里的。
+    assert_eq!([ask(3, "abc"), ask(4, "abc"), ask(5, "abc"), ask(11, "abc"), ask(12, "abc"), ask(14, "abc")], [Err(BROKEN), Err(BROKEN), Err(BROKEN), Err(BROKEN), Err(BROKEN), Err(BROKEN)]);
+    // 空的文字不问来历：地址是乱的也行，交出去的是我们自己的地址（读结果的时候核对过它指在机器码里）。什么都没写的也是空的。
+    assert_eq!([ask(6, "abc"), ask(8, "abc"), ask(99, "abc")], [text(""), text(""), text("")]);
+    // 比它说的最长 8 字节长。
+    assert_eq!([ask(7, "abcdefghijkl"), ask(9, "abcdefgh"), ask(9, "abcdefghi"), ask(13, "abc")], [Err(BROKEN), text("abcdefgh"), Err(BROKEN), Err(BROKEN)]);
+    // 后半截，一直到末尾。
+    assert_eq!([ask(10, "aé"), ask(10, "éa"), ask(10, "一二")], [text("é"), Err(BROKEN), Err(BROKEN)]);
+
+    let a = admit("axiom fn flags(n: Int) -> (Bool, Option<Int>, Result<Int, Bool>) budget steps 5; probe t(p: Str max 40) -> (Bool, Option<Int>, Result<Int, Bool>) budget steps 1 total { flags(if p.is_empty() { 0 } else { 1 }) }").unwrap();
+    let loaded = Loaded::with(compile(&a).unwrap(), |_| Outsider::Raw(flags));
+    let ask = |mode: u64| {
+        MODE.store(mode, Relaxed);
+        loaded.call(&[""])
+    };
+    let all = |b: bool, o: Datum, r: Datum| Ok(Datum::Tuple(vec![Datum::Bool(b), o, r]));
+    assert_eq!(ask(0), all(true, Datum::Some(Box::new(Datum::Int(5))), Datum::Ok(Box::new(Datum::Int(7)))));
+    // 标记说“没有”的时候，后面的字里是什么不看。
+    assert_eq!(ask(4), all(false, Datum::None, Datum::Err(Box::new(Datum::Bool(true)))));
+    assert_eq!(ask(6), all(false, Datum::None, Datum::Ok(Box::new(Datum::Int(3)))));
+    for mode in [1, 2, 3, 5, 7, 8, 9] {
+        assert_eq!(ask(mode), Err(BROKEN), "{mode}");
+    }
+
+    // 文字得是**这一次**给它的：上一次给过的那一段，这一次没给，就不算——哪怕那段文字还好好的在那里
+    // （参数在帧里的那一格上一次用过，地址还留在里面；标记说“没有”，就不能拿它当来历）。
+    let a = admit("axiom fn stale(t: Option<Str> max 40) -> Str max 40 budget steps 5; probe t(p: Str max 40, q: Str max 40) -> (Str, Str) budget steps 1 total { let first = stale(Some(p)); let second = if q.is_empty() { stale(None) } else { stale(Some(q)) }; (first, second) }").unwrap();
+    // 这条测试靠的是：两次调用的参数算在帧里的同一格上。
+    let loaded = Loaded::with(compile(&a).unwrap(), |_| Outsider::Raw(stale));
+    let both = |a: &str, b: &str| Ok(Datum::Tuple(vec![Datum::Str(a.into()), Datum::Str(b.into())]));
+    assert_eq!([loaded.call(&["abc", "xy"]), loaded.call(&["abc", ""]), loaded.call(&["", ""])], [both("abc", "xy"), Err(BROKEN), both("", "")]);
 }
 
 /// 结果怎么摆是写给用的人看的：照着它读 `out`。
@@ -348,6 +515,14 @@ fn the_layout_is_spelled_out() {
          \x20 第 6 个字：结果里面的值的第 2 个成员是 Err 时里面的值的字节数\n"
     );
     assert!(wye_native::layout(&Ty::seq(Ty::Str)).is_err() && wye_native::words(&Ty::Finding).is_err());
+    // 给外面的函数的那一块：各个参数一个挨一个。
+    assert_eq!(
+        wye_native::layout_args(&[Ty::Int, Ty::option(Ty::Str)]).unwrap(),
+        "  第 0 个字：第 0 个参数（整数）\n\
+         \x20 第 1 个字：第 1 个参数有没有（0 是 None，1 是 Some）\n\
+         \x20 第 2 个字：第 1 个参数里面的值的地址\n\
+         \x20 第 3 个字：第 1 个参数里面的值的字节数\n"
+    );
 }
 
 /// 真的在 Linux 上做的两件事：出来的程序自己跑，出来的 `.o` 让别人的链接器接进别的代码里。
@@ -424,10 +599,12 @@ mod on_linux {
         let (mut runs, mut kinds) = (0, BTreeMap::<i32, u32>::new());
         for source in WRITTEN.iter().chain(PAIRS).chain(EXAMPLES) {
             let a = admit(source).unwrap();
+            let native = compile(&a).unwrap();
+            // 用了公理的出不了自己能跑的程序：外面的函数没有地方放。
             if a.program().axioms().next().is_some() {
+                assert!(executable(&native).unwrap_err().contains("不带 --exe"));
                 continue;
             }
-            let native = compile(&a).unwrap();
             let exe = dir.join(&native.name);
             std::fs::write(&exe, executable(&native).unwrap()).unwrap();
             std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -447,7 +624,7 @@ mod on_linux {
                 if texts.iter().any(|t| t.contains('\0')) {
                     continue;
                 }
-                let (want, status) = match call_on_this_stack(&a, &texts.iter().map(String::as_str).collect::<Vec<_>>()).0 {
+                let (want, status) = match call_with_on_this_stack(&a, &texts.iter().map(String::as_str).collect::<Vec<_>>(), &outside).0 {
                     Ok(d) => {
                         let mut out = Vec::new();
                         shown(&d, &mut out);
@@ -542,6 +719,115 @@ out:
         // 链接器一句话都没有（没有“栈可以执行”的警告），出来的程序算出 1 × 100 + 4 + 7 + 7。
         assert_eq!(tool("ld", &["-o", "linked", "caller.o", "probes.o"]), "");
         assert_eq!(run(&mut Command::new(dir.join("linked"))).status.code(), Some(118));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 用了公理的探针：外面的函数也是别人写的（还是一段汇编），照说好的约定收两个地址。
+    /// 两个都先看一眼栈有没有对齐——没有就以 77 结束。
+    const OUTSIDE: &str = r#"
+    .intel_syntax noprefix
+    .globl _start
+    .globl wye_axiom_host_bits
+    .globl wye_axiom_url_host
+    .text
+# 交出给它的那段文字的字节数。
+wye_axiom_host_bits:
+    lea rax, [rsp + 8]
+    test al, 15
+    jnz crooked
+    mov rax, [rdi + 8]
+    mov [rsi], rax
+    ret
+# 交出 Some(给它的那段文字里从第 7 个字节起的 4 个字节)。
+wye_axiom_url_host:
+    lea rax, [rsp + 8]
+    test al, 15
+    jnz crooked
+    mov rax, [rdi]
+    add rax, 7
+    mov qword ptr [rsi], 1
+    mov [rsi + 8], rax
+    mov qword ptr [rsi + 16], 4
+    ret
+crooked:
+    mov edi, 77
+    mov eax, 60
+    syscall
+_start:
+    lea rdi, [rip + allow]
+    lea rsi, [rip + out]
+    call wye_allow_line
+    test rax, rax
+    jne bad
+    lea rbx, [rip + out]
+    cmp qword ptr [rbx], 1
+    jne bad
+    mov r12, [rbx + 8]
+    lea rdi, [rip + proxy]
+    lea rsi, [rip + out]
+    call wye_proxy_pass_line
+    test rax, rax
+    jne bad
+    cmp qword ptr [rbx], 1
+    jne bad
+    # 主机位的个数，加上主机名的字节数的十倍，加上主机名的头一个字节。
+    mov rdi, [rbx + 16]
+    imul rdi, rdi, 10
+    add rdi, r12
+    mov rax, [rbx + 8]
+    movzx rax, byte ptr [rax]
+    add rdi, rax
+    mov eax, 60
+    syscall
+bad:
+    mov edi, 99
+    mov eax, 60
+    syscall
+    .data
+line1:
+    .ascii "allow 203.0.113.0/24;"
+line2:
+    .ascii "proxy_pass http://blue:8080/;"
+allow:
+    .quad line1, 21
+proxy:
+    .quad line2, 29
+out:
+    .space 64
+    .section .note.GNU-stack,"",@progbits
+"#;
+
+    #[test]
+    #[ignore]
+    fn the_object_file_asks_the_linker_for_the_outside_functions() {
+        let dir = scratch("outside");
+        let probes: Vec<_> = [EXAMPLES[0], EXAMPLES[4], EXAMPLES[3]].iter().map(|text| compile(&admit(text).unwrap()).unwrap()).collect();
+        assert_eq!([probes[0].name.as_str(), probes[1].name.as_str(), probes[2].name.as_str()], ["allow_line", "proxy_pass_line", "passwd_line"]);
+        std::fs::write(dir.join("probes.o"), object(&probes).unwrap()).unwrap();
+        std::fs::write(dir.join("outside.s"), OUTSIDE).unwrap();
+        let tool = |name: &str, args: &[&str]| {
+            let out = run(Command::new(name).args(args).current_dir(&dir));
+            let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{name}：{said}");
+            said
+        };
+        // 外面的两个函数是“要别人给”的符号；要填的地方一处一行，写的是“调用这个函数”。
+        let symbols = tool("readelf", &["-sW", "probes.o"]);
+        for name in ["wye_axiom_host_bits", "wye_axiom_url_host"] {
+            let row: Vec<&str> = symbols.lines().find(|l| l.ends_with(name)).unwrap_or_else(|| panic!("{symbols}")).split_whitespace().collect();
+            assert_eq!(row[1..7], ["0000000000000000", "0", "NOTYPE", "GLOBAL", "DEFAULT", "UND"], "{symbols}");
+        }
+        let fills = tool("readelf", &["-rW", "probes.o"]);
+        let sites: usize = probes.iter().flat_map(|p| &p.outside).map(|c| c.sites.len()).sum();
+        assert!(sites == 2 && fills.contains("'.rela.text' at offset") && fills.contains("contains 2 entries"), "{fills}");
+        assert!(fills.contains("R_X86_64_PLT32") && fills.contains("wye_axiom_host_bits - 4") && fills.contains("wye_axiom_url_host - 4"), "{fills}");
+        // 少了外面的函数接不起来，链接器会说缺的是哪一个。
+        assert_eq!(tool("as", &["--64", "outside.s", "-o", "outside.o"]), "");
+        let alone = run(Command::new("ld").args(["-o", "alone", "probes.o"]).current_dir(&dir));
+        assert!(!alone.status.success() && String::from_utf8_lossy(&alone.stderr).contains("wye_axiom_host_bits"), "{alone:?}");
+        // 接上以后：21 个字节里地址那一段是 14 个字节，主机名 blue 是 4 个字节，b 是 98。
+        assert_eq!(tool("ld", &["-o", "linked", "outside.o", "probes.o"]), "");
+        assert_eq!(run(&mut Command::new(dir.join("linked"))).status.code(), Some(14 + 40 + 98));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

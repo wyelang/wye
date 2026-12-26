@@ -16,8 +16,11 @@
 //!
 //! 每次往帧里写，写的是哪一格、那一格有几个字都在手上（[`Slot`]），写之前比过：
 //! 核心表示里的类型要是对不上，这里是拒绝编译，不是写到别处去。
+//!
+//! 公理（函数体在程序外面）是这段机器码唯一往外调用的地方，见 [`Cx::outside`]：
+//! 参数和放结果的地方都在帧里，照 System V 的约定把两个地址交过去；回来以后，它交出来的值照契约一样一样看过才用。
 
-use wye_core::ir::{BinOp, Block, Expr, ExprKind, Iter, LocalId, Pat, Program, Stmt, UnOp};
+use wye_core::ir::{BinOp, Block, Expr, ExprKind, FnContract, Function, Iter, LocalId, Outside, Pat, Program, Stmt, UnOp};
 use wye_core::stdlib::{Func, Variant};
 use wye_core::ty::Ty;
 
@@ -107,7 +110,12 @@ pub struct Made {
     pub stack: u64,
     /// 结果占几个字。
     pub out_words: u64,
+    /// 调用外面的函数的地方：（机器码里的第几个字节，是第几个函数）。那四个字节留着零，等接这段机器码的一方来填。
+    pub outside: Vec<(usize, usize)>,
 }
+
+/// 调用公理时，参数里的一段文字：前面那几个标记都对得上的时候，它才在。
+type Held = (Vec<(Mem, i32)>, Slot);
 
 struct Cx<'p> {
     p: &'p Program,
@@ -128,6 +136,8 @@ struct Cx<'p> {
     broken: Label,
     /// 写在程序里的文字，放在机器码后面。
     lits: Vec<(Vec<u8>, Label)>,
+    /// 调用外面的函数之前，栈指针存在这一格里。没有用公理的探针没有这一格。
+    rsp: Option<Slot>,
 }
 
 fn take(next: &mut u64, words: u64) -> R<Slot> {
@@ -143,10 +153,18 @@ pub fn compile(p: &Program) -> R<Made> {
     if !p.is_probe() {
         return Err(format!("{} 是一项检查，不是探针：检查由节点解释执行，不出机器码", p.name));
     }
-    if let Some((_, axiom)) = p.axioms().next() {
-        return Err(format!("{} 用了公理 `{}`：直接出机器码的后端这一版还不收用了公理的探针（外面的代码怎么接还没有做），先用 wye rust", p.name, axiom.name));
-    }
     let starts = p.starts().ok_or("函数的变量个数和变量表对不上")?;
+    for (k, axiom) in p.axioms() {
+        // 它交出来的文字要能查出是从哪里来的：只能是从给它的文字里切的。一段文字都不给它，它就没有地方可切。
+        let given = (starts[k]..starts[k] + axiom.params).any(|id| p.locals.get(id as usize).is_some_and(|l| l.ty.has_text()));
+        if axiom.ret.has_text() && !given {
+            return Err(format!(
+                "{} 用了公理 `{}`：它交出文字，却没有一个带文字的参数。直接出机器码的后端只收“交出来的文字是从参数里切下来的”这一种——\
+                 机器码后面没有 Rust 编译器看着，外面给的地址要能当场查出来历。这样的公理先用 wye rust",
+                p.name, axiom.name
+            ));
+        }
+    }
     // 帧的前半段：每个变量一格，交结果的地方的地址一格，每个函数（和程序体）交出来的值各一格。
     let mut next = 0;
     let mut locals = Vec::with_capacity(p.locals.len());
@@ -157,6 +175,7 @@ pub fn compile(p: &Program) -> R<Made> {
         return odd();
     }
     let out = take(&mut next, 1)?;
+    let rsp = if p.axioms().next().is_some() { Some(take(&mut next, 1)?) } else { None };
     let mut a = Asm::new();
     // 入口就是第一个字节：从这里跳到后面开帧的那一段（帧有多大，要等全部编完才知道）。
     let prologue = a.label();
@@ -167,7 +186,7 @@ pub fn compile(p: &Program) -> R<Made> {
     }
     let main = units[p.funcs.len()];
     let (rt, broken) = (Rt::new(&mut a), a.label());
-    let mut cx = Cx { p, a, rt, locals, starts, units, unit: p.funcs.len(), loops: Vec::new(), top: next, high: next, broken, lits: Vec::new() };
+    let mut cx = Cx { p, a, rt, locals, starts, units, unit: p.funcs.len(), loops: Vec::new(), top: next, high: next, broken, lits: Vec::new(), rsp };
 
     // 程序体。
     let finish = cx.a.label();
@@ -177,6 +196,10 @@ pub fn compile(p: &Program) -> R<Made> {
     cx.a.jmp(finish);
     // 各个函数。算到一半的值各用各的一段：调用的一方手里还拿着的，不会被它调用的函数踩掉。
     for (k, f) in p.funcs.iter().enumerate() {
+        // 公理的函数体不在这里。
+        if f.outside.is_some() {
+            continue;
+        }
         let unit = cx.units[k];
         cx.unit = k;
         cx.top = cx.high;
@@ -191,6 +214,7 @@ pub fn compile(p: &Program) -> R<Made> {
     // 入口：两个参数，照 System V 的约定在 Rdi、Rsi 里。
     // Rdi 指着各段文字（每段两个字：地址、字节数），Rsi 指着放结果的地方。
     let Cx { mut a, locals, high: frame, lits, .. } = cx;
+    let outside = std::mem::take(&mut a.outside);
     a.bind(prologue);
     a.push(Rbp);
     // 开出帧来。一个字一个字地压零：又清了零，又是从高往低一页一页碰过去的（有的系统要求栈这样长）。
@@ -239,8 +263,10 @@ pub fn compile(p: &Program) -> R<Made> {
     }
     // 帧之外压在栈上的：进来时存下的 Rbp；一个函数套一个函数调用下去，每层一个返回地址（只能调用排在前面的，最多套这么多层）；
     // 最里面再调用处理文字的那几段，最深的一条是“收进数组”：它的返回地址、它压的三个字、“切下一段”的返回地址和压的一个字、“找”的返回地址。
-    let stack = frame + 8 * (1 + p.funcs.len() as u64 + 7);
-    Ok(Made { code: a.finish()?, frame, stack, out_words: main.ret.words })
+    // 调用外面的函数比这条浅：为了对齐最多空出一个字，再加一个返回地址。它自己用多少栈不在这个数里——那是外面的代码，这里看不到。
+    let nested = p.funcs.iter().filter(|f| f.outside.is_none()).count() as u64;
+    let stack = frame + 8 * (1 + nested + 7);
+    Ok(Made { code: a.finish()?, frame, stack, out_words: main.ret.words, outside })
 }
 
 /// 交出一个字、直接留在 Rax 里的那几个函数。
@@ -1006,7 +1032,7 @@ impl Cx<'_> {
     fn invoke(&mut self, k: usize, args: &[Expr], to: Slot) -> R<()> {
         let (Some(f), Some(start), Some(unit)) = (self.p.funcs.get(k), self.starts.get(k).copied(), self.units.get(k).copied()) else { return odd() };
         // 只能调用排在前面的：几丁核对过，这里再看一眼。变量只有一份，靠的就是没有递归。
-        if k >= self.unit || f.outside.is_some() || args.len() != f.params as usize {
+        if k >= self.unit || args.len() != f.params as usize {
             return odd();
         }
         let mark = self.top;
@@ -1021,9 +1047,248 @@ impl Cx<'_> {
         for (got, param) in given {
             self.copy(got, param, param.words)?;
         }
-        self.a.call(unit.entry);
+        match f.outside {
+            Some(outside) => self.outside(k, f, outside, start, unit.ret)?,
+            None => self.a.call(unit.entry),
+        }
         self.copy(unit.ret, to, unit.ret.words)?;
         self.top = mark;
         Ok(())
     }
+
+    // ── 外面的函数 ────────────────────────────────────────
+
+    /// 调用第 `k` 个函数，它是一条公理：函数体在程序外面。参数已经放进它的那几个变量里了。
+    ///
+    /// 外面的函数照 System V 的约定收两个地址：
+    ///
+    /// ```c
+    /// void wye_axiom_名字(const uint64_t *args, uint64_t *out);
+    /// ```
+    ///
+    /// `args` 指着各个参数，一个挨一个，摆法和探针的结果一样；`out` 指着放结果的地方，进去之前清成了零。
+    /// 这两个地址都在探针自己的帧里。
+    ///
+    /// 它是信着的，可它交出来的值回来以后要一样一样看过（不对就是没有结果）：
+    /// 标记和布尔值只能是 0 或 1；数要在它保证的范围里、合它保证的每一条关系；文字不超过它说的最长多少，
+    /// 而且**是从这一次给它的某一段文字里切下来的**、切在字符的边界上（空的文字不问来历，地址换成我们自己的）。
+    /// 最后这一条比解释器和写成 Rust 的那一条路都严：那两边文字是有主的值，这里只有一个地址，不查就不知道它指着什么。
+    fn outside(&mut self, k: usize, f: &Function, outside: Outside, start: LocalId, out: Slot) -> R<()> {
+        let (Some(saved), Some(contract)) = (self.rsp, &f.contract) else { return odd() };
+        if out.words != words(&f.ret)? || out.words == 0 {
+            return odd();
+        }
+        // 参数就是这个函数的那几个变量：在帧里本来就一个挨一个。
+        let mut held = Vec::new();
+        let mut params = Vec::with_capacity(f.params as usize);
+        for id in start..start + f.params {
+            let (slot, Some(local)) = (self.local(id)?, self.p.locals.get(id as usize)) else { return odd() };
+            if params.last().is_some_and(|last: &Slot| u64::from(last.off) + 8 * last.words != u64::from(slot.off)) {
+                return odd();
+            }
+            texts_in(&local.ty, slot, &mut Vec::new(), &mut held)?;
+            params.push(slot);
+        }
+        if out.words <= 4 {
+            for i in 0..out.words {
+                self.a.storei(out.word(i)?, 0);
+            }
+        } else {
+            self.a.lea(Rdi, out.word(0)?);
+            self.a.movi(Rcx, out.words as i64);
+            self.a.movi(Rax, 0);
+            self.a.rep_stosq();
+        }
+        // 约定要求调用的那一刻栈指针是 16 的倍数。它现在在哪里要看是从多深的函数里来的：先存下，压齐，回来再放回去。
+        self.a.store(saved.word(0)?, Rsp);
+        self.a.alui(Alu::And, Rsp, -16);
+        self.a.lea(Rdi, params.first().map_or(Ok(at(Rbp, 0)), |first| first.word(0))?);
+        self.a.lea(Rsi, out.word(0)?);
+        self.a.call_outside(k);
+        self.a.load(Rsp, saved.word(0)?);
+
+        self.sound(&f.ret, out, outside.max, &held)?;
+        self.promised(contract, f, &params, out)
+    }
+
+    /// 外面交出来的值，形状对不对：标记、布尔值、文字。不对就没有结果。
+    fn sound(&mut self, ty: &Ty, got: Slot, max: Option<u64>, held: &[Held]) -> R<()> {
+        if got.words != words(ty)? {
+            return odd();
+        }
+        match ty {
+            Ty::Int => {}
+            Ty::Bool => {
+                self.a.alui_m(Alu::Cmp, got.word(0)?, 1);
+                self.a.jcc(Cc::A, self.broken);
+            }
+            Ty::Str => self.cut(got, max.ok_or(ODD)?, held)?,
+            Ty::Option(inner) => {
+                let end = self.a.label();
+                self.a.alui_m(Alu::Cmp, got.word(0)?, 1);
+                self.a.jcc(Cc::A, self.broken);
+                // 比 1 小：是 None，后面的字不看。
+                self.a.jcc(Cc::B, end);
+                self.sound(inner, got.part(1, words(inner)?)?, max, held)?;
+                self.a.bind(end);
+            }
+            Ty::Result(ok, err) => {
+                let (other, end) = (self.a.label(), self.a.label());
+                self.a.alui_m(Alu::Cmp, got.word(0)?, 1);
+                self.a.jcc(Cc::A, self.broken);
+                self.a.jcc(Cc::E, other);
+                self.sound(ok, got.part(1, words(ok)?)?, max, held)?;
+                self.a.jmp(end);
+                self.a.bind(other);
+                self.sound(err, got.part(1, words(err)?)?, max, held)?;
+                self.a.bind(end);
+            }
+            Ty::Tuple(items) => {
+                let mut skip = 0;
+                for item in items {
+                    let width = words(item)?;
+                    self.sound(item, got.part(skip, width)?, max, held)?;
+                    skip += width;
+                }
+            }
+            _ => return odd(),
+        }
+        Ok(())
+    }
+
+    /// 外面交出来的一段文字：不超过 `max` 字节；不是空的，就得整个落在给它的某一段文字里面，两头都切在字符的边界上。
+    fn cut(&mut self, got: Slot, max: u64, held: &[Held]) -> R<()> {
+        let (empty, fine) = (self.a.label(), self.a.label());
+        // R8 是它的地址，R9 是它的字节数。
+        self.a.load(R9, got.word(1)?);
+        self.a.movi(Rcx, i64::try_from(max).map_err(|_| ODD)?);
+        self.a.alu(Alu::Cmp, R9, Rcx);
+        self.a.jcc(Cc::A, self.broken);
+        self.a.test(R9, R9);
+        self.a.jcc(Cc::E, empty);
+        self.a.load(R8, got.word(0)?);
+        for (conds, text) in held {
+            let next = self.a.label();
+            for (tag, want) in conds {
+                self.a.alui_m(Alu::Cmp, *tag, *want);
+                self.a.jcc(Cc::Ne, next);
+            }
+            // 从这一段的开头数，它从第几个字节开始（地址在前面的话，减出来是个极大的数）；从那里到末尾还得装得下它。
+            self.a.mov(Rax, R8);
+            self.a.alu_m(Alu::Sub, Rax, text.word(0)?);
+            self.a.load(Rcx, text.word(1)?);
+            self.a.alu(Alu::Cmp, Rax, Rcx);
+            self.a.jcc(Cc::A, next);
+            self.a.alu(Alu::Sub, Rcx, Rax);
+            self.a.alu(Alu::Cmp, R9, Rcx);
+            self.a.jcc(Cc::A, next);
+            // 在里面。头一个字节不能是一个字符的后半截；它后面要是还有字节，那一个也不能是。
+            // 这两个字节都在给它的那段文字里，读得到。
+            self.a.loadb(Rax, at(R8, 0));
+            self.a.alui(Alu::And, Rax, 0xC0);
+            self.a.alui(Alu::Cmp, Rax, 0x80);
+            self.a.jcc(Cc::E, self.broken);
+            self.a.alu(Alu::Cmp, R9, Rcx);
+            self.a.jcc(Cc::E, fine);
+            self.a.loadb(Rax, at2(R8, R9, 0));
+            self.a.alui(Alu::And, Rax, 0xC0);
+            self.a.alui(Alu::Cmp, Rax, 0x80);
+            self.a.jcc(Cc::E, self.broken);
+            self.a.jmp(fine);
+            self.a.bind(next);
+        }
+        // 哪一段里都没有：不知道它指着什么。
+        self.a.jmp(self.broken);
+        self.a.bind(empty);
+        // 空的文字没有人去读它指着的地方，可拿到结果的一方要的是一个正经的地址：换成我们自己的。
+        let l = self.lit("");
+        self.a.lea_label(Rax, l);
+        self.a.store(got.word(0)?, Rax);
+        self.a.bind(fine);
+        Ok(())
+    }
+
+    /// 公理保证的事，在它这一次交出来的数上成不成立：结果的范围，和结果同参数之间的每一条关系。
+    ///
+    /// 关系是 `constant + result × 结果 + Σ 系数 × 参数 ≤ 0`。和解释器一样用两个字宽的数算、照同样的先后加；
+    /// 两个字也装不下就当作不成立。
+    fn promised(&mut self, c: &FnContract, f: &Function, params: &[Slot], out: Slot) -> R<()> {
+        if c.ensures.is_none() && c.promises.is_empty() {
+            return Ok(());
+        }
+        // 只有交出一个整数的能保证这些。
+        if f.ret != Ty::Int {
+            return odd();
+        }
+        if let Some(range) = c.ensures {
+            self.a.load(Rax, out.word(0)?);
+            self.a.movi(Rcx, range.lo);
+            self.a.alu(Alu::Cmp, Rax, Rcx);
+            self.a.jcc(Cc::L, self.broken);
+            self.a.movi(Rcx, range.hi);
+            self.a.alu(Alu::Cmp, Rax, Rcx);
+            self.a.jcc(Cc::G, self.broken);
+        }
+        for rel in &c.promises {
+            let mut terms = vec![(rel.result, out.word(0)?)];
+            for (i, coef) in &rel.terms {
+                match params.get(*i as usize) {
+                    Some(param) if param.words == 1 => terms.push((*coef, param.word(0)?)),
+                    _ => return odd(),
+                }
+            }
+            // 加到哪里了：低的一个字在 R8，高的在 R9。
+            self.a.movi(R8, rel.constant);
+            self.a.movi(R9, if rel.constant < 0 { -1 } else { 0 });
+            for (coef, value) in terms {
+                self.a.movi(Rax, coef);
+                self.a.load(Rcx, value);
+                self.a.imul_wide(Rcx);
+                self.a.alu(Alu::Add, R8, Rax);
+                self.a.alu(Alu::Adc, R9, Rdx);
+                self.a.jcc(Cc::O, self.broken);
+            }
+            // 不超过 0：是负的，或者两个字都是零。
+            let fine = self.a.label();
+            self.a.test(R9, R9);
+            self.a.jcc(Cc::S, fine);
+            self.a.jcc(Cc::Ne, self.broken);
+            self.a.test(R8, R8);
+            self.a.jcc(Cc::Ne, self.broken);
+            self.a.bind(fine);
+        }
+        Ok(())
+    }
+}
+
+/// 一个值里的各段文字，和它们各自在的条件（外面套着的 `Option`、`Result` 的标记是几）。
+fn texts_in(ty: &Ty, at: Slot, conds: &mut Vec<(Mem, i32)>, out: &mut Vec<Held>) -> R<()> {
+    if at.words != words(ty)? {
+        return odd();
+    }
+    match ty {
+        Ty::Str => out.push((conds.clone(), at)),
+        Ty::Option(inner) => {
+            conds.push((at.word(0)?, 1));
+            texts_in(inner, at.part(1, words(inner)?)?, conds, out)?;
+            conds.pop();
+        }
+        Ty::Result(ok, err) => {
+            for (tag, inner) in [(0, ok), (1, err)] {
+                conds.push((at.word(0)?, tag));
+                texts_in(inner, at.part(1, words(inner)?)?, conds, out)?;
+                conds.pop();
+            }
+        }
+        Ty::Tuple(items) => {
+            let mut skip = 0;
+            for item in items {
+                let width = words(item)?;
+                texts_in(item, at.part(skip, width)?, conds, out)?;
+                skip += width;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }

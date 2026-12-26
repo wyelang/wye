@@ -332,6 +332,15 @@ fn native(args: &[String]) -> ExitCode {
             if layout {
                 lines.extend(wye_native::layout(&native.ret)?.lines().map(|l| format!("    {l}")));
             }
+            for called in &native.outside {
+                lines.push(format!("    要外面给的函数 wye_axiom_{}(args, out)：给它 {} 个字，它交 {} 个字；它用的栈不算在上面", called.name, called.arg_words, called.out_words));
+                if layout {
+                    lines.push("      args 指着的：".into());
+                    lines.extend(wye_native::layout_args(&called.params)?.lines().map(|l| format!("      {l}")));
+                    lines.push("      out 指着的：".into());
+                    lines.extend(wye_native::layout(&called.ret)?.lines().map(|l| format!("      {l}")));
+                }
+            }
             made.push(native);
         }
         let file = if exe { wye_native::executable(&made[0])? } else { wye_native::object(&made)? };

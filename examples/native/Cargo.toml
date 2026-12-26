@@ -1,0 +1,10 @@
+# 把 `wye native` 出来的机器码接进一个 Rust 程序的例子。怎么编、怎么跑写在 src/main.rs 的开头。
+# 它自己是一个工作区：不跟着外面的 `cargo test` 走（它只能编给 x86-64 的 Linux）。
+[package]
+name = "wye-native-example"
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
