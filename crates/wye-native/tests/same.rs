@@ -90,6 +90,15 @@ const WRITTEN: &[&str] = &[
     r#"probe bytes(p: Str max 40) -> ((Int, Int, Int), (Option<Str>, Option<Str>, Option<Str>, Option<Str>)) budget steps 1 total { let n = p.len(); let first = if n > 0 { p[0] } else { -1 }; let mut odd = 0; for i in 0..p.len() { if p[i] == b'.' || p[i] >= 0x80 || p[i] < b' ' { odd += 1; } } ((n, first, odd + b'\n' + b'\'' + b'\\' + b'\0'), (p.substr(1, 2), p.substr(n, 0), p.substr(-1, 1), p.substr(2, n))) }"#,
     // 一边走一边记下位置，出了循环拿这个位置去切；去掉两头空白以后的那一段也能按字节看。
     r#"probe cursor(p: Str max 40) -> (Int, Option<Str>, Option<Str>) budget steps 1 total { let t = p.trim(); let mut at = 0; for i in 0..t.len() { if t[i] == b'=' { at = i; break; } } let last = if t.len() > 0 { t[t.len() - 1] } else { 0 }; (at + last, t.substr(at, t.len() - at), t.substr(0, at)) }"#,
+    // 自己定义的类型：struct 里放着 enum，装在 Result 里交出去；模式里拆 struct、对 enum 的每一种情况、多选一。
+    r#"struct Token { kind: Kind, text: Str } enum Kind { Name, Number, Equals } enum LexError { Empty, BadChar(Int, Int) }
+       fn classify(word: Str) -> Result<Token, LexError> { if word.len() < 1 { return Err(LexError::Empty); } if word == "=" { return Ok(Token { kind: Kind::Equals, text: word }); } match word.parse_int() { Some(_) => Ok(Token { kind: Kind::Number, text: word }), None => { let first = word[0]; if first < b'a' || first > b'z' { return Err(LexError::BadChar(0, first)); } Ok(Token { kind: Kind::Name, text: word }) } } }
+       probe tokens(p: Str max 60) -> (Result<Token, LexError>, Int) budget steps 1 total { let r = classify(p.trim()); let n = match r { Ok(Token { kind: Kind::Name, text: t }) => t.len(), Ok(Token { kind: Kind::Number | Kind::Equals, text: _ }) => -1, Err(LexError::Empty) => -2, Err(LexError::BadChar(at, byte)) => at + byte }; (r, n) }"#,
+    // struct 套 struct，一层层取成员；各种情况宽窄不一样的 enum 放在可变的变量里；只有一种情况的 enum；
+    // 自己定义的类型放进数组、交给泛型函数、装在 Option 里。
+    r#"struct Pair { left: Str, right: Str } struct Line { key: Pair, n: Int, flag: Bool } enum Shape { Dot, Wide(Str, Int, Str), Thin(Bool) } enum Wrap { Only(Int, Str) }
+       fn pick<T>(first: Bool, a: T, b: T) -> T { if first { a } else { b } }
+       probe records(p: Str max 60) -> (Shape, Wrap, Line, Option<Pair>) budget steps 1 total { let pair = match p.split_once("=") { Some((l, r)) => Pair { left: l, right: r }, None => Pair { left: p, right: "" } }; let line = Line { key: pair, n: pair.left.len(), flag: pair.right.is_empty() }; let mut shape = Shape::Dot; if line.flag { shape = Shape::Thin(line.n > 3); } else if line.n > 0 { shape = Shape::Wide(line.key.left, line.n, line.key.right); } let Wrap::Only(n, t) = Wrap::Only(line.n, line.key.right); let all = [pair, Pair { left: t, right: pair.left }]; let chosen = pick(line.flag, all[0], all[1]); (shape, Wrap::Only(n + 1, chosen.left), Line { key: chosen, n: -n, flag: !line.flag }, if n > 2 { Some(all[1]) } else { None }) }"#,
 ];
 
 /// 用了公理的探针。外面的那几个函数见 [`outside`]。
@@ -354,6 +363,7 @@ const EXAMPLES: &[&str] = &[
     include_str!("../../../examples/probes/quoted_line.wye"),
     // 后面只在 Linux 上跑的那几条是按位置取前面几个的：新的样例接在最后。
     include_str!("../../../examples/probes/next_token.wye"),
+    include_str!("../../../examples/probes/token_or_error.wye"),
 ];
 
 /// 用了模块的探针：函数写在另一个文件里，其中一个又调用了同一个模块里的另一个。
@@ -548,6 +558,30 @@ fn the_layout_is_spelled_out() {
          \x20 第 6 个字：结果里面的值的第 2 个成员是 Err 时里面的值的字节数\n"
     );
     assert!(wye_native::layout(&Ty::seq(Ty::Str)).is_err() && wye_native::words(&Ty::Finding).is_err());
+    // 自己定义的类型：struct 是成员一个挨一个；enum 前面多一个字，说是第几种情况。
+    let tokens = admit(WRITTEN.iter().find(|t| t.contains("probe tokens")).unwrap()).unwrap();
+    let Ty::Tuple(parts) = &tokens.program().ret else { panic!() };
+    assert_eq!(wye_native::words(&parts[0]), Ok(4));
+    assert_eq!(
+        wye_native::layout(&parts[0]).unwrap(),
+        "  第 0 个字：结果是哪一种（0 是 Ok，1 是 Err）\n\
+         \x20 第 1 个字：结果是 Ok 时里面的值的 kind 成员是哪一种（0 是 Name，1 是 Number，2 是 Equals）\n\
+         \x20 第 2 个字：结果是 Ok 时里面的值的 text 成员的地址\n\
+         \x20 第 3 个字：结果是 Ok 时里面的值的 text 成员的字节数\n\
+         \x20 第 1 个字：结果是 Err 时里面的值是哪一种（0 是 Empty，1 是 BadChar）\n\
+         \x20 第 2 个字：结果是 Err 时里面的值是 BadChar 时的第 0 个值（整数）\n\
+         \x20 第 3 个字：结果是 Err 时里面的值是 BadChar 时的第 1 个值（整数）\n"
+    );
+    // 只有一种情况的 enum 没有那个字；各种情况宽窄不一样的，留的是最宽的那一个。
+    let records = admit(WRITTEN.iter().find(|t| t.contains("probe records")).unwrap()).unwrap();
+    let Ty::Tuple(parts) = &records.program().ret else { panic!() };
+    assert_eq!(parts.iter().map(|t| wye_native::words(t).unwrap()).collect::<Vec<_>>(), [6, 3, 6, 5]);
+    assert_eq!(
+        wye_native::layout(&parts[1]).unwrap(),
+        "  第 0 个字：结果的第 0 个值（整数）\n\
+         \x20 第 1 个字：结果的第 1 个值的地址\n\
+         \x20 第 2 个字：结果的第 1 个值的字节数\n"
+    );
     // 给外面的函数的那一块：各个参数一个挨一个。
     assert_eq!(
         wye_native::layout_args(&[Ty::Int, Ty::option(Ty::Str)]).unwrap(),
@@ -569,6 +603,7 @@ mod on_linux {
     use std::process::{Command, Output};
 
     use super::*;
+    use wye_core::ty::Ty;
     use wye_native::{executable, object};
 
     fn scratch(name: &str) -> PathBuf {
@@ -588,35 +623,59 @@ mod on_linux {
         panic!("文件一直在忙：{command:?}");
     }
 
-    /// 那个程序印出来的样子：文字是原样的字节夹在引号中间。
-    fn shown(d: &Datum, out: &mut Vec<u8>) {
-        let wrapped = |open: &str, x: &Datum, out: &mut Vec<u8>| {
+    /// 那个程序印出来的样子：文字是原样的字节夹在引号中间；自己定义的类型照 Wye 里造它的写法。
+    fn shown(d: &Datum, ty: &Ty, out: &mut Vec<u8>) {
+        let wrapped = |open: &str, x: &Datum, ty: &Ty, out: &mut Vec<u8>| {
             out.extend_from_slice(open.as_bytes());
-            shown(x, out);
+            shown(x, ty, out);
             out.push(b')');
         };
-        match d {
-            Datum::Int(n) => out.extend_from_slice(n.to_string().as_bytes()),
-            Datum::Bool(b) => out.extend_from_slice(b.to_string().as_bytes()),
-            Datum::Str(s) => {
+        let listed = |items: &[Datum], tys: &[Ty], names: &[String], out: &mut Vec<u8>| {
+            assert_eq!(items.len(), tys.len());
+            for (i, (item, ty)) in items.iter().zip(tys).enumerate() {
+                if i > 0 {
+                    out.extend_from_slice(b", ");
+                }
+                if let Some(name) = names.get(i) {
+                    out.extend_from_slice(format!("{name}: ").as_bytes());
+                }
+                shown(item, ty, out);
+            }
+        };
+        match (d, ty) {
+            (Datum::Int(n), Ty::Int) => out.extend_from_slice(n.to_string().as_bytes()),
+            (Datum::Bool(b), Ty::Bool) => out.extend_from_slice(b.to_string().as_bytes()),
+            (Datum::Str(s), Ty::Str) => {
                 out.push(b'"');
                 out.extend_from_slice(s.as_bytes());
                 out.push(b'"');
             }
-            Datum::None => out.extend_from_slice(b"None"),
-            Datum::Some(x) => wrapped("Some(", x, out),
-            Datum::Ok(x) => wrapped("Ok(", x, out),
-            Datum::Err(x) => wrapped("Err(", x, out),
-            Datum::Tuple(items) => {
+            (Datum::None, Ty::Option(_)) => out.extend_from_slice(b"None"),
+            (Datum::Some(x), Ty::Option(t)) => wrapped("Some(", x, t, out),
+            (Datum::Ok(x), Ty::Result(t, _)) => wrapped("Ok(", x, t, out),
+            (Datum::Err(x), Ty::Result(_, e)) => wrapped("Err(", x, e, out),
+            (Datum::Tuple(items), Ty::Unit) if items.is_empty() => out.extend_from_slice(b"()"),
+            (Datum::Tuple(items), Ty::Tuple(tys)) => {
                 out.push(b'(');
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        out.extend_from_slice(b", ");
-                    }
-                    shown(item, out);
-                }
+                listed(items, tys, &[], out);
                 out.push(b')');
             }
+            (Datum::Form(k, items), Ty::Def(def)) => {
+                let v = &def.variants()[*k as usize];
+                if def.record() {
+                    out.extend_from_slice(format!("{} {{ ", def.name()).as_bytes());
+                    listed(items, &v.fields, &v.names, out);
+                    out.extend_from_slice(b" }");
+                } else {
+                    out.extend_from_slice(format!("{}::{}", def.name(), v.name).as_bytes());
+                    if !items.is_empty() {
+                        out.push(b'(');
+                        listed(items, &v.fields, &[], out);
+                        out.push(b')');
+                    }
+                }
+            }
+            _ => panic!("值和类型对不上：{d:?} 不是 {ty}"),
         }
     }
 
@@ -660,7 +719,7 @@ mod on_linux {
                 let (want, status) = match call_with_on_this_stack(&a, &texts.iter().map(String::as_str).collect::<Vec<_>>(), &outside).0 {
                     Ok(d) => {
                         let mut out = Vec::new();
-                        shown(&d, &mut out);
+                        shown(&d, &a.program().ret, &mut out);
                         out.push(b'\n');
                         (out, 0)
                     }

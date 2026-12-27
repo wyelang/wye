@@ -1,4 +1,4 @@
-//! `wye/examples/*.wye`：17 个样例四层都过，预算是按算出来的最坏情况写的，少给一步都过不了。
+//! `wye/examples/*.wye`：21 个样例四层都过，预算是按算出来的最坏情况写的，少给一步都过不了。
 
 use std::path::{Path, PathBuf};
 
@@ -29,7 +29,7 @@ fn sample_policy() -> Policy {
 /// 每个样例最坏要多少步、读进多少字节。价目表或者算法一变，这张表就会对不上：
 /// 那时要回头看的是 `wye_core::cost` 和 README 4.3，不是把新数字抄进来了事。
 /// 01、07、10 这三个数是对着价目表用手算过的（算式在 `rules.rs` 里同样写法的测试旁边）；其余的是钉在这里防止悄悄变化。
-const WORST: [(&str, u64, u64); 20] = [
+const WORST: [(&str, u64, u64); 21] = [
     // 第 17 个用了数组：64K 的文件，加上数组的 224 字节（变量 parts 一份，collect 交出来的那个值一份，各 7 × 16）。
     ("01_file_exists.wye", 69, 0),
     ("02_file_contains.wye", 8_280, 256 << 10),
@@ -52,12 +52,14 @@ const WORST: [(&str, u64, u64); 20] = [
     ("19_root_login_written_twice.wye", 2_644_127, (64 << 10) + (8 << 10)),
     // 第 20 个按字节看文字：256 行的数组和第 19 个一样大（两份，各 256 × 16）。
     ("20_odd_account_names.wye", 682_075, (64 << 10) + (8 << 10)),
+    // 第 21 个用了自己定义的类型：它们不占账上的内存（没有数组），步数里造一个值、取一个成员各是一步。
+    ("21_privileged_group_members.wye", 7_418_049, 64 << 10),
 ];
 
 #[test]
 fn every_example_has_a_worst_case_and_a_budget_that_covers_it() {
     let all = examples();
-    assert_eq!(all.len(), 20);
+    assert_eq!(all.len(), 21);
     let policy = sample_policy();
     for ((name, text), (want_name, steps, bytes)) in all.iter().zip(WORST) {
         assert_eq!(name, want_name);

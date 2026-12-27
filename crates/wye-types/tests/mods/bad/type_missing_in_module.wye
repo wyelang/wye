@@ -1,0 +1,6 @@
+// 期望 2:14 模块 `shapes` 里没有类型 `Circle`
+use shapes::{Circle, sum, Pair};
+check t() -> Finding budget steps 1000 total {
+    if sum(Pair { left: 1, right: 2 }) > 0 { }
+    Finding::pass()
+}

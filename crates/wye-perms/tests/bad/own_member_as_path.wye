@@ -1,0 +1,9 @@
+// 期望 6:29 路径只能直接写成字符串，这里是算出来的值
+struct Place { path: Str, at: Int }
+check t() -> Finding reads "/etc/hosts" budget steps 100000, bytes 4K total {
+    let p = Place { path: "/etc/hosts", at: 1 };
+    if p.at > 0 { }
+    let Ok(text) = fs::read(p.path, max: 4K) else { return Finding::skipped("x"); };
+    if text.is_empty() { }
+    Finding::pass()
+}

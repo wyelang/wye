@@ -1,0 +1,6 @@
+// 期望 2:102 一种情况最多带 16 个值
+enum Wide { Nil, Big(Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int) }
+check t() -> Finding budget steps 1000 total {
+    if 1 > 0 { }
+    Finding::pass()
+}

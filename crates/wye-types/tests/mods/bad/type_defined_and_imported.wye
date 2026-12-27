@@ -1,0 +1,7 @@
+// 期望 2:14 `Pair` 在这个文件里已经定义了
+use shapes::{Pair, sum};
+struct Pair { a: Int, b: Int }
+check t() -> Finding budget steps 1000 total {
+    if sum(Pair { left: 1, right: 2 }) > 0 { }
+    Finding::pass()
+}

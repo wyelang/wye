@@ -1,0 +1,4 @@
+struct Pair { left: Int, right: Int }
+enum Side { Left, Right }
+fn sum(p: Pair) -> Int { p.left + p.right }
+fn flip(s: Side) -> Side { match s { Side::Left => Side::Right, Side::Right => Side::Left } }

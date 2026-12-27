@@ -1,0 +1,3 @@
+// 期望 2:19 成员 `left` 后面少了 `: 类型`
+struct Pair { left, right: Int }
+check t() -> Finding total { Finding::pass() }

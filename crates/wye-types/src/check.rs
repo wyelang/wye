@@ -5,12 +5,16 @@
 //!
 //! 遇到第一个错就停。报错是写给模型看的，尽量说清楚该怎么改。
 
+use std::cell::Cell;
+use std::sync::Arc;
+
 use wye_core::cost::MAX_PARAMS;
 use wye_core::expand;
 use wye_core::ir::{self, At, LocalId};
 use wye_core::rules::{self, MAX_ARRAY, MAX_AXIOMS, MAX_AXIOM_STEPS, MAX_FUNCS, MAX_RELS};
-use wye_core::stdlib::{self, Func, Variant};
-use wye_core::ty::{Ty, MAX_TUPLE, MAX_TY_DEPTH, MAX_TY_NODES};
+use wye_core::stdlib::{self, Field, Func, Variant};
+use wye_core::ty::{DefError, Ty, TypeDef, VariantDef, MAX_FIELDS, MAX_TUPLE, MAX_TYPES, MAX_TY_DEPTH, MAX_TY_NODES, MAX_VARIANTS};
+use wye_core::walk;
 use wye_syntax::ast::{self, AssignOp, BinOp, ClauseKind, ExprKind, PatKind, StmtKind, TypeKind, UnOp};
 use wye_syntax::{Diag, Span};
 
@@ -28,7 +32,13 @@ fn too_big(span: Span) -> Diag {
 fn callable() -> String {
     format!("能调用的只有：{}", stdlib::functions().join("、"))
 }
-const TYPES: &str = "类型有：Int、Bool、Str、Option<T>、Result<T, E>、Seq<T>、Finding、FsError、Listener、Proc，元组，和数组 [T; max N]";
+const TYPES: &str = "类型有：Int、Bool、Str、Option<T>、Result<T, E>、Seq<T>、Finding、FsError、Listener、Proc，元组，和数组 [T; max N]。自己的类型要先定义，写在最外层：struct 名字 { 成员: 类型 } 或 enum 名字 { 变体, 变体(类型) }";
+
+/// 自己定义的类型不能叫这些名字：自带的类型，和不带类型名就能写的那几个变体。
+const RESERVED_TYPES: [&str; 16] = ["Int", "Bool", "Str", "Option", "Result", "Seq", "Finding", "Outcome", "Change", "FsError", "Listener", "Proc", "Some", "None", "Ok", "Err"];
+
+/// 类型为什么不能自己套自己。
+const NO_SELF: &str = "一个类型占多大，写下来的时候就得定得了：它里面不能有它自己，隔着 Option、元组或者别的类型也不行。要放一串同样的东西，用数组（放在变量里：let words: [Token; max 64] = …），或者边走边算、不存下来";
 
 /// 修复的结论怎么写。
 const OUTCOMES: &str = "修复的结论用 Outcome::done(回执, \"说明\")（改了，留下）、Outcome::reverted(回执, \"说明\")（没改成，改回去）、Outcome::nothing(\"说明\")（不用改）或 Outcome::failed(\"说明\")（没改成，什么都没动）来写";
@@ -43,7 +53,7 @@ fn once_name(ty: &Ty) -> &'static str {
 }
 
 /// 数组的成员只能是什么。
-const ITEMS: &str = "数组的成员只能是数据：Int、Bool、Str，和由它们拼成的 Option、Result、元组";
+const ITEMS: &str = "数组的成员只能是数据：Int、Bool、Str，和由它们拼成的 Option、Result、元组、自己定义的类型";
 
 /// 泛型函数照着用到的类型各出一份。所有泛型函数加起来最多出这么多份。
 pub const MAX_INSTANCES: usize = 256;
@@ -150,8 +160,8 @@ pub fn module_program(module: &ast::Module, others: &[ast::Module]) -> R<ir::Pro
 
 pub fn module_program_on_this_stack(module: &ast::Module, others: &[ast::Module]) -> R<ir::Program> {
     // 它引入的模块又引入了它自己的话，读进来的那一份不要：就是眼前这一个。
-    let mut files = vec![Source { module: Some(&module.name), uses: &module.uses, funcs: &module.funcs }];
-    files.extend(others.iter().filter(|m| m.name != module.name).map(|m| Source { module: Some(&m.name), uses: &m.uses, funcs: &m.funcs }));
+    let mut files = vec![Source { module: Some(&module.name), uses: &module.uses, types: &module.types, funcs: &module.funcs }];
+    files.extend(others.iter().filter(|m| m.name != module.name).map(|m| Source { module: Some(&m.name), uses: &m.uses, types: &m.types, funcs: &m.funcs }));
     let (mut cx, first) = prepare(&files, None, true)?;
     let mut units = helpers(&mut cx, &files, &first)?;
     for (j, f) in module.funcs.iter().enumerate() {
@@ -169,8 +179,8 @@ pub fn module_program_on_this_stack(module: &ast::Module, others: &[ast::Module]
     }
     instances(&mut cx, &mut units)?;
     // 没有程序体：一个空壳，只为了把函数照平常的办法排好、量一遍大小。
-    let shell = ir::Program { name: module.name.clone(), at: At::default(), params: Vec::new(), ret: Ty::Finding, contract: ir::Contract::default(), locals: Vec::new(), funcs: Vec::new(), body: ir::Block { stmts: Vec::new(), tail: None, ty: Ty::Unit }, proofs: Vec::new(), moving: false, invariants: Vec::new() };
-    link(shell, units.into_iter().flatten().collect(), Vec::new(), &cx.sigs, module.funcs.len(), false)
+    let shell = ir::Program { name: module.name.clone(), at: At::default(), params: Vec::new(), ret: Ty::Finding, contract: ir::Contract::default(), types: Vec::new(), locals: Vec::new(), funcs: Vec::new(), body: ir::Block { stmts: Vec::new(), tail: None, ty: Ty::Unit }, proofs: Vec::new(), moving: false, invariants: Vec::new() };
+    link(shell, units.into_iter().flatten().collect(), Vec::new(), &cx.sigs, module.funcs.len(), false, &cx.tnames)
 }
 
 /// 一起查的一个文件：程序自己，或者一个模块。
@@ -178,13 +188,14 @@ struct Source<'a> {
     /// 模块的名字；程序自己没有。
     module: Option<&'a str>,
     uses: &'a [ast::Use],
+    types: &'a [ast::TypeDef],
     funcs: &'a [ast::FnDef],
 }
 
 fn program(file: &ast::File, modules: &[ast::Module], available: bool) -> R<ir::Program> {
     let c = &file.check;
-    let mut files = vec![Source { module: None, uses: &file.uses, funcs: &file.funcs }];
-    files.extend(modules.iter().map(|m| Source { module: Some(&m.name), uses: &m.uses, funcs: &m.funcs }));
+    let mut files = vec![Source { module: None, uses: &file.uses, types: &file.types, funcs: &file.funcs }];
+    files.extend(modules.iter().map(|m| Source { module: Some(&m.name), uses: &m.uses, types: &m.types, funcs: &m.funcs }));
     let (mut cx, first) = prepare(&files, Some(c), available)?;
     // 先查模块：它们有错，用它们的程序也好不了。
     let mut units = helpers(&mut cx, &files, &first)?;
@@ -199,10 +210,11 @@ fn program(file: &ast::File, modules: &[ast::Module], available: bool) -> R<ir::
         units[k] = Some(cx.function(f, k)?);
     }
     cx.unused_imports()?;
+    cx.unused_types()?;
     all_called(&units, &calls, &cx.sigs, file.funcs.len())?;
     acyclic(&units, &cx.sigs)?;
     instances(&mut cx, &mut units)?;
-    link(program, units.into_iter().flatten().collect(), calls, &cx.sigs, file.funcs.len(), true)
+    link(program, units.into_iter().flatten().collect(), calls, &cx.sigs, file.funcs.len(), true, &cx.tnames)
 }
 
 /// 程序自己定义的函数都要被调用到。泛型函数照着某几种类型出的那一份被调用了，就算它被调用了。
@@ -254,20 +266,28 @@ fn instances(cx: &mut Cx, units: &mut Vec<Option<Unit>>) -> R<()> {
     Ok(())
 }
 
-/// 各个文件里的函数叫什么、收什么、交什么，和每个文件里看得见哪些函数。函数体还没看。
+/// 各个文件里的类型和函数：类型的定义查完；函数叫什么、收什么、交什么，和每个文件里看得见哪些函数。函数体还没看。
 /// 第 0 个文件是要查的那个（程序，或者单独查的模块），它的函数排在总表的最前面。
 /// 给出的 `Cx` 里，看得见的是第 0 个文件的那些。
 fn prepare<'a>(files: &[Source<'a>], check: Option<&ast::Check>, available: bool) -> R<(Cx<'a>, Vec<usize>)> {
-    let mut cx = Cx { locals: Vec::new(), vars: Vec::new(), scopes: Vec::new(), loops: 0, fuel: exhaust::FUEL, ret: Ty::Finding, fix: check.is_some_and(|c| c.fix), sigs: Vec::new(), defs: Vec::new(), bound: Vec::new(), open: false, comparable: Vec::new(), compared: Vec::new(), calls: Vec::new(), params: 0, files: Vec::new(), file: 0, modules: files.iter().filter_map(|f| f.module.map(str::to_string)).collect() };
+    let mut cx = Cx { locals: Vec::new(), vars: Vec::new(), scopes: Vec::new(), loops: 0, fuel: exhaust::FUEL, ret: Ty::Finding, fix: check.is_some_and(|c| c.fix), sigs: Vec::new(), defs: Vec::new(), bound: Vec::new(), open: false, comparable: Vec::new(), compared: Vec::new(), calls: Vec::new(), params: 0, files: Vec::new(), file: 0, modules: files.iter().filter_map(|f| f.module.map(str::to_string)).collect(), tdecls: Vec::new(), tdefs: Vec::new(), tnames: Vec::new(), tfiles: Vec::new(), owners: files.iter().map(|f| f.module.map(str::to_string)).collect() };
+    // 每句 use 指的是哪个文件。
+    let targets: Vec<Vec<usize>> = (0..files.len()).map(|i| targets(files, i, available)).collect::<R<_>>()?;
+    // 类型在前：函数的参数、返回值里要用到它们。
+    type_scopes(&mut cx, files, &targets)?;
+    define(&mut cx)?;
     let mut first = Vec::new();
     for (i, file) in files.iter().enumerate() {
         first.push(cx.sigs.len());
+        // 参数和返回值里写的类型，照这个文件里看得见的来认。
+        cx.file = i;
         let sigs = signatures(&mut cx, file, check.filter(|_| i == 0))?;
         cx.sigs.extend(sigs);
         cx.defs.extend(file.funcs.iter().map(|f| (f, i)));
     }
-    for i in 0..files.len() {
-        let scope = imports(files, &first, i, check.filter(|_| i == 0), available)?;
+    cx.file = 0;
+    for (i, target) in targets.iter().enumerate().take(files.len()) {
+        let scope = imports(files, &first, target, i, check.filter(|_| i == 0))?;
         cx.files.push(scope);
     }
     Ok((cx, first))
@@ -287,28 +307,188 @@ fn helpers(cx: &mut Cx, files: &[Source], first: &[usize]) -> R<Vec<Option<Unit>
     Ok(units)
 }
 
-/// 一个文件里看得见的函数：它自己定义的，加上 `use` 引入的。
-fn imports(files: &[Source], first: &[usize], i: usize, check: Option<&ast::Check>, available: bool) -> R<Vec<Visible>> {
+/// 一个文件里每句 `use` 指的是第几个文件。
+fn targets(files: &[Source], i: usize, available: bool) -> R<Vec<usize>> {
     let me = &files[i];
-    let mut scope: Vec<Visible> = me.funcs.iter().enumerate().map(|(j, f)| Visible { name: f.name.name.clone(), k: first[i] + j, imported: None, used: false }).collect();
+    let mut out = Vec::new();
     for u in me.uses {
         let module = u.module.name.as_str();
         if let Some(theirs) = stdlib::functions().into_iter().find(|f| f.split("::").next() == Some(module)) {
             return Err(Diag::new(u.module.span, format!("`{module}` 是标准库，不是模块")).hint(format!("标准库里的函数不用引入，直接调用，比如 {theirs}(…)。去掉这一行")));
         }
         if me.module == Some(module) {
-            return Err(Diag::new(u.module.span, format!("模块 `{module}` 不用引入自己")).hint("同一个文件里的函数直接调用。去掉这一行"));
+            return Err(Diag::new(u.module.span, format!("模块 `{module}` 不用引入自己")).hint("同一个文件里的函数直接调用，类型直接用。去掉这一行"));
         }
         let Some(j) = files.iter().position(|f| f.module == Some(module)) else {
-            let hint = if available { format!("模块就是同一个目录下的另一个文件：{module}.wye，里面只放函数（fn）") } else { "这里没有模块可用。把要用的函数直接写在这个文件里：fn 名字(…) -> 类型 { … }".to_string() };
+            let hint = if available { format!("模块就是同一个目录下的另一个文件：{module}.wye，里面只放函数（fn）和类型（struct、enum）") } else { "这里没有模块可用。把要用的函数直接写在这个文件里：fn 名字(…) -> 类型 { … }".to_string() };
             return Err(Diag::new(u.module.span, format!("找不到模块 `{module}`")).hint(hint));
         };
+        out.push(j);
+    }
+    Ok(out)
+}
+
+/// 各个文件里定义的类型叫什么，和每个文件里看得见哪些类型：它自己定义的，加上 `use` 引入的。定义的内容还没看。
+fn type_scopes<'a>(cx: &mut Cx<'a>, files: &[Source<'a>], targets: &[Vec<usize>]) -> R<()> {
+    let mut first = Vec::new();
+    for (i, file) in files.iter().enumerate() {
+        first.push(cx.tdecls.len());
+        if let Some(extra) = file.types.get(MAX_TYPES) {
+            return Err(Diag::new(extra.name.span, format!("一个文件最多定义 {MAX_TYPES} 个类型")).hint("只在一处用到的类型，拆成元组直接写在那里"));
+        }
+        for (j, t) in file.types.iter().enumerate() {
+            let name = &t.name.name;
+            if RESERVED_TYPES.contains(&name.as_str()) {
+                return Err(Diag::new(t.name.span, format!("`{name}` 是 Wye 自带的名字，不能再定义一个叫这个名字的类型")).hint("给它换一个名字"));
+            }
+            if file.types[..j].iter().any(|other| other.name.name == *name) {
+                return Err(Diag::new(t.name.span, format!("类型 `{name}` 定义了两次")).hint("两个类型不能同名；内容一样的话删掉一个"));
+            }
+            cx.tdecls.push((t, i));
+        }
+    }
+    cx.tdefs = vec![None; cx.tdecls.len()];
+    for (i, me) in files.iter().enumerate() {
+        let mut scope: Vec<SeenType> = me.types.iter().enumerate().map(|(j, t)| SeenType { name: t.name.name.clone(), g: first[i] + j, imported: None, used: Cell::new(false) }).collect();
+        for (u, j) in me.uses.iter().zip(&targets[i]) {
+            let (module, them) = (u.module.name.as_str(), &files[*j]);
+            for name in u.names.iter().filter(|n| upper(&n.name)) {
+                let Some(at) = them.types.iter().position(|t| t.name.name == name.name) else {
+                    let handed_on = them.uses.iter().any(|u| u.names.iter().any(|n| n.name == name.name));
+                    let hint = if handed_on {
+                        format!("`{}` 是 {module} 自己从别的模块引入的，不能转手。直接从定义它的那个模块引入", name.name)
+                    } else if them.types.is_empty() {
+                        format!("{module} 里没有定义类型。大写开头的名字是类型，函数的名字是小写开头的")
+                    } else {
+                        let theirs: Vec<&str> = them.types.iter().take(12).map(|t| t.name.name.as_str()).collect();
+                        format!("{module} 里的类型有：{}{}", theirs.join("、"), if them.types.len() > theirs.len() { "……" } else { "" })
+                    };
+                    return Err(Diag::new(name.span, format!("模块 `{module}` 里没有类型 `{}`", name.name)).hint(hint));
+                };
+                let g = first[*j] + at;
+                if let Some(seen) = scope.iter().find(|s| s.name == name.name) {
+                    let (msg, hint) = match seen.imported {
+                        None => (format!("`{}` 在这个文件里已经定义了", name.name), "自己定义的和引入的不能同名：去掉一个，或者给自己定义的那个换个名字"),
+                        Some(_) if seen.g == g => (format!("`{}` 引入了两次", name.name), "去掉一个"),
+                        Some(_) => (format!("已经从另一个模块引入了一个 `{}`", name.name), "两个模块里同名的类型只能引入一个：没有改名的写法"),
+                    };
+                    return Err(Diag::new(name.span, msg).hint(hint));
+                }
+                scope.push(SeenType { name: name.name.clone(), g, imported: Some(name.span), used: Cell::new(false) });
+            }
+        }
+        cx.tfiles.push(scope);
+    }
+    Ok(())
+}
+
+/// 类型的写法里提到的每个名字（`Option<Token>` 里是 `Option` 和 `Token`）。
+fn names_in<'t>(t: &'t ast::Type, f: &mut dyn FnMut(&'t ast::Ident)) {
+    match &t.kind {
+        TypeKind::Tuple(items) => items.iter().for_each(|item| names_in(item, f)),
+        TypeKind::Array { item, .. } => names_in(item, f),
+        TypeKind::Named { name, args } => {
+            f(name);
+            args.iter().for_each(|arg| names_in(arg, f));
+        }
+    }
+}
+
+/// 把各个类型的定义查出来。一个定义只能提到已经查完的定义，所以先排好先后：被提到的在前。
+/// 绕回到自己的排不出来——那就是自己套自己。
+fn define(cx: &mut Cx) -> R<()> {
+    let mut edges: Vec<Vec<(usize, Span)>> = Vec::new();
+    for (decl, file) in &cx.tdecls {
+        let mut out = Vec::new();
+        let mut note = |id: &ast::Ident| {
+            if let Some(seen) = cx.tfiles[*file].iter().find(|s| s.name == id.name) {
+                seen.used.set(true);
+                out.push((seen.g, id.span));
+            }
+        };
+        match &decl.kind {
+            ast::TypeDefKind::Struct(fields) => fields.iter().for_each(|f| names_in(&f.ty, &mut note)),
+            ast::TypeDefKind::Enum(variants) => variants.iter().flat_map(|v| &v.fields).for_each(|t| names_in(t, &mut note)),
+        }
+        edges.push(out);
+    }
+    let mut state = vec![State::New; edges.len()];
+    let mut order = Vec::new();
+    for g in 0..edges.len() {
+        settle(g, &edges, &cx.tdecls, &mut state, &mut order)?;
+    }
+    for (id, g) in order.into_iter().enumerate() {
+        let (decl, file) = cx.tdecls[g];
+        cx.file = file;
+        let def = cx.definition(decl, id as u32)?;
+        // 核心表示里的叫法：模块里的带着模块名，和函数一样。
+        cx.tnames.push(match &cx.owners[file] {
+            Some(module) => format!("{module}::{}", decl.name.name),
+            None => decl.name.name.clone(),
+        });
+        cx.tdefs[g] = Some(Arc::new(def));
+    }
+    cx.file = 0;
+    Ok(())
+}
+
+/// 先排它提到的，再排它自己。走回到一个还没排完的类型，就是自己套自己。
+/// 最多走到读进来的类型个数那么深，每层只占几十个字节。
+fn settle(g: usize, edges: &[Vec<(usize, Span)>], decls: &[(&ast::TypeDef, usize)], state: &mut [State], order: &mut Vec<usize>) -> R<()> {
+    if state[g] != State::New {
+        return Ok(());
+    }
+    state[g] = State::Open;
+    for (dep, span) in &edges[g] {
+        if state[*dep] == State::Open {
+            let (me, it) = (&decls[g].0.name.name, &decls[*dep].0.name.name);
+            let msg = if *dep == g { format!("类型 `{me}` 里面又有它自己") } else { format!("类型 `{it}` 绕了一圈，里面又有它自己（经过 `{me}`）") };
+            return Err(Diag::new(*span, msg).hint(NO_SELF));
+        }
+        settle(*dep, edges, decls, state, order)?;
+    }
+    state[g] = State::Done;
+    order.push(g);
+    Ok(())
+}
+
+/// struct 的值怎么写：`Token { kind: …, text: … }`。
+fn record_usage(def: &TypeDef) -> String {
+    let members: Vec<String> = def.only().map(|v| v.names.iter().map(|name| format!("{name}: …")).collect()).unwrap_or_default();
+    format!("{} {{ {} }}", def.name(), members.join(", "))
+}
+
+/// enum 有哪几种情况：`Lex::Word(Token)、Lex::End`。
+fn variants_usage(def: &TypeDef) -> String {
+    let mut out: Vec<String> = def
+        .variants()
+        .iter()
+        .take(8)
+        .map(|v| match v.fields.as_slice() {
+            [] => format!("{}::{}", def.name(), v.name),
+            fields => format!("{}::{}({})", def.name(), v.name, fields.iter().map(Ty::to_string).collect::<Vec<_>>().join(", ")),
+        })
+        .collect();
+    if def.variants().len() > out.len() {
+        out.push("……".to_string());
+    }
+    out.join("、")
+}
+
+/// 一个文件里看得见的函数：它自己定义的，加上 `use` 引入的。大写开头的名字是类型，不在这里（见 [`type_scopes`]）。
+fn imports(files: &[Source], first: &[usize], targets: &[usize], i: usize, check: Option<&ast::Check>) -> R<Vec<Visible>> {
+    let me = &files[i];
+    let mut scope: Vec<Visible> = me.funcs.iter().enumerate().map(|(j, f)| Visible { name: f.name.name.clone(), k: first[i] + j, imported: None, used: false }).collect();
+    for (u, j) in me.uses.iter().zip(targets) {
+        let (module, j) = (u.module.name.as_str(), *j);
         let them = &files[j];
-        for name in &u.names {
+        for name in u.names.iter().filter(|n| !upper(&n.name)) {
             let Some(at) = them.funcs.iter().position(|f| f.name.name == name.name) else {
                 let handed_on = them.uses.iter().any(|u| u.names.iter().any(|n| n.name == name.name));
                 let hint = if handed_on {
                     format!("`{}` 是 {module} 自己从别的模块引入的，不能转手。直接从定义它的那个模块引入", name.name)
+                } else if them.funcs.is_empty() {
+                    format!("{module} 里没有函数，只有类型。类型的名字是大写开头的")
                 } else {
                     let theirs: Vec<&str> = them.funcs.iter().take(12).map(|f| f.name.name.as_str()).collect();
                     format!("{module} 里有：{}{}", theirs.join("、"), if them.funcs.len() > theirs.len() { "……" } else { "" })
@@ -388,11 +568,11 @@ fn main(cx: &mut Cx, c: &ast::Check) -> R<ir::Program> {
         once::check(&body, &cx.locals, &decls)?;
     }
     let locals = cx.finish()?;
-    Ok(ir::Program { name: c.name.name.clone(), at: at(c.name.span), params: Vec::new(), ret, contract: contract(&c.contract), locals, funcs: Vec::new(), body, proofs: Vec::new(), moving: false, invariants: Vec::new() })
+    Ok(ir::Program { name: c.name.name.clone(), at: at(c.name.span), params: Vec::new(), ret, contract: contract(&c.contract), types: Vec::new(), locals, funcs: Vec::new(), body, proofs: Vec::new(), moving: false, invariants: Vec::new() })
 }
 
 /// 函数和探针能收、能交的东西。
-const DATA: &str = "只能是数据：Int、Bool、Str，和由它们拼成的 Option、Result、元组";
+const DATA: &str = "只能是数据：Int、Bool、Str，和由它们拼成的 Option、Result、元组、自己定义的类型";
 
 /// 一个文件里每个函数的名字、参数和交出来的类型。函数体还没看。
 fn signatures(cx: &mut Cx, file: &Source, check: Option<&ast::Check>) -> R<Vec<Sig>> {
@@ -479,6 +659,10 @@ fn signature(cx: &Cx, module: Option<&str>, f: &ast::FnDef, open: Option<&Sig>) 
         // 公理：函数体在程序外面。它交出来的值、花的步数都是信着的，所以能写的比函数窄。
         if let Some(axiom) = &f.axiom {
             rules::axiom_name(name).map_err(|p| Diag::new(f.name.span, p.msg).hint(p.hint))?;
+            // 外面的代码不认识程序自己定义的类型。
+            if let Some(span) = f.params.iter().zip(&params).find(|(_, (_, ty))| ty.has_def()).map(|(p, _)| p.ty.span).or_else(|| ret.has_def().then_some(f.ret.span)) {
+                return Err(Diag::new(span, "公理收的、交的里面不能有自己定义的类型").hint("外面的代码不认识这个程序自己定义的类型。拆开来传：Int、Bool、Str，和由它们拼成的 Option、Result、元组"));
+            }
             if axiom.steps == 0 || axiom.steps > MAX_AXIOM_STEPS {
                 return Err(Diag::new(axiom.span, format!("公理调用一次记的步数要在 1 到 {MAX_AXIOM_STEPS} 之间")).hint("这个数是信着的：算探针最坏多少步的时候，每调用一次就记这么多。照外面那段代码最坏的情况估一个数"));
             }
@@ -780,8 +964,9 @@ fn conditions<'a>(e: &'a ast::Expr, word: &str, example: &str, out: &mut Vec<Con
 /// `units` 按总表的编号排，最前面的 `own` 个是这个文件自己定义的，后面是读进来的模块里的。
 /// 模块里的函数只带用得到的。`whole` 是说这是一个完整的程序（不是单独查的模块）：
 /// 它自己定义的函数都要被调用到，接好以后的函数个数有上限。
-fn link(mut program: ir::Program, units: Vec<Unit>, calls: Vec<(usize, Span)>, sigs: &[Sig], own: usize, whole: bool) -> R<ir::Program> {
+fn link(mut program: ir::Program, units: Vec<Unit>, calls: Vec<(usize, Span)>, sigs: &[Sig], own: usize, whole: bool, names: &[String]) -> R<ir::Program> {
     if units.is_empty() {
+        retype(&mut program, names)?;
         return Ok(program);
     }
     let n = units.len();
@@ -825,14 +1010,166 @@ fn link(mut program: ir::Program, units: Vec<Unit>, calls: Vec<(usize, Span)>, s
         let mut body = unit.body;
         renumber_block(&mut body, program.locals.len() as LocalId, &index);
         let outside = sig.axiom;
-        program.funcs.push(ir::Function { name: sig.title(), at: at(sig.span), locals: unit.locals.len() as u32, params: sig.params.len() as u32, ret: sig.ret.clone(), contract: sig.contract.clone(), outside, body });
+        program.funcs.push(ir::Function { name: sig.listed(names), at: at(sig.span), locals: unit.locals.len() as u32, params: sig.params.len() as u32, ret: sig.ret.clone(), contract: sig.contract.clone(), outside, body });
         program.locals.extend(unit.locals);
     }
+    retype(&mut program, names)?;
     match expand::check(&program) {
         Ok(_) => Ok(program),
         Err((k, p)) => {
             let at = k.and_then(|k| program.funcs.get(k)).map_or(program.at, |f| f.at);
             Err(Diag::new(Span { start: at.start, end: at.end }, p.msg).hint(p.hint))
+        }
+    }
+}
+
+/// 程序用到的那几个自己定义的类型排成类型表，程序里提到它们的地方都换成表里的那一个。
+///
+/// 查的时候每个定义的编号是“读进来的所有文件里排第几”；程序包里只带用到的，编号从 0 数起。
+/// 排的先后只看接好以后的程序：照头一回出现的先后（返回类型、变量、各个函数的返回类型、一个个表达式），
+/// 被提到的排在提到它的前面。所以类型写在哪个文件里、先写哪个，打出来的包都一样。
+/// `names` 是每个定义在核心表示里的叫法（模块里的带着模块名），照查的时候的编号排。
+fn retype(program: &mut ir::Program, names: &[String]) -> R<()> {
+    let mut index: Vec<Option<u32>> = vec![None; names.len()];
+    let mut order: Vec<Arc<TypeDef>> = Vec::new();
+    gather(&program.ret, &mut index, &mut order);
+    program.locals.iter().for_each(|l| gather(&l.ty, &mut index, &mut order));
+    program.funcs.iter().for_each(|f| gather(&f.ret, &mut index, &mut order));
+    walk::exprs(program, &mut |e| gather(&e.ty, &mut index, &mut order));
+    if order.is_empty() {
+        return Ok(());
+    }
+    let whole = Span { start: program.at.start, end: program.at.end };
+    if order.len() > MAX_TYPES {
+        return Err(Diag::new(whole, format!("这个程序连同引入的一共用到 {} 个自己定义的类型，最多 {MAX_TYPES} 个", order.len())).hint("引入一个类型，它的成员里提到的那些也都算。只在一处用到的类型，拆成元组直接写在那里"));
+    }
+    let mut fresh: Vec<Arc<TypeDef>> = Vec::new();
+    for (id, old) in order.iter().enumerate() {
+        let name = names.get(old.id() as usize).map_or(old.name(), String::as_str);
+        // 它提到的都排在它前面，已经换好了。
+        let def = old.renumbered(id as u32, name, |t| swap(t, &index, &fresh)).map_err(|_| Diag::new(whole, format!("类型 `{}` 排不进类型表", old.name())))?;
+        fresh.push(Arc::new(def));
+    }
+    let to = |t: &Ty| swap(t, &index, &fresh);
+    program.ret = to(&program.ret);
+    program.locals.iter_mut().for_each(|l| l.ty = to(&l.ty));
+    for f in &mut program.funcs {
+        f.ret = to(&f.ret);
+        retype_block(&mut f.body, &to);
+    }
+    retype_block(&mut program.body, &to);
+    program.types = fresh;
+    Ok(())
+}
+
+/// 这个类型里提到的自己定义的类型，还没排上的排上：它的成员提到的在前，它自己在后。
+fn gather(t: &Ty, index: &mut [Option<u32>], order: &mut Vec<Arc<TypeDef>>) {
+    match t {
+        Ty::Def(def) => {
+            let Some(None) = index.get(def.id() as usize) else { return };
+            for field in def.variants().iter().flat_map(|v| &v.fields) {
+                gather(field, index, order);
+            }
+            index[def.id() as usize] = Some(order.len() as u32);
+            order.push(def.clone());
+        }
+        Ty::Option(t) | Ty::Seq(t) | Ty::Array(t, _) => gather(t, index, order),
+        Ty::Result(t, e) => {
+            gather(t, index, order);
+            gather(e, index, order);
+        }
+        Ty::Tuple(items) => items.iter().for_each(|t| gather(t, index, order)),
+        Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => {}
+    }
+}
+
+/// 同一个类型，里面提到的自己定义的类型换上核心表示里的叫法。只给印名字用。
+fn renamed(t: &Ty, names: &[String]) -> Ty {
+    match t {
+        Ty::Def(def) => match names.get(def.id() as usize).map(|name| def.renumbered(def.id(), name, Ty::clone)) {
+            Some(Ok(named)) => Ty::def(named),
+            _ => t.clone(),
+        },
+        Ty::Option(t) => Ty::option(renamed(t, names)),
+        Ty::Seq(t) => Ty::seq(renamed(t, names)),
+        Ty::Array(t, max) => Ty::array(renamed(t, names), *max),
+        Ty::Result(t, e) => Ty::result(renamed(t, names), renamed(e, names)),
+        Ty::Tuple(items) => Ty::Tuple(items.iter().map(|t| renamed(t, names)).collect()),
+        Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => t.clone(),
+    }
+}
+
+/// 同一个类型，里面提到的定义换成类型表里的那一个。
+fn swap(t: &Ty, index: &[Option<u32>], fresh: &[Arc<TypeDef>]) -> Ty {
+    match t {
+        Ty::Def(def) => match index.get(def.id() as usize).copied().flatten().and_then(|i| fresh.get(i as usize)) {
+            Some(listed) => Ty::Def(listed.clone()),
+            None => t.clone(),
+        },
+        Ty::Option(t) => Ty::option(swap(t, index, fresh)),
+        Ty::Seq(t) => Ty::seq(swap(t, index, fresh)),
+        Ty::Array(t, max) => Ty::array(swap(t, index, fresh), *max),
+        Ty::Result(t, e) => Ty::result(swap(t, index, fresh), swap(e, index, fresh)),
+        Ty::Tuple(items) => Ty::Tuple(items.iter().map(|t| swap(t, index, fresh)).collect()),
+        Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => t.clone(),
+    }
+}
+
+fn retype_block(b: &mut ir::Block, to: &dyn Fn(&Ty) -> Ty) {
+    for s in &mut b.stmts {
+        match s {
+            ir::Stmt::Let { init, else_, .. } => {
+                retype_expr(init, to);
+                if let Some(b) = else_ {
+                    retype_block(b, to);
+                }
+            }
+            ir::Stmt::For { iter, body, .. } => {
+                match iter {
+                    ir::Iter::Range(lo, hi) => {
+                        retype_expr(lo, to);
+                        retype_expr(hi, to);
+                    }
+                    ir::Iter::Each(e) => retype_expr(e, to),
+                }
+                retype_block(body, to);
+            }
+            ir::Stmt::Assign { value, .. } => retype_expr(value, to),
+            ir::Stmt::Expr(e) => retype_expr(e, to),
+        }
+    }
+    if let Some(tail) = &mut b.tail {
+        retype_expr(tail, to);
+    }
+    b.ty = to(&b.ty);
+}
+
+fn retype_expr(e: &mut ir::Expr, to: &dyn Fn(&Ty) -> Ty) {
+    e.ty = to(&e.ty);
+    match &mut e.kind {
+        ir::ExprKind::Int(_) | ir::ExprKind::Str(_) | ir::ExprKind::Bool(_) | ir::ExprKind::Break | ir::ExprKind::Continue | ir::ExprKind::Local(_) => {}
+        ir::ExprKind::Invoke(_, items) | ir::ExprKind::Call(_, items) | ir::ExprKind::Make(_, items) | ir::ExprKind::Tuple(items) | ir::ExprKind::Array(items) => items.iter_mut().for_each(|i| retype_expr(i, to)),
+        ir::ExprKind::Index(_, inner) | ir::ExprKind::Field(inner, _) | ir::ExprKind::Unary(_, inner) | ir::ExprKind::Return(inner) => retype_expr(inner, to),
+        ir::ExprKind::Binary(_, a, b) => {
+            retype_expr(a, to);
+            retype_expr(b, to);
+        }
+        ir::ExprKind::Block(b) => retype_block(b, to),
+        ir::ExprKind::If(cond, then, other) => {
+            retype_expr(cond, to);
+            retype_block(then, to);
+            if let Some(o) = other {
+                retype_expr(o, to);
+            }
+        }
+        ir::ExprKind::Match(subject, arms) => {
+            retype_expr(subject, to);
+            for arm in arms {
+                if let Some(g) = &mut arm.guard {
+                    retype_expr(g, to);
+                }
+                retype_expr(&mut arm.body, to);
+            }
         }
     }
 }
@@ -947,7 +1284,7 @@ fn renumber_pat(p: &mut ir::Pat, base: LocalId) {
 /// 探针：参数就是最前面的几个变量，最后给出的是一份数据。
 fn probe(cx: &mut Cx, c: &ast::Check, ret: Ty) -> R<ir::Program> {
     if !ret.is_data() {
-        return Err(Diag::new(c.ret.span, format!("探针交不出 {ret}")).hint("探针还的是数据：Int、Bool、Str，和由它们拼成的 Option、Result、元组"));
+        return Err(Diag::new(c.ret.span, format!("探针交不出 {ret}")).hint("探针还的是数据：Int、Bool、Str，和由它们拼成的 Option、Result、元组、自己定义的类型"));
     }
     if let Some(extra) = c.params.get(MAX_PARAMS) {
         return Err(Diag::new(extra.name.span, format!("探针最多 {MAX_PARAMS} 个参数")));
@@ -968,7 +1305,7 @@ fn probe(cx: &mut Cx, c: &ast::Check, ret: Ty) -> R<ir::Program> {
         return Err(Diag::new(span, format!("探针最后要给出一个 {ret}，这里{got}")).hint("最后一行写上要交出去的值，不带分号"));
     }
     let locals = cx.finish()?;
-    Ok(ir::Program { name: c.name.name.clone(), at: at(c.name.span), params: c.params.iter().map(|p| p.max).collect(), ret, contract: contract(&c.contract), locals, funcs: Vec::new(), body, proofs: Vec::new(), moving: false, invariants: Vec::new() })
+    Ok(ir::Program { name: c.name.name.clone(), at: at(c.name.span), params: c.params.iter().map(|p| p.max).collect(), ret, contract: contract(&c.contract), types: Vec::new(), locals, funcs: Vec::new(), body, proofs: Vec::new(), moving: false, invariants: Vec::new() })
 }
 
 /// 契约照抄进核心表示。守不守得住是后面几层的事。
@@ -1047,6 +1384,27 @@ struct Cx<'a> {
     calls: Vec<(usize, Span)>,
     /// 现在查的是函数的话，它有几个参数（最前面的几个变量）。
     params: usize,
+    /// 写出来的每个类型（各个文件的排在一起）：它的语法树，和它是第几个文件里的。
+    tdecls: Vec<(&'a ast::TypeDef, usize)>,
+    /// 和上面一一对应：查完的定义。定义里的编号是查的先后（被提到的在前），接成程序的时候再换（`retype`）。
+    tdefs: Vec<Option<Arc<TypeDef>>>,
+    /// 照定义里的编号排：每个定义在核心表示里的叫法（模块里的带着模块名）。
+    tnames: Vec<String>,
+    /// 每个文件里看得见的类型：它自己定义的，加上引入的。
+    tfiles: Vec<Vec<SeenType>>,
+    /// 每个文件是哪个模块；程序自己没有名字。
+    owners: Vec<Option<String>>,
+}
+
+/// 一个文件里看得见的一个类型。
+struct SeenType {
+    name: String,
+    /// 写出来的所有类型里的第几个（`Cx::tdecls`）。
+    g: usize,
+    /// 引入进来的：`use` 里那个名字的位置。自己定义的没有。
+    imported: Option<Span>,
+    /// 这个文件里有没有哪里提到它。查类型的写法时手里只有 `&self`，所以是 `Cell`。
+    used: Cell<bool>,
 }
 
 /// 一个函数的名字、参数和交出来的类型。
@@ -1075,12 +1433,22 @@ struct Sig {
 impl Sig {
     /// 核心表示和报错里的叫法：模块里的带着模块名；泛型函数照着类型出的那一份带着是哪几种类型。
     fn title(&self) -> String {
+        self.titled(&Ty::to_string)
+    }
+
+    /// 同上，类型照核心表示里的叫法写（模块里定义的带着模块名）：进核心表示的名字用这个，
+    /// 两个模块里同名的类型出的两份就不会叫成一样。`names` 是每个定义的叫法，照查的时候的编号排。
+    fn listed(&self, names: &[String]) -> String {
+        self.titled(&|t| renamed(t, names).to_string())
+    }
+
+    fn titled(&self, show: &dyn Fn(&Ty) -> String) -> String {
         let base = match &self.module {
             Some(module) => format!("{module}::{}", self.name),
             None => self.name.clone(),
         };
         match &self.of {
-            Some((_, types)) => format!("{base}<{}>", types.iter().map(Ty::to_string).collect::<Vec<_>>().join(", ")),
+            Some((_, types)) => format!("{base}<{}>", types.iter().map(show).collect::<Vec<_>>().join(", ")),
             None => base,
         }
     }
@@ -1145,6 +1513,8 @@ fn same(got: &Ty, want: &Ty, span: Span, what: &str) -> R<()> {
     }
     let d = Diag::new(span, format!("{what}要的是 {want}，这里是 {got}"));
     Err(match (want, got) {
+        // 两个文件里各定义了一个同名的类型：名字一样，印出来看不出差别，要说一声。
+        (Ty::Def(a), Ty::Def(b)) if a.name() == b.name() => d.hint(format!("这是两个文件里各自定义的 `{}`，名字一样，不是同一个类型。只在一个模块里定义它，别的文件都从那里引入", a.name())),
         (Ty::Int, Ty::Str) => d.hint("文字要先变成数字：.parse_int() 给出 Option<Int>"),
         (Ty::Str, Ty::Int) => d.hint("这里要的是文字，写成带引号的字符串"),
         (_, Ty::Option(inner)) if **inner == *want => d.hint("这个值可能没有，先拆开：let Some(x) = … else { … };"),
@@ -1194,7 +1564,7 @@ fn in_tuple(span: Span, ty: &Ty) -> Diag {
 }
 
 fn no_such_variant(name: &str, span: Span) -> Diag {
-    Diag::new(span, format!("不认识 `{name}`")).hint("大写开头的名字是变体。阶段一的变体：Some(x)、None、Ok(x)、Err(e)、FsError::NotFound、FsError::Denied、FsError::TooBig、FsError::NotFile、FsError::Other")
+    Diag::new(span, format!("不认识 `{name}`")).hint("大写开头的名字是变体。自带的变体：Some(x)、None、Ok(x)、Err(e)、FsError::NotFound、FsError::Denied、FsError::TooBig、FsError::NotFile、FsError::Other。自己定义的 enum，变体写成 类型名::变体名")
 }
 
 fn pat_mismatch(span: Span, ty: &Ty, what: &str) -> Diag {
@@ -1207,6 +1577,8 @@ fn pat_mismatch(span: Span, ty: &Ty, what: &str) -> Diag {
         Ty::Finding | Ty::Listener | Ty::Proc | Ty::Seq(_) => d.hint("这种值拆不开，只能用变量名或 `_` 接住"),
         Ty::Outcome | Ty::Change => d.hint("这种值拆不开，只能用变量名接住"),
         Ty::Param(_) => d.hint(format!("{OPAQUE}。只能用变量名或 `_` 接住")),
+        Ty::Def(def) if def.record() => d.hint(format!("{} 的模式要把每个成员都写出来，用不上的写 `_`：{}", def.name(), record_usage(def))),
+        Ty::Def(def) => d.hint(format!("{} 的模式：{}", def.name(), variants_usage(def))),
         _ => d,
     }
 }
@@ -1347,12 +1719,13 @@ impl<'a> Cx<'a> {
         if self.sigs.len() - self.defs.len() >= MAX_INSTANCES {
             return Err(Diag::new(asked, format!("泛型函数照着不同的类型一共出了 {MAX_INSTANCES} 份，不能再多了")).hint("泛型函数每用到一种类型就出一份。少用几种类型"));
         }
-        let (f, _) = self.defs[def];
+        let (f, file) = self.defs[def];
         let module = self.sigs[def].module.clone();
         let bound = self.sigs[def].generics.iter().copied().zip(types.iter().cloned()).collect();
-        let outer = std::mem::replace(&mut self.bound, bound);
+        // 它的签名里写的类型，照定义它的那个文件里看得见的来认，不是调用它的这个文件。
+        let outer = (std::mem::replace(&mut self.bound, bound), std::mem::replace(&mut self.file, file));
         let made = signature(self, module.as_deref(), f, Some(&self.sigs[def]));
-        self.bound = outer;
+        (self.bound, self.file) = outer;
         let mut sig = made.map_err(|d| d.via(asked))?;
         sig.of = Some((def, types));
         sig.asked = Some(asked);
@@ -1360,9 +1733,185 @@ impl<'a> Cx<'a> {
         Ok(self.sigs.len() - 1)
     }
 
-    /// 查完一个文件以后：引入了却没有用到的函数。
+    /// 这个文件里看得见的、叫这个名字的类型。找到了就算这个文件用到了它。
+    fn seen_type(&self, name: &str) -> Option<Arc<TypeDef>> {
+        let seen = self.tfiles.get(self.file)?.iter().find(|s| s.name == name)?;
+        seen.used.set(true);
+        self.tdefs[seen.g].clone()
+    }
+
+    fn no_such_type(&self, name: &ast::Ident) -> Diag {
+        let d = Diag::new(name.span, format!("没有 `{}` 这个类型", name.name));
+        match self.elsewhere(&name.name) {
+            Some(module) => d.hint(format!("模块 {module} 里有一个 `{0}`，这个文件没有引入它。在文件的最前面写 use {module}::{{{0}}};", name.name)),
+            None => d.hint(format!("类型要先定义，写在最外层：struct {0} {{ 成员: 类型 }} 或 enum {0} {{ 变体, 变体(类型) }}", name.name)),
+        }
+    }
+
+    /// 读进来的哪个模块里定义了叫这个名字的类型（不是现在查的这个文件）。
+    fn elsewhere(&self, name: &str) -> Option<&str> {
+        let (_, file) = self.tdecls.iter().find(|(t, file)| t.name.name == name && *file != self.file)?;
+        self.owners[*file].as_deref()
+    }
+
+    /// 一个类型的定义：各种情况、各个成员是什么类型。它提到的定义都已经查完了。
+    fn definition(&self, decl: &ast::TypeDef, id: u32) -> R<TypeDef> {
+        let name = &decl.name.name;
+        let member = |t: &ast::Type| -> R<Ty> {
+            let mut letter = None;
+            names_in(t, &mut |id| {
+                if id.name.len() == 1 && letter.is_none() {
+                    letter = Some(id);
+                }
+            });
+            if let Some(id) = letter {
+                return Err(Diag::new(id.span, format!("类型的定义里不能用类型参数 `{}`", id.name)).hint("自己定义的类型不带类型参数。写成具体的类型，比如 Int 或 Str；要装不同的值，就各定义一个类型"));
+            }
+            let ty = self.resolve(t)?;
+            if !ty.is_data() {
+                return Err(Diag::new(t.span, format!("类型的成员不能是 {ty}")).hint(match &ty {
+                    _ if ty.has_array() => "数组放不进自己定义的类型。数组放在变量里，成员可以是自己定义的类型：let words: [Token; max 64] = …".to_string(),
+                    Ty::Seq(_) => "一串值是边走边切出来的，存不下来。把那段文字（Str）放进去，用的时候再 .lines() 或 .split(\"…\")".to_string(),
+                    _ => format!("成员{DATA}"),
+                }));
+            }
+            Ok(ty)
+        };
+        let variants = match &decl.kind {
+            ast::TypeDefKind::Struct(fields) => {
+                if let Some(extra) = fields.get(MAX_FIELDS) {
+                    return Err(Diag::new(extra.name.span, format!("一个 struct 最多 {MAX_FIELDS} 个成员")).hint("把总在一起用的几个成员另外定义成一个类型，放进来当一个成员"));
+                }
+                let mut tys = Vec::new();
+                for (i, f) in fields.iter().enumerate() {
+                    if fields[..i].iter().any(|g| g.name.name == f.name.name) {
+                        return Err(Diag::new(f.name.span, format!("成员 `{}` 写了两次", f.name.name)).hint("同一个类型里的成员不能同名"));
+                    }
+                    tys.push(member(&f.ty)?);
+                }
+                vec![VariantDef { name: name.clone(), fields: tys, names: fields.iter().map(|f| f.name.name.clone()).collect() }]
+            }
+            ast::TypeDefKind::Enum(list) => {
+                if let Some(extra) = list.get(MAX_VARIANTS) {
+                    return Err(Diag::new(extra.name.span, format!("一个 enum 最多 {MAX_VARIANTS} 种情况")));
+                }
+                let mut out = Vec::new();
+                for (i, v) in list.iter().enumerate() {
+                    if list[..i].iter().any(|w| w.name.name == v.name.name) {
+                        return Err(Diag::new(v.name.span, format!("`{name}::{}` 写了两次", v.name.name)).hint("同一个 enum 里的两种情况不能同名"));
+                    }
+                    if let Some(extra) = v.fields.get(MAX_FIELDS) {
+                        return Err(Diag::new(extra.span, format!("一种情况最多带 {MAX_FIELDS} 个值")).hint("把总在一起的几个值另外定义成一个 struct，带上它"));
+                    }
+                    out.push(VariantDef { name: v.name.name.clone(), fields: v.fields.iter().map(&member).collect::<R<_>>()?, names: Vec::new() });
+                }
+                out
+            }
+        };
+        TypeDef::new(id, name, matches!(decl.kind, ast::TypeDefKind::Struct(_)), variants).map_err(|why| match why {
+            DefError::Empty => Diag::new(decl.name.span, format!("`{name}` 只有一种情况，又不带值")).hint("这样的类型只有一个值，什么都区分不了。再加一种情况，或者让它带上值"),
+            DefError::TooBig => Diag::new(decl.name.span, format!("类型 `{name}` 太大了：连同它里面提到的类型一起展开，最多 {MAX_TY_NODES} 个部分、最多套 {MAX_TY_DEPTH} 层")).hint("少放几个成员，或者少套几层"),
+            _ => Diag::new(decl.name.span, format!("类型 `{name}` 的定义不成样子")),
+        })
+    }
+
+    /// `类型名::变体名` 指的是哪个定义的第几种情况。`at` 是整个名字的位置。
+    fn own_variant(&self, segs: &[ast::Ident], at: Span) -> R<(Arc<TypeDef>, usize)> {
+        match segs {
+            [ty, v] => {
+                let Some(def) = self.seen_type(&ty.name) else {
+                    return Err(if self.elsewhere(&ty.name).is_some() { self.no_such_type(ty) } else { no_such_variant(&join(segs), at) });
+                };
+                if def.record() {
+                    return Err(Diag::new(at, format!("`{}` 是 struct，没有 `{}` 这种情况", ty.name, v.name)).hint(format!("struct 只有一种样子，造值和拆开都写成 {}", record_usage(&def))));
+                }
+                match def.variants().iter().position(|x| x.name == v.name) {
+                    Some(k) => Ok((def, k)),
+                    None => Err(Diag::new(v.span, format!("`{}` 没有 `{}` 这种情况", ty.name, v.name)).hint(format!("{} 有：{}", ty.name, variants_usage(&def)))),
+                }
+            }
+            [one] => Err(match self.seen_type(&one.name) {
+                Some(def) if def.record() => Diag::new(at, format!("`{}` 是 struct，要连同成员一起写", one.name)).hint(format!("造值和拆开都写成 {}", record_usage(&def))),
+                Some(def) => Diag::new(at, format!("`{}` 是 enum，要写明是哪一种情况", one.name)).hint(variants_usage(&def)),
+                None => match self.tfiles.get(self.file).into_iter().flatten().filter_map(|s| self.tdefs[s.g].as_ref()).find(|d| !d.record() && d.variants().iter().any(|x| x.name == one.name)) {
+                    Some(def) => Diag::new(at, format!("`{}` 前面要带上类型的名字", one.name)).hint(format!("写成 {}::{}", def.name(), one.name)),
+                    None => no_such_variant(&one.name, at),
+                },
+            }),
+            [module, ty, v] if self.modules.contains(&module.name) => {
+                Err(Diag::new(at, format!("`{}` 是模块：它的类型要先引入，再直接用名字", module.name)).hint(format!("在文件的最前面写 use {}::{{{}}}; 用的地方写 {}::{}", module.name, ty.name, ty.name, v.name)))
+            }
+            _ => Err(no_such_variant(&join(segs), at)),
+        }
+    }
+
+    /// 造一个自己定义的 enum 的值：`Lex::Word(t)`、`Lex::End`。
+    fn make_own(&mut self, segs: &[ast::Ident], args: &[ast::Arg], span: Span) -> R<(Ty, ir::ExprKind)> {
+        let (def, k) = self.own_variant(segs, span_of(segs, span))?;
+        let v = &def.variants()[k];
+        let title = format!("{}::{}", def.name(), v.name);
+        if let Some(name) = args.iter().find_map(|a| a.name.as_ref()) {
+            return Err(Diag::new(name.span, format!("`{title}` 里面直接写值，不写名字")));
+        }
+        if args.len() != v.fields.len() {
+            let shape: Vec<String> = v.fields.iter().map(Ty::to_string).collect();
+            return Err(match v.fields.len() {
+                0 => Diag::new(span, format!("`{title}` 不带值，后面不用括号")),
+                n => Diag::new(span, format!("`{title}` 要带 {n} 个值，这里给了 {} 个", args.len())).hint(format!("写法：{title}({})", shape.join(", "))),
+            });
+        }
+        let mut items = Vec::new();
+        for (arg, field) in args.iter().zip(&v.fields) {
+            let x = self.value(&arg.value, Some(field))?;
+            same(&x.ty, field, value_span(&arg.value), &format!("`{title}` 里面"))?;
+            items.push(x);
+        }
+        Ok((Ty::Def(def.clone()), ir::ExprKind::Make(Variant::Of(k as u32), items)))
+    }
+
+    /// 造一个 struct 的值：`Token { kind: 1, text: word }`。成员要照定义里的先后写，一个不落：
+    /// 各个成员的值是照定义的先后算的，写的先后要是可以不一样，里面有 `return` 的时候读到的和跑出来的就不是一回事。
+    fn record(&mut self, name: &ast::Ident, fields: &[ast::FieldInit]) -> R<(Ty, ir::ExprKind)> {
+        let Some(def) = self.seen_type(&name.name) else { return Err(self.no_such_type(name)) };
+        let Some(shape) = def.only().filter(|_| def.record()) else {
+            return Err(Diag::new(name.span, format!("`{}` 是 enum，不能用花括号造", name.name)).hint(format!("写明是哪一种情况：{}", variants_usage(&def))));
+        };
+        let mut items: Vec<ir::Expr> = Vec::new();
+        for (k, init) in fields.iter().enumerate() {
+            let Some(i) = shape.names.iter().position(|n| *n == init.name.name) else {
+                return Err(Diag::new(init.name.span, format!("`{}` 没有叫 `{}` 的成员", name.name, init.name.name)).hint(format!("{} 的成员：{}", name.name, shape.names.join("、"))));
+            };
+            if fields[..k].iter().any(|before| before.name.name == init.name.name) {
+                return Err(Diag::new(init.name.span, format!("成员 `{}` 写了两次", init.name.name)));
+            }
+            // 前面的都对上了、这一个又不重复，所以 `k` 一定还在成员的个数以内。
+            if i != k {
+                let msg = format!("造 `{}` 时成员要照定义里的先后写：这里该是 `{}`，写的是 `{}`", name.name, shape.names[k], init.name.name);
+                return Err(Diag::new(init.name.span, msg).hint(format!("照这个先后，一个不落：{}", record_usage(&def))));
+            }
+            let x = self.value(&init.value, Some(&shape.fields[i]))?;
+            same(&x.ty, &shape.fields[i], value_span(&init.value), &format!("`{}` 的成员 `{}` ", name.name, init.name.name))?;
+            items.push(x);
+        }
+        if let Some(missing) = shape.names.get(items.len()) {
+            return Err(Diag::new(name.span, format!("造 `{}` 少了成员 `{missing}`", name.name)).hint(format!("每个成员都要写出来：{}", record_usage(&def))));
+        }
+        Ok((Ty::Def(def.clone()), ir::ExprKind::Make(Variant::Of(0), items)))
+    }
+
+    /// 程序自己的文件里定义了却没有用到的类型。模块里的不管：模块是给别的文件用的。
+    fn unused_types(&self) -> R<()> {
+        match self.tfiles.first().into_iter().flatten().find(|s| s.imported.is_none() && !s.used.get()) {
+            Some(s) => Err(Diag::new(self.tdecls[s.g].0.name.span, format!("类型 `{}` 没有用到", s.name)).hint("用不上就把它删掉")),
+            None => Ok(()),
+        }
+    }
+
+    /// 查完一个文件以后：引入了却没有用到的函数和类型。
     fn unused_imports(&self) -> R<()> {
-        match self.files[self.file].iter().find_map(|v| v.imported.filter(|_| !v.used).map(|span| (span, &v.name))) {
+        let funcs = self.files[self.file].iter().find_map(|v| v.imported.filter(|_| !v.used).map(|span| (span, &v.name)));
+        let types = self.tfiles[self.file].iter().find_map(|s| s.imported.filter(|_| !s.used.get()).map(|span| (span, &s.name)));
+        match funcs.into_iter().chain(types).min_by_key(|(span, _)| span.start) {
             Some((span, name)) => Err(Diag::new(span, format!("引入了 `{name}`，却没有用到")).hint("从 use 里去掉它。写了用不到的，读的人会以为程序真的要用")),
             None => Ok(()),
         }
@@ -1507,6 +2056,13 @@ impl<'a> Cx<'a> {
                     }
                     return Ok(ty.clone());
                 }
+                // 自己定义的（或者引入的）类型。它们不会和自带的重名。
+                if let Some(def) = self.seen_type(&name.name) {
+                    if !args.is_empty() {
+                        return Err(Diag::new(t.span, format!("`{}` 后面不带尖括号", name.name)).hint("自己定义的类型不带类型参数"));
+                    }
+                    return Ok(Ty::Def(def));
+                }
                 let (ty, arity): (fn(Vec<Ty>) -> Ty, usize) = match name.name.as_str() {
                     "Int" => (|_| Ty::Int, 0),
                     "Bool" => (|_| Ty::Bool, 0),
@@ -1522,6 +2078,9 @@ impl<'a> Cx<'a> {
                     "Result" => (|mut a| Ty::result(a.remove(0), a.remove(0)), 2),
                     other => {
                         let d = Diag::new(name.span, format!("不认识的类型 `{other}`"));
+                        if let Some(module) = self.elsewhere(other) {
+                            return Err(d.hint(format!("模块 {module} 里有一个 `{other}`，这个文件没有引入它。在文件的最前面写 use {module}::{{{other}}};")));
+                        }
                         return Err(match other {
                             "String" | "Text" => d.hint("文字的类型叫 Str"),
                             "Vec" | "List" | "Array" => d.hint("数组的类型写成 [Str; max 8]；边走边切出来的一串值叫 Seq<T>"),
@@ -1715,9 +2274,10 @@ impl<'a> Cx<'a> {
             ExprKind::Call { callee, args } => {
                 let Some(last) = callee.last() else { return Err(Diag::new(e.span, "这里少了函数的名字")) };
                 if upper(&last.name) {
-                    let name = join(callee);
-                    let Some(v) = Variant::lookup(&name) else { return Err(no_such_variant(&name, span_of(callee, e.span))) };
-                    self.make(v, args, e.span, want)?
+                    match Variant::lookup(&join(callee)) {
+                        Some(v) => self.make(v, args, e.span, want)?,
+                        None => self.make_own(callee, args, e.span)?,
+                    }
                 } else if let Some(seen) = self.files[self.file].iter().position(|v| callee.len() == 1 && v.name == last.name) {
                     self.invoke(seen, args, e.span, span_of(callee, e.span))?
                 } else {
@@ -1786,9 +2346,20 @@ impl<'a> Cx<'a> {
             }
             ExprKind::Field { recv, name } => {
                 let recv_ir = self.value(recv, None)?;
-                let Some(field) = stdlib::field(&recv_ir.ty, &name.name) else { return Err(no_such_field(&recv_ir.ty, name)) };
-                (field.ty(), ir::ExprKind::Field(Box::new(recv_ir), field))
+                // struct 的成员：照定义里的第几个取。
+                let own = match &recv_ir.ty {
+                    Ty::Def(def) if def.record() => def.only().and_then(|shape| shape.names.iter().position(|n| *n == name.name).map(|i| (i, shape.fields[i].clone()))),
+                    _ => None,
+                };
+                match own {
+                    Some((i, ty)) => (ty, ir::ExprKind::Field(Box::new(recv_ir), Field::Part(i as u32))),
+                    None => {
+                        let Some(field) = stdlib::field(&recv_ir.ty, &name.name) else { return Err(no_such_field(&recv_ir.ty, name)) };
+                        (field.ty(), ir::ExprKind::Field(Box::new(recv_ir), field))
+                    }
+                }
             }
+            ExprKind::Record { name, fields } => self.record(name, fields)?,
             ExprKind::Tuple(items) => match items.len() {
                 0 => (Ty::Unit, ir::ExprKind::Tuple(Vec::new())),
                 1 => return Err(Diag::new(e.span, "只有一个成员的元组没有用处").hint("去掉括号里的逗号")),
@@ -1941,8 +2512,10 @@ impl<'a> Cx<'a> {
                 None => self.no_such_fn(segs, span),
             });
         }
-        let Some(v) = Variant::lookup(&name) else { return Err(no_such_variant(&name, span)) };
-        self.make(v, &[], span, want)
+        match Variant::lookup(&name) {
+            Some(v) => self.make(v, &[], span, want),
+            None => self.make_own(segs, &[], span),
+        }
     }
 
     /// 造一个变体的值。
@@ -2105,6 +2678,7 @@ impl<'a> Cx<'a> {
                     other => {
                         let hint = match other {
                             Ty::Param(_) => NOT_EQ,
+                            Ty::Def(_) => "自己定义的类型不能直接比。比它的成员（a.kind == b.kind），或者用 match 分情况",
                             _ => "Option、Result、FsError 这些用 match 或 let … else 来分情况",
                         };
                         return Err(Diag::new(span, format!("`{symbol}` 只能比 Int、Str、Bool，这里是 {other}")).hint(hint));
@@ -2162,13 +2736,26 @@ impl<'a> Cx<'a> {
                 ir::Pat::Bool(*b)
             }
             PatKind::Variant { path, args } => {
-                let name = join(path);
-                let Some(v) = Variant::lookup(&name) else { return Err(no_such_variant(&name, span_of(path, p.span))) };
-                let Some(fields) = v.fields(ty) else { return Err(pat_mismatch(p.span, ty, &format!(" {} 的变体 `{}`", v.owner(), v.name()))) };
+                let (v, fields, title) = match Variant::lookup(&join(path)) {
+                    Some(v) => {
+                        let Some(fields) = v.fields(ty) else { return Err(pat_mismatch(p.span, ty, &format!(" {} 的变体 `{}`", v.owner(), v.name()))) };
+                        (v, fields, v.name().to_string())
+                    }
+                    // 自己定义的 enum：`Lex::Word(t)`。
+                    None => {
+                        let (def, k) = self.own_variant(path, span_of(path, p.span))?;
+                        let title = format!("{}::{}", def.name(), def.variants()[k].name);
+                        if *ty != Ty::Def(def.clone()) {
+                            return Err(pat_mismatch(p.span, ty, &format!(" {} 的变体 `{title}`", def.name())));
+                        }
+                        (Variant::Of(k as u32), def.variants()[k].fields.clone(), title)
+                    }
+                };
                 if args.len() != fields.len() {
                     return Err(match fields.len() {
-                        0 => Diag::new(p.span, format!("`{}` 不带成员，后面不用括号", v.name())),
-                        _ => Diag::new(p.span, format!("`{0}` 带一个成员，要写成 {0}(…)", v.name())).hint("用不上里面的值就写 `_`"),
+                        0 => Diag::new(p.span, format!("`{title}` 不带成员，后面不用括号")),
+                        1 => Diag::new(p.span, format!("`{title}` 带一个成员，要写成 {title}(…)")).hint("用不上里面的值就写 `_`"),
+                        n => Diag::new(p.span, format!("`{title}` 带 {n} 个值，模式里却写了 {} 个", args.len())).hint("每个都要写出来，用不上的写 `_`"),
                     });
                 }
                 let mut subs = Vec::new();
@@ -2176,6 +2763,30 @@ impl<'a> Cx<'a> {
                     subs.push(self.pattern(arg, field, false, in_or, names)?);
                 }
                 ir::Pat::Variant(v, subs)
+            }
+            // struct 的模式：每个成员一个子模式。照写的先后查，照定义的先后摆。
+            PatKind::Record { name, fields } => {
+                let Some(def) = self.seen_type(&name.name) else { return Err(self.no_such_type(name)) };
+                let Some(shape) = def.only().filter(|_| def.record()) else {
+                    return Err(Diag::new(name.span, format!("`{}` 是 enum，模式要写明是哪一种情况", name.name)).hint(variants_usage(&def)));
+                };
+                if *ty != Ty::Def(def.clone()) {
+                    return Err(pat_mismatch(p.span, ty, &format!(" {} 的模式", name.name)));
+                }
+                let mut slots: Vec<Option<ir::Pat>> = shape.fields.iter().map(|_| None).collect();
+                for field in fields {
+                    let Some(i) = shape.names.iter().position(|n| *n == field.name.name) else {
+                        return Err(Diag::new(field.name.span, format!("`{}` 没有叫 `{}` 的成员", name.name, field.name.name)).hint(format!("{} 的成员：{}", name.name, shape.names.join("、"))));
+                    };
+                    if slots[i].is_some() {
+                        return Err(Diag::new(field.name.span, format!("成员 `{}` 写了两次", field.name.name)));
+                    }
+                    slots[i] = Some(self.pattern(&field.pat, &shape.fields[i], false, in_or, names)?);
+                }
+                if let Some(i) = slots.iter().position(Option::is_none) {
+                    return Err(Diag::new(p.span, format!("模式里少了成员 `{}`", shape.names[i])).hint(format!("每个成员都要写出来，用不上的写成 {}: _", shape.names[i])));
+                }
+                ir::Pat::Variant(Variant::Of(0), slots.into_iter().flatten().collect())
             }
             PatKind::Tuple(items) => {
                 let fields: &[Ty] = match ty {
@@ -2215,6 +2826,12 @@ fn no_such_method(ty: &Ty, name: &ast::Ident) -> Diag {
     if matches!(method, "unwrap" | "expect" | "unwrap_or" | "unwrap_or_default" | "unwrap_or_else") {
         return Diag::new(name.span, format!("阶段一没有 `.{method}()`")).hint("没有值的时候它会崩，而检查不许崩。用 let Some(x) = … else { … }; 或 let Ok(x) = … else { … };");
     }
+    if let Ty::Def(def) = ty {
+        if def.only().is_some_and(|shape| def.record() && shape.names.iter().any(|n| n == method)) {
+            return Diag::new(name.span, format!("`{method}` 是成员，不是方法")).hint(format!("去掉括号：.{method}"));
+        }
+        return Diag::new(name.span, format!("{ty} 没有 `.{method}()` 这个方法")).hint(format!("自己定义的类型不带方法。写成函数：fn {method}(x: {ty}) -> …，调用的时候写 {method}(x)"));
+    }
     let d = Diag::new(name.span, format!("{ty} 没有 `.{method}()` 这个方法"));
     let methods = stdlib::methods_of(ty);
     match ty {
@@ -2231,6 +2848,12 @@ fn no_such_field(ty: &Ty, name: &ast::Ident) -> Diag {
     let field = name.name.as_str();
     if stdlib::method(ty, field).is_some() {
         return Diag::new(name.span, format!("`{field}` 是方法，要带括号")).hint(format!("写成 .{field}()"));
+    }
+    if let Ty::Def(def) = ty {
+        return match def.only().filter(|_| def.record()) {
+            Some(shape) => Diag::new(name.span, format!("{ty} 没有 `.{field}` 这个成员")).hint(format!("{ty} 的成员：{}", shape.names.join("、"))),
+            None => Diag::new(name.span, format!("{ty} 是 enum，里面的值不能用点取")).hint(format!("用 match 分情况，把值拆出来：{}", variants_usage(def))),
+        };
     }
     let d = Diag::new(name.span, format!("{ty} 没有 `.{field}` 这个字段"));
     let fields = stdlib::fields_of(ty);

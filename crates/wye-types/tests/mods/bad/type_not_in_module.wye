@@ -1,0 +1,6 @@
+// 期望 2:12 模块 `text` 里没有类型 `Token`
+use text::{Token, field};
+check t() -> Finding budget steps 1000 total {
+    match field("a b", 1) { Some(_) => {} None => {} }
+    Finding::pass()
+}

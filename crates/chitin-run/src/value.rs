@@ -203,6 +203,8 @@ pub enum Value<'p> {
     Seq(Seq<'p>),
     /// 数组：成员早就算好了，造出来就不变。
     Array(Rc<[Value<'p>]>),
+    /// 程序自己定义的类型的一个值：是第几种情况，和这种情况的各个成员。是哪个类型的，这里不记（几丁核对过类型）。
+    Form(u32, Rc<[Value<'p>]>),
 }
 
 impl Value<'_> {
@@ -220,6 +222,50 @@ mod tests {
     #[test]
     fn a_value_is_a_fixed_size() {
         assert!(std::mem::size_of::<Value<'_>>() <= 80);
+    }
+
+    /// 一个值实际占多少字节：它自己一格，加上它另开的每一块（一块的头 16 字节，加上里面的每个值）。
+    fn real(v: &Value<'_>) -> u64 {
+        let slot = std::mem::size_of::<Value<'_>>() as u64;
+        slot + match v {
+            Value::Option(Some(inner)) | Value::Result(Ok(inner) | Err(inner)) => 16 + real(inner),
+            Value::Tuple(items) | Value::Array(items) | Value::Form(_, items) => 16 + items.iter().map(real).sum::<u64>(),
+            _ => 0,
+        }
+    }
+
+    /// 自己定义的类型也一样：实际占的不超过账上那个数的二十五倍，套多少层都是。
+    /// 账上每个自己定义的类型多记 8 字节（`cost::width`）就是为了这一条：不记的话，只有一个成员的类型一个套一个，
+    /// 账上一直是 8 字节，这里每套一层多一块。
+    #[test]
+    fn own_types_weigh_a_fixed_multiple_of_the_account() {
+        use wye_core::cost::width;
+        use wye_core::ty::{Ty, TypeDef, VariantDef};
+        let v = |fields: Vec<Ty>| VariantDef { name: String::new(), fields, names: Vec::new() };
+        let form = |case: u32, items: Vec<Value<'static>>| Value::Form(case, items.into());
+        let fits = |ty: &Ty, value: &Value<'_>| assert!(real(value) <= 25 * width(ty), "{ty}: 实际 {}，账上 {}", real(value), width(ty));
+
+        // 三十二个只有一个成员的类型，一个套一个。
+        let mut ty = Ty::def(TypeDef::new(0, "", true, vec![v(vec![Ty::Int])]).unwrap());
+        let mut value = form(0, vec![Value::Int(1)]);
+        fits(&ty, &value);
+        for id in 1..32 {
+            ty = Ty::def(TypeDef::new(id, "", true, vec![v(vec![ty])]).unwrap());
+            value = form(0, vec![value]);
+            fits(&ty, &value);
+        }
+        assert_eq!((width(&ty), real(&value)), (8 + 32 * 8, 80 + 32 * 96));
+
+        // 成员最多的、一个成员都不带的那一种、隔着 Option 套的。
+        let wide = Ty::def(TypeDef::new(0, "", true, vec![v(vec![Ty::Int; 16])]).unwrap());
+        fits(&wide, &form(0, vec![Value::Int(1); 16]));
+        let bare = Ty::def(TypeDef::new(0, "", false, vec![v(Vec::new()), v(vec![Ty::Int])]).unwrap());
+        fits(&bare, &form(0, Vec::new()));
+        fits(&bare, &form(1, vec![Value::Int(1)]));
+        let inner = Ty::def(TypeDef::new(0, "", true, vec![v(vec![Ty::Bool])]).unwrap());
+        let outer = Ty::def(TypeDef::new(1, "", true, vec![v(vec![Ty::option(inner.clone())])]).unwrap());
+        fits(&inner, &form(0, vec![Value::Bool(true)]));
+        fits(&outer, &form(0, vec![Value::option(Some(form(0, vec![Value::Bool(true)])))]));
     }
 
     fn pieces(seq: Seq<'_>) -> Vec<String> {

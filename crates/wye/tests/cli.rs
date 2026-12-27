@@ -25,7 +25,7 @@ fn scratch(name: &str, text: &[u8]) -> String {
 fn the_examples_pass_all_four_layers() {
     let (code, out, err) = wye(&["check", "examples"]);
     assert_eq!((code, err.as_str()), (0, ""), "{out}");
-    assert_eq!(out.matches("通过（语法、类型、权限、预算）").count(), 20, "{out}");
+    assert_eq!(out.matches("通过（语法、类型、权限、预算）").count(), 21, "{out}");
     // 靠变量之间的关系算出来的地方，说一声；别的样例没有这句话。
     assert_eq!(out.matches("带着 1 条理由：有的地方是靠变量之间的关系算出来的，节点上的几丁会照着理由再核对一遍").count(), 2, "{out}");
     assert_eq!(out.matches("靠变量之间的关系").count(), 2, "{out}");
@@ -36,7 +36,7 @@ fn the_examples_pass_all_four_layers() {
 
     let (code, out, _) = wye(&["check", "--policy", "examples/sample.policy", "examples"]);
     assert_eq!(code, 0);
-    assert_eq!(out.matches("通过（语法、类型、权限、预算、示例的政策）").count(), 20, "{out}");
+    assert_eq!(out.matches("通过（语法、类型、权限、预算、示例的政策）").count(), 21, "{out}");
 
     let (code, out, _) = wye(&["check", "--card", "examples/07_ssh_password_login.wye"]);
     assert_eq!(code, 0);
@@ -45,7 +45,7 @@ fn the_examples_pass_all_four_layers() {
     }
 
     let (code, out, _) = wye(&["parse", "examples"]);
-    assert_eq!((code, out.matches("语法通过").count()), (0, 20));
+    assert_eq!((code, out.matches("语法通过").count()), (0, 21));
     assert!(out.contains("只看了语法，没有核对"));
 }
 
@@ -204,6 +204,18 @@ fn build_writes_a_package_only_when_everything_passes() {
     assert_eq!((admitted.steps(), admitted.program().proofs.len(), admitted.program().invariants.len()), (682_075, 1, 0));
     let (code, out, _) = wye(&["check", "--json", "examples/20_odd_account_names.wye"]);
     assert!(code == 0 && out.contains("\"worst\":{\"steps\":682075,\"bytes\":73728},\"proofs\":1,") && !out.contains("invariants"), "{out}");
+    // 自己定义了类型的也是版本 9：特性位里是“自己定义的类型”那一位。类型表跟在特性位后面，里面没有名字。
+    let (code, out, err) = wye(&["build", "examples/21_privileged_group_members.wye", "--policy", "examples/sample.policy", "-o", &out_file]);
+    assert_eq!(code, 0, "{out}{err}");
+    let package = std::fs::read(&out_file).unwrap();
+    assert_eq!(package[..6], *b"WYE\0\x09\x04");
+    for word in ["Group", "Line", "Entry", "Broken", "gid", "rest"] {
+        assert!(!package.windows(word.len()).any(|w| w == word.as_bytes()), "包里有 {word}");
+    }
+    let admitted = chitin::admit(&package).unwrap();
+    assert_eq!((admitted.steps(), admitted.program().types.len(), admitted.program().proofs.len()), (7_418_049, 2, 0));
+    let (code, out, _) = wye(&["check", "--json", "examples/21_privileged_group_members.wye"]);
+    assert!(code == 0 && out.contains("\"worst\":{\"steps\":7418049,\"bytes\":65536}") && !out.contains("proofs"), "{out}");
     for args in [&["build"][..], &["build", "examples/07_ssh_password_login.wye"], &["build", "-o", &out_file]] {
         assert_eq!(wye(args).0, 2, "{args:?}");
     }
@@ -343,8 +355,8 @@ fn the_trusted_base_of_a_program_is_listed() {
     // 没有用公理的也有这一段，写明没有。给目录就是里面每个程序一份。
     let (code, out, err) = wye(&["trust", "examples"]);
     assert_eq!((code, err.as_str()), (0, ""), "{out}");
-    assert_eq!(out.matches("  可信基清单：检查 ").count(), 20, "{out}");
-    assert_eq!(out.matches("    没有。它没有用公理：除了标准库，不调用程序外面的任何代码").count(), 20, "{out}");
+    assert_eq!(out.matches("  可信基清单：检查 ").count(), 21, "{out}");
+    assert_eq!(out.matches("    没有。它没有用公理：除了标准库，不调用程序外面的任何代码").count(), 21, "{out}");
     assert_eq!(out.matches("    带着 1 条循环不变式：循环里改着的数之间一直成立的关系。也是写程序的一侧找的，不用信——几丁核对它进循环的时候成立、转一圈以后还成立，核对不了就拒").count(), 1, "{out}");
     assert!(out.contains("    替程序碰系统的那一层（这个程序用到 fs::read）"), "{out}");
     // 模块没有清单；没过检查的也没有。
@@ -443,17 +455,19 @@ fn a_fix_is_checked_and_packed_but_says_it_changes_things() {
 /// 程序用别的文件里的函数：模块是同一个目录下的 `名字.wye`。
 #[test]
 fn a_program_can_use_functions_from_another_file() {
-    // 目录里三个模块、三项检查。模块没有程序体，查到权限为止；检查四层都查，引入的函数算在它的账上。
+    // 目录里四个模块、四项检查。模块没有程序体，查到权限为止；检查四层都查，引入的函数算在它的账上。
     let (code, out, err) = wye(&["check", "examples/modules"]);
     assert_eq!((code, err.as_str()), (0, ""), "{out}");
-    assert_eq!((out.matches("通过（语法、类型、权限、预算）  ").count(), out.matches("通过（语法、类型、权限）  ").count()), (3, 3), "{out}");
+    assert_eq!((out.matches("通过（语法、类型、权限、预算）  ").count(), out.matches("通过（语法、类型、权限）  ").count()), (4, 4), "{out}");
     // 带契约的函数在模块里就单独核对了预算。
     assert!(out.contains("  module login_defs　2 个函数：field、days（都带契约，已单独核对：field 调用一次最多 1,606,693 步，days 调用一次最多 1,607,243 步）"), "{out}");
     assert!(out.contains("  module text　3 个函数：field、key_value、has_option（花多少步，在用到它们的程序里算）"), "{out}");
+    // 模块里除了函数还可以放类型。
+    assert!(out.contains("  module group　2 个类型：Group、Line；1 个函数：parse（花多少步，在用到它们的程序里算）"), "{out}");
     assert!(out.contains("  check tmp_mount_options　读 /etc/fstab；4 种结论；最坏 6,690,890 步（预算 7,000,000）；读进 16 KB（预算 16 KB）；一定终止"), "{out}");
     // 政策只管有契约的。
     let (code, out, _) = wye(&["check", "--policy", "examples/sample.policy", "examples/modules"]);
-    assert_eq!((code, out.matches("通过（语法、类型、权限、预算、示例的政策）  ").count(), out.matches("通过（语法、类型、权限）  ").count()), (0, 3, 3), "{out}");
+    assert_eq!((code, out.matches("通过（语法、类型、权限、预算、示例的政策）  ").count(), out.matches("通过（语法、类型、权限）  ").count()), (0, 4, 4), "{out}");
 
     let (code, out, _) = wye(&["check", "--json", "examples/modules/text.wye", "examples/modules/weak_password_hash.wye"]);
     let lines: Vec<&str> = out.lines().collect();
@@ -476,6 +490,20 @@ fn a_program_can_use_functions_from_another_file() {
     assert_eq!(wye(&["build", "examples/15_password_warn_age.wye", "-o", &together]).0, 0);
     let bytes = std::fs::read(&apart).unwrap();
     assert!(bytes.starts_with(b"WYE\0\x02") && bytes == std::fs::read(&together).unwrap());
+    // 类型也一样：从模块里引入的，和写在自己文件里的，打出来一个字节不差。
+    assert_eq!(wye(&["build", "examples/modules/privileged_group_members.wye", "-o", &apart]).0, 0);
+    assert_eq!(wye(&["build", "examples/21_privileged_group_members.wye", "-o", &together]).0, 0);
+    let bytes = std::fs::read(&apart).unwrap();
+    assert!(bytes.starts_with(b"WYE\0\x09\x04") && bytes == std::fs::read(&together).unwrap());
+    // 只有类型的文件也是模块。
+    let kinds = scratch("kinds.wye", "enum Kind { Nil, Num(Int) }\nstruct Pair { kind: Kind, at: Int }\n".as_bytes());
+    let (code, out, err) = wye(&["check", &kinds]);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    assert!(out.contains("  module kinds　2 个类型：Kind、Pair\n"), "{out}");
+    // 名字当不了模块名的，指着文件里最前面的那一样说。
+    let named = scratch("Kinds.wye", "enum Kind { Nil, Num(Int) }\n".as_bytes());
+    let (code, out, _) = wye(&["check", "--json", &named]);
+    assert!(code == 1 && out.contains("\"layer\":\"syntax\"") && out.contains("\"line\":1,\"col\":1,") && out.contains("这个文件只有类型，是一个模块；可是 `Kinds` 不能当模块的名字"), "{out}");
     // 模块里带契约的函数单独核对过不了：错报在预算这一层。
     let lib = scratch("contract_lib.wye", "fn count(n: Int) -> Int ensures result >= 0 {\n    let mut s = 0;\n    for _ in 0..n { s += 1; }\n    s\n}\n".as_bytes());
     let (code, out, _) = wye(&["check", "--json", &lib]);

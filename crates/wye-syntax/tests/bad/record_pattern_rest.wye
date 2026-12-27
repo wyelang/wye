@@ -1,0 +1,6 @@
+// 期望 4:25 模式里不能用 `..` 略过成员
+struct Pair { left: Int, right: Int }
+check t() -> Finding total {
+    let Pair { left: a, .. } = p;
+    Finding::pass()
+}

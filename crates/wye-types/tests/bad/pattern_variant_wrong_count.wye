@@ -1,0 +1,7 @@
+// 期望 5:15 `Kind::Both` 带 2 个值，模式里却写了 1 个
+enum Kind { Nil, Num(Int), Name(Str), Both(Str, Int) }
+check t() -> Finding budget steps 1000 total {
+    let k = Kind::Num(1);
+    match k { Kind::Both(_) => {} _ => {} }
+    Finding::pass()
+}

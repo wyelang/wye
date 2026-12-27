@@ -1,0 +1,39 @@
+// 模块 group：/etc/group 的一行是什么。
+// 模块里除了函数，还可以放类型；别的文件引入的时候，类型和函数写在同一句 use 里。
+
+// /etc/group 的一行：组名:密码:GID:成员,成员,…
+struct Group {
+    name: Str,
+    gid: Int,
+    members: Str,
+}
+
+// 一行是什么：空行或注释；看不懂；一个组。
+enum Line {
+    Blank,
+    Broken,
+    Entry(Group),
+}
+
+fn parse(line: Str) -> Line {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with("#") {
+        return Line::Blank;
+    }
+    let Some((name, rest)) = line.split_once(":") else {
+        return Line::Broken;
+    };
+    // 第二段是组的密码，用不着。
+    let Some((_, rest)) = rest.split_once(":") else {
+        return Line::Broken;
+    };
+    // 最后一段可以没有（老的文件里有只写三段的）：当成没有成员。
+    let (gid, members) = match rest.split_once(":") {
+        Some((gid, members)) => (gid, members.trim()),
+        None => (rest, ""),
+    };
+    let Some(gid) = gid.trim().parse_int() else {
+        return Line::Broken;
+    };
+    Line::Entry(Group { name: name, gid: gid, members: members })
+}

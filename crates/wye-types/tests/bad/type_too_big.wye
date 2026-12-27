@@ -1,0 +1,8 @@
+// 期望 4:8 类型 `Huge` 太大了
+struct Quad { a: Int, b: Int, c: Int, d: Int }
+struct Block { a: Quad, b: Quad, c: Quad, d: Quad, e: Quad, f: Quad, g: Quad, h: Quad, i: Quad, j: Quad, k: Quad, l: Quad, m: Quad, n: Quad, o: Quad, p: Quad }
+struct Huge { a: Block, b: Block, c: Block, d: Block }
+check t() -> Finding budget steps 1000 total {
+    if 1 > 0 { }
+    Finding::pass()
+}

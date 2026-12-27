@@ -1,0 +1,5 @@
+// 期望 3:5 类型只能定义在文件的最外层
+check t() -> Finding total {
+    struct Pair { left: Int }
+    Finding::pass()
+}

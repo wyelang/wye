@@ -1,0 +1,8 @@
+// 期望 3:6 类型 `Kind` 没有用到
+struct Pair { left: Int, right: Int }
+enum Kind { Nil, Num(Int) }
+check t() -> Finding budget steps 1000 total {
+    let p = Pair { left: 1, right: 2 };
+    if p.left > p.right { }
+    Finding::pass()
+}

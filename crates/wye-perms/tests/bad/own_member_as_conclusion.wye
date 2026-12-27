@@ -1,0 +1,8 @@
+// 期望 6:39 结论的说明只能直接写成字符串，这里是算出来的值
+struct Note { text: Str, at: Int }
+check t() -> Finding reads "/etc/hosts" budget steps 100000, bytes 4K total {
+    let Ok(text) = fs::read("/etc/hosts", max: 4K) else { return Finding::skipped("x"); };
+    let n = Note { text: text, at: 1 };
+    if n.at > 0 { return Finding::hit(n.text); }
+    Finding::pass()
+}

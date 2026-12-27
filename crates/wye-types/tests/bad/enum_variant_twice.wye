@@ -1,0 +1,6 @@
+// 期望 2:27 `Kind::Name` 写了两次
+enum Kind { Name, Number, Name }
+check t() -> Finding budget steps 1000 total {
+    if 1 > 0 { }
+    Finding::pass()
+}

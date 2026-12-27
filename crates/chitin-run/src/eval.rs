@@ -141,6 +141,7 @@ fn datum(v: &Value) -> Option<Datum> {
         Value::Result(Ok(x)) => Datum::Ok(Box::new(datum(x)?)),
         Value::Result(Err(x)) => Datum::Err(Box::new(datum(x)?)),
         Value::Tuple(items) => Datum::Tuple(items.iter().map(datum).collect::<Option<_>>()?),
+        Value::Form(k, items) => Datum::Form(*k, items.iter().map(datum).collect::<Option<_>>()?),
         Value::Unit | Value::Finding(_) | Value::Outcome(..) | Value::Change(_) | Value::FsError(_) | Value::Listener(..) | Value::Proc(..) | Value::Seq(_) | Value::Array(_) => return None,
     })
 }
@@ -208,7 +209,7 @@ fn fits(d: &Datum, max: u64) -> bool {
         Datum::Int(_) | Datum::Bool(_) | Datum::None => true,
         Datum::Str(s) => s.len() as u64 <= max,
         Datum::Some(x) | Datum::Ok(x) | Datum::Err(x) => fits(x, max),
-        Datum::Tuple(items) => items.iter().all(|x| fits(x, max)),
+        Datum::Tuple(items) | Datum::Form(_, items) => items.iter().all(|x| fits(x, max)),
     }
 }
 
@@ -319,6 +320,21 @@ impl<'p> Vm<'p, '_> {
             (Pat::Str(s), Value::Str(t)) => {
                 self.scan(s.len())?;
                 s == t.as_str()
+            }
+            // 自己定义的类型：先看是不是这一种情况，是的话各个成员对各自的模式。
+            (Pat::Variant(Variant::Of(k), subs), Value::Form(tag, items)) => {
+                if k != tag {
+                    return Ok(false);
+                }
+                if subs.len() != items.len() {
+                    return broken("变体的成员个数不对");
+                }
+                for (sub, item) in subs.iter().zip(items.iter()) {
+                    if !self.matches(sub, item)? {
+                        return Ok(false);
+                    }
+                }
+                true
             }
             (Pat::Variant(variant, subs), v) => {
                 let inner = match (variant, v) {
@@ -500,6 +516,7 @@ impl<'p> Vm<'p, '_> {
                     Err(Exit::Break | Exit::Continue) => return broken("离开了不存在的循环"),
                 }
             }
+            ExprKind::Make(Variant::Of(k), args) => Value::Form(*k, self.all(args)?.into()),
             ExprKind::Make(v, args) => {
                 let one = self.all(args)?.pop().map(Rc::new);
                 match (v, one) {
@@ -519,6 +536,10 @@ impl<'p> Vm<'p, '_> {
                 (Field::ListenerProcess, Value::Listener(all, i)) => Value::Str(Text::read(all[i].process.as_str().into())),
                 (Field::ProcPid, Value::Proc(all, i)) => Value::Int(i64::from(all[i].pid)),
                 (Field::ProcName, Value::Proc(all, i)) => Value::Str(Text::read(all[i].name.as_str().into())),
+                (Field::Part(i), Value::Form(0, items)) => match items.get(*i as usize) {
+                    Some(item) => item.clone(),
+                    None => return broken("没有这个成员"),
+                },
                 _ => return broken("没有这个字段"),
             },
             ExprKind::Unary(op, inner) => match (op, self.expr(inner)?) {

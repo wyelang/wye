@@ -39,6 +39,10 @@ pub enum T {
     /// 数组：成员是文字的，成员是整数的。最多几个各不相同，所以只从变量里拿，不拿两个去合。
     Strs,
     Nums,
+    /// 程序自己定义的类型（[`OWN`]）：一个 enum，一个里面放着它的 struct，再套一层的 struct。
+    Kind,
+    Tok,
+    Nest,
 }
 
 #[derive(Clone)]
@@ -63,7 +67,28 @@ struct Helper {
 }
 
 /// 能进出函数、能由探针交出来的类型，和它们的写法。
-const DATA: [(T, &str); 7] = [(T::Int, "Int"), (T::Bool, "Bool"), (T::Str, "Str"), (T::OptInt, "Option<Int>"), (T::OptStr, "Option<Str>"), (T::OptPair, "Option<(Str, Str)>"), (T::Pair, "(Str, Int)")];
+const DATA: [(T, &str); 10] = [(T::Int, "Int"), (T::Bool, "Bool"), (T::Str, "Str"), (T::OptInt, "Option<Int>"), (T::OptStr, "Option<Str>"), (T::OptPair, "Option<(Str, Str)>"), (T::Pair, "(Str, Int)"), (T::Kind, "Kind"), (T::Tok, "Tok"), (T::Nest, "Nest")];
+
+/// 程序自己定义的类型：名字和定义。造出来的程序里提到了哪几个（连同它们里面用到的），就把哪几个的定义补上——
+/// 写了不用是不许的。别的名字里都没有这几个词，所以看文字里有没有就够了。
+pub const OWN: [(&str, &str); 3] = [
+    ("Kind", "enum Kind { Nil, Num(Int), Name(Str), Both(Str, Int) } "),
+    ("Tok", "struct Tok { kind: Kind, text: Str, at: Int } "),
+    ("Nest", "struct Nest { tok: Tok, alt: Option<Kind>, on: Bool } "),
+];
+
+/// 这段文字用到了 [`OWN`] 里的哪几个：提到了的，和提到了的那几个的定义里用到的。
+pub fn owned(text: &str) -> [bool; 3] {
+    let nest = text.contains("Nest");
+    let tok = nest || text.contains("Tok");
+    [tok || text.contains("Kind"), tok, nest]
+}
+
+/// 这段文字自己提到了 [`OWN`] 里的哪几个：分到模块里以后，每个文件只引入它自己提到的。
+#[allow(dead_code)]
+pub fn named(text: &str) -> Vec<&'static str> {
+    OWN.iter().map(|(name, _)| *name).filter(|name| text.contains(name)).collect()
+}
 
 /// 泛型函数。造程序的时候，调用它们的地方写成 `g_keep@3@(…)`：两个 `@` 中间是这一次的类型（[`DATA`] 里的第几个；
 /// 两个类型参数的是 `3_5`）。造完以后，同一份文字出两种写法（[`Marked`]）：
@@ -237,6 +262,8 @@ pub struct Marked {
     text: String,
     /// 泛型函数的定义放在最前面还是最后面。
     front: bool,
+    /// 程序自己定义的类型：定义放在最前面还是最后面，是不是倒着排（用到别的类型的排在被用到的前面）。
+    own: (bool, bool),
 }
 
 impl Marked {
@@ -325,7 +352,18 @@ impl Marked {
     }
 
     fn whole(&self, carriers: String, by_hand: bool) -> String {
-        if self.front { format!("{carriers}{}", self.body(by_hand)) } else { format!("{} {carriers}", self.body(by_hand)) }
+        let text = if self.front { format!("{carriers}{}", self.body(by_hand)) } else { format!("{} {carriers}", self.body(by_hand)) };
+        let defs = self.types();
+        if self.own.0 { format!("{defs}{text}") } else { format!("{text} {defs}") }
+    }
+
+    /// 用到的类型的定义。
+    pub fn types(&self) -> String {
+        let mut defs: Vec<&str> = OWN.iter().zip(owned(&self.text)).filter(|(_, used)| *used).map(|((_, def), _)| *def).collect();
+        if self.own.1 {
+            defs.reverse();
+        }
+        defs.concat()
     }
 
     /// 泛型的写法。
@@ -342,7 +380,7 @@ impl Marked {
         used.sort_by_key(|(k, _)| *k);
         let made = used.into_iter().map(|(k, tag)| {
             let (t, b) = (text(&tag, 0), text(&tag, 1));
-            let max = if matches!(t.0, T::Str | T::OptStr | T::OptPair | T::Pair) { " max 1M" } else { "" };
+            let max = if matches!(t.0, T::Str | T::OptStr | T::OptPair | T::Pair | T::Kind | T::Tok | T::Nest) { " max 1M" } else { "" };
             CARRIERS[k].1.replace("#N", &format!("_{tag}")).replace("#G", "").replace("#T", t.1).replace("#A", t.1).replace("#B", b.1).replace("#M", max)
         });
         self.whole(made.collect(), true)
@@ -388,6 +426,8 @@ pub struct Gen {
     once: usize,
     /// 回执都当场拆开，不包着留到后面：包着的每一处离开都要再拆一遍，变量就多了。
     frugal: bool,
+    /// 这个程序不用自己定义的类型：三个里有一个是这样，老的那几种程序包才照旧有人打。
+    plain: bool,
 }
 
 /// 一项修复里放回执和结论的变量最多这么多个（`wye_core::rules::MAX_ONCE`）。
@@ -405,6 +445,12 @@ enum Held {
 }
 
 impl Gen {
+    /// [`DATA`] 里挑一种（第几个）：不用自己定义的类型的程序只在前七种里挑。
+    fn datum(&mut self) -> usize {
+        let n = if self.plain { 7 } else { DATA.len() };
+        self.rng.below(n)
+    }
+
     fn fresh(&mut self) -> String {
         self.count += 1;
         format!("v{}", self.count)
@@ -518,7 +564,16 @@ impl Gen {
             };
         }
         match ty {
-            T::Int => match self.rng.below(if depth == 0 { 1 } else { 14 }) {
+            T::Int => match self.rng.below(if depth == 0 { 1 } else if self.plain { 14 } else { 16 }) {
+                // 自己定义的类型里的数：从 enum 的一种情况里拿，先限住；从 struct 里拆出来。
+                14 => {
+                    let (k, v) = (self.expr(T::Kind, d), self.fresh());
+                    format!("match {k} {{ Kind::Num({v}) if {v} >= 0 && {v} <= 40 => {v}, Kind::Both(_, 3 | -4) => 1, Kind::Nil => 0, _ => 2 }}")
+                }
+                15 if self.has(T::Tok) => {
+                    let (t, v) = (self.expr(T::Tok, 0), self.fresh());
+                    format!("match {t} {{ Tok {{ at: {v}, kind: _, text: _ }} if {v} > -50 && {v} < 50 => {v}, Tok {{ kind: Kind::Nil, text: \"a\", at: _ }} => 1, _ => 0 }}")
+                }
                 // 按字节看文字：有多少字节；先看够不够长再取一个；字节的字面量。
                 11 => format!("({}).len()", self.expr(T::Str, d)),
                 12 => match self.fixed() {
@@ -552,7 +607,9 @@ impl Gen {
                 }
                 _ => self.rng.pick(&["0", "1", "2", "7", "13", "100", "0o644"]).to_string(),
             },
-            T::Bool => match self.rng.below(if depth == 0 { 1 } else { 16 }) {
+            T::Bool => match self.rng.below(if depth == 0 { 1 } else if self.plain { 16 } else { 18 }) {
+                16 if self.has(T::Nest) => format!("{}.on", self.expr(T::Nest, 0)),
+                16 | 17 => format!("match {} {{ Kind::Nil | Kind::Num(0 | 1) => true, Kind::Name(\"a\") => false, Kind::Both(_, _) => {}, _ => false }}", self.expr(T::Kind, d), self.expr(T::Bool, d.min(1))),
                 // 同下面数组的那一种，取的是文字里的字节。
                 14 | 15 => match self.fixed() {
                     Some(s) => {
@@ -601,7 +658,13 @@ impl Gen {
                 9 if self.has(T::Listener) => format!("{}.loopback()", self.expr(T::Listener, 0)),
                 _ => self.rng.pick(&["true", "false"]).to_string(),
             },
-            T::Str => match self.rng.below(if depth == 0 { 1 } else { 7 }) {
+            T::Str => match self.rng.below(if depth == 0 { 1 } else if self.plain { 7 } else { 8 }) {
+                7 if self.has(T::Tok) && self.rng.chance(50) => format!("{}.text", self.expr(T::Tok, 0)),
+                7 if self.has(T::Nest) && self.rng.chance(50) => format!("{}.tok.text", self.expr(T::Nest, 0)),
+                7 => {
+                    let (k, v, w, other) = (self.expr(T::Kind, d), self.fresh(), self.fresh(), self.text());
+                    format!("match {k} {{ Kind::Name({v}) => {v}, Kind::Both({w}, _) => {w}, _ => {other} }}")
+                }
                 5 if self.has(T::Strs) => {
                     let (a, k) = (self.expr(T::Strs, 0), self.rng.pick(&["0", "1", "6"]));
                     format!("(if {k} < {a}.len() {{ {a}[{k}] }} else {{ \"\" }})")
@@ -636,6 +699,32 @@ impl Gen {
                 self.procs = true;
                 "host::procs()".into()
             }
+            T::Kind => match self.rng.below(if depth == 0 { 1 } else { 8 }) {
+                1 => format!("Kind::Num({})", self.expr(T::Int, d)),
+                2 => format!("Kind::Name({})", self.expr(T::Str, d)),
+                3 => format!("Kind::Both({}, {})", self.expr(T::Str, d), self.expr(T::Int, d)),
+                4 if self.has(T::Tok) => format!("{}.kind", self.expr(T::Tok, 0)),
+                5 if self.has(T::Nest) => format!("{}.tok.kind", self.expr(T::Nest, 0)),
+                6 if self.has(T::Nest) => {
+                    let (n, v, other) = (self.expr(T::Nest, 0), self.fresh(), self.expr(T::Kind, d));
+                    format!("match {n}.alt {{ Some({v}) => {v}, None => {other} }}")
+                }
+                _ => "Kind::Nil".into(),
+            },
+            // 成员照定义里的先后写。
+            T::Tok => match self.rng.below(if depth == 0 { 1 } else { 5 }) {
+                1 if self.has(T::Nest) => format!("{}.tok", self.expr(T::Nest, 0)),
+                _ => format!("Tok {{ kind: {}, text: {}, at: {} }}", self.expr(T::Kind, d), self.expr(T::Str, d), self.expr(T::Int, d)),
+            },
+            T::Nest => {
+                let tok = self.expr(T::Tok, d);
+                let alt = match self.rng.below(3) {
+                    0 => "None".to_string(),
+                    1 => format!("Some({})", self.expr(T::Kind, d)),
+                    _ => format!("if {} {{ Some({}) }} else {{ None }}", self.expr(T::Bool, d.min(1)), self.expr(T::Kind, d)),
+                };
+                format!("Nest {{ tok: {tok}, alt: {alt}, on: {} }}", self.expr(T::Bool, d))
+            }
             // 只能从表里来；没有的话由调用方避开。
             T::Listener | T::Proc | T::Files | T::File | T::Content | T::Strs | T::Nums => self.var(ty).unwrap_or_default(),
         }
@@ -657,7 +746,7 @@ impl Gen {
             3 | 4 if ty == T::OptInt => format!("g_some@0@({})", self.expr(T::Int, d)),
             3 | 4 if ty == T::OptStr => format!("g_some@2@({})", self.expr(T::Str, d)),
             5 | 6 => {
-                let j = self.rng.below(DATA.len());
+                let j = self.datum();
                 format!("g_left@{i}_{j}@({}, {})", self.expr(ty, d), self.expr(DATA[j].0, d.min(1)))
             }
             7 => format!("g_cap@{i}@({})", self.expr(ty, d)),
@@ -702,7 +791,7 @@ impl Gen {
             return out;
         }
         for k in 0..1 + self.rng.below(3) {
-            let (ret, ret_text) = DATA[self.rng.below(DATA.len())];
+            let (ret, ret_text) = DATA[self.datum()];
             // 带不带契约。带的话：有文字的参数写明最长多少，整数参数多半给个范围，交出整数的有时给个保证。
             // 范围和长度大多给得宽（调用的地方给什么都行），少数给得窄——那样的程序两边都该拒。
             let contracted = self.rng.chance(45);
@@ -712,9 +801,9 @@ impl Gen {
             // 有的带契约的函数头两个参数一定是整数：它们之间才写得出关系。
             let pair = contracted && self.rng.chance(40);
             for i in 0..if pair { 2 + self.rng.below(2) } else { self.rng.below(4) } {
-                let (v, (ty, text)) = (self.fresh(), DATA[if pair && i < 2 { 0 } else { self.rng.below(DATA.len()) }]);
+                let (v, (ty, text)) = (self.fresh(), DATA[if pair && i < 2 { 0 } else { self.datum() }]);
                 let (mut text, mut wild) = (text.to_string(), false);
-                if contracted && matches!(ty, T::Str | T::OptStr | T::OptPair | T::Pair) {
+                if contracted && matches!(ty, T::Str | T::OptStr | T::OptPair | T::Pair | T::Kind | T::Tok | T::Nest) {
                     text = format!("{text} max {}", self.rng.pick(&["1M", "1M", "1M", "4K", "4K", "4K", "2000", "2000", "200", "65", "1"]));
                 }
                 if contracted && ty == T::Int {
@@ -785,7 +874,34 @@ impl Gen {
     /// 同上，带着调用泛型函数的记号：泛型函数的定义放前面还是后面也在这里定。
     fn mark(&mut self, helpers: String, main: String) -> Marked {
         let text = self.place(helpers, main);
-        Marked { text, front: self.rng.chance(50) }
+        Marked { text, front: self.rng.chance(50), own: (self.rng.chance(50), self.rng.chance(50)) }
+    }
+
+    /// 从自己定义的类型里拆出来的整数放进变量 `v`：多半跟着一句把它限住的话，不然它什么数都可能。
+    fn tame(&mut self, v: &str) -> String {
+        let guarded = self.rng.chance(85);
+        self.declare(v, T::Int, false, !guarded);
+        if !guarded {
+            return String::new();
+        }
+        let (lo, hi) = (self.rng.pick(&["0", "1", "-3"]), self.rng.pick(&["9", "20", "64"]));
+        format!("if {v} < {lo} || {hi} < {v} {{ {} }} ", self.leave())
+    }
+
+    /// `match` 的一支：模式里的变量先声明好，后面是一对花括号里随便造的几句。`first` 放在最前面。
+    fn arm(&mut self, vars: &[(&str, T)], depth: u32) -> String {
+        let mark = self.vars.len();
+        let mut first = String::new();
+        for (v, ty) in vars {
+            if *ty == T::Int {
+                first += &self.tame(v);
+            } else {
+                self.declare(v, *ty, false, false);
+            }
+        }
+        let body = self.block(depth);
+        let rest = self.close(mark);
+        format!("{{ {first}{rest}{}", &body[2..])
     }
 
     fn file(&mut self, stat: bool) -> &'static str {
@@ -936,15 +1052,60 @@ impl Gen {
                 T::Lines | T::Ports | T::Procs | T::Files | T::Strs | T::Nums => format!("for _ in {n} {{ }} "),
                 T::Listener => format!("if {n}.loopback() {{ }} "),
                 T::Proc => format!("if {n}.pid > 1 {{ }} "),
+                T::Kind => format!("match {n} {{ Kind::Nil => {{}}, _ => {{}} }} "),
+                T::Tok => format!("if {n}.text.is_empty() {{ }} "),
+                T::Nest => format!("if {n}.on {{ }} "),
             };
         }
         out
     }
 
     fn stmt(&mut self, depth: u32) -> String {
-        const TYPES: [T; 10] = [T::Int, T::Int, T::Bool, T::Str, T::Str, T::Lines, T::OptStr, T::Pair, T::OptPair, T::OptInt];
+        const TYPES: [T; 13] = [T::Int, T::Int, T::Bool, T::Str, T::Str, T::Lines, T::OptStr, T::Pair, T::OptPair, T::OptInt, T::Kind, T::Tok, T::Nest];
         let d = depth.saturating_sub(1);
-        match self.rng.below(if depth == 0 { 4 } else { 29 }) {
+        match self.rng.below(if depth == 0 { 4 } else if self.plain { 29 } else { 32 }) {
+            // 把 struct 拆开。模式里成员的先后随便。
+            29 => {
+                let (e, a, b, c) = (self.expr(T::Tok, 2), self.fresh(), self.fresh(), self.fresh());
+                self.declare(&a, T::Kind, false, false);
+                self.declare(&b, T::Str, false, false);
+                let guard = self.tame(&c);
+                let mut parts = [format!("kind: {a}"), format!("text: {b}"), format!("at: {c}")];
+                parts.rotate_left(self.rng.below(3));
+                format!("let Tok {{ {} }} = {e}; {guard}", parts.join(", "))
+            }
+            // enum 是这一种情况才往下走。
+            30 => {
+                let (e, bail, a) = (self.expr(T::Kind, 2), self.leave(), self.fresh());
+                match self.rng.below(3) {
+                    0 => {
+                        let b = self.fresh();
+                        self.declare(&a, T::Str, false, false);
+                        let guard = self.tame(&b);
+                        format!("let Kind::Both({a}, {b}) = {e} else {{ {bail} }}; {guard}")
+                    }
+                    1 => {
+                        self.declare(&a, T::Str, false, false);
+                        format!("let Kind::Name({a}) = {e} else {{ {bail} }}; ")
+                    }
+                    _ => {
+                        let guard = self.tame(&a);
+                        format!("let Kind::Num({a}) = {e} else {{ {bail} }}; {guard}")
+                    }
+                }
+            }
+            // 每种情况各走各的。
+            31 => {
+                let (e, n, s, t, m) = (self.expr(T::Kind, 2), self.fresh(), self.fresh(), self.fresh(), self.fresh());
+                // 有时后两种并成一支“别的”。
+                if self.rng.chance(25) {
+                    let (num, nil) = (self.arm(&[(&n, T::Int)], d), self.arm(&[], d));
+                    format!("match {e} {{ Kind::Num({n}) => {num}, Kind::Nil => {nil}, _ => {{}} }} ")
+                } else {
+                    let arms = [format!("Kind::Nil => {}", self.arm(&[], d)), format!("Kind::Num({n}) => {}", self.arm(&[(&n, T::Int)], d)), format!("Kind::Name({s}) => {}", self.arm(&[(&s, T::Str)], d)), format!("Kind::Both({t}, {m}) => {}", self.arm(&[(&t, T::Str), (&m, T::Int)], d))];
+                    format!("match {e} {{ {} }} ", arms.join(", "))
+                }
+            }
             27 | 28 => self.bytes(d),
             19 => self.related(d),
             26 => self.counted(d),
@@ -984,13 +1145,13 @@ impl Gen {
                 self.looped(&v, T::Int, &format!("{lo}..({lo} + {more})"), d)
             }
             0 | 1 => {
-                let ty = TYPES[self.rng.below(TYPES.len())];
+                let ty = TYPES[self.rng.below(if self.plain { 10 } else { TYPES.len() })];
                 let (e, v) = (self.expr(ty, 3), self.fresh());
                 self.declare(&v, ty, false, false);
                 format!("let {v} = {e}; ")
             }
             2 => {
-                let ty = [T::Int, T::Str, T::Bool, T::Lines][self.rng.below(4)];
+                let ty = [T::Int, T::Str, T::Bool, T::Lines, T::Int, T::Str, T::Kind, T::Tok][self.rng.below(if self.plain { 6 } else { 8 })];
                 let (e, v) = (self.expr(ty, 2), self.fresh());
                 self.declare(&v, ty, true, false);
                 format!("let mut {v} = {e}; ")
@@ -1431,7 +1592,8 @@ impl Gen {
     }
 
     fn new(seed: u64) -> Gen {
-        let mut g = Gen { probe: None, outside: false, answers: Vec::new(), helpers: Vec::new(), rng: Rng(seed | 1), vars: Vec::new(), count: 0, loops: 0, reads: [false; 3], stats: [false; 3], dir: false, ports: false, procs: false, fix: false, acts: [None; 3], held: Vec::new(), once: 0, frugal: false };
+        let mut g = Gen { probe: None, outside: false, answers: Vec::new(), helpers: Vec::new(), rng: Rng(seed | 1), vars: Vec::new(), count: 0, loops: 0, reads: [false; 3], stats: [false; 3], dir: false, ports: false, procs: false, fix: false, acts: [None; 3], held: Vec::new(), once: 0, frugal: false, plain: false };
+        g.plain = g.rng.chance(33);
         (0..20).for_each(|_| _ = g.rng.below(2));
         g
     }
@@ -1453,7 +1615,7 @@ impl Gen {
         let mut g = Gen::new(seed);
         g.outside = outside;
         let helpers = g.helpers();
-        let (ty, ret) = DATA[g.rng.below(DATA.len())];
+        let (ty, ret) = DATA[g.datum()];
         let max = [0; 2].map(|_| [1, 3, 64, 65, 200][g.rng.below(5)]);
         g.probe = Some(ty);
         g.declare("p", T::Str, false, false);
@@ -1500,7 +1662,7 @@ impl Gen {
         let main = g.check();
         let marked = g.mark(helpers.concat(), main.clone());
         let flat = marked.generic();
-        let plain = |text: &str| Marked { text: text.to_string(), front: true }.body(false);
+        let plain = |text: &str| Marked { text: text.to_string(), front: true, own: (true, false) }.body(false);
         let (helpers, main): (Vec<String>, String) = (helpers.iter().map(|h| plain(h)).collect(), plain(&main));
         let carriers = marked.names();
         // 每个函数放在第几段。
@@ -1527,12 +1689,20 @@ impl Gen {
             let names: Vec<&str> = carriers.iter().copied().filter(|name| text.contains(&format!("{name}("))).collect();
             if names.is_empty() { String::new() } else { format!("use gx::{{{}}};\n", names.join(", ")) }
         };
-        let mut files: Vec<(String, String)> = (0..modules).map(|i| (format!("m{i}"), format!("{}{}{}", generic(&text_of(i)), uses(&text_of(i), i), text_of(i)))).collect();
+        // 这段文字提到了哪些自己定义的类型：它们的定义另放在模块 `tx` 里，哪个文件提到了就引入。
+        let typed = |text: &str| -> String {
+            let names = named(text);
+            if names.is_empty() { String::new() } else { format!("use tx::{{{}}};\n", names.join(", ")) }
+        };
+        let mut files: Vec<(String, String)> = (0..modules).map(|i| (format!("m{i}"), format!("{}{}{}{}", generic(&text_of(i)), uses(&text_of(i), i), typed(&text_of(i)), text_of(i)))).collect();
         if !carriers.is_empty() {
             files.push(("gx".into(), marked.carriers()));
         }
+        if !marked.types().is_empty() {
+            files.push(("tx".into(), marked.types()));
+        }
         let own = if modules < groups { g.place(text_of(modules), main) } else { main };
-        (flat, files, format!("{}{}{own}", generic(&own), uses(&own, modules)))
+        (flat, files, format!("{}{}{}{own}", generic(&own), uses(&own, modules), typed(&own)))
     }
 
     /// 一项检查的源文本；前面造的函数都会被调用到。八个里有一个是修复：对一到三个文件各动一次手，夹在别的话中间。

@@ -1,0 +1,7 @@
+// 期望 5:15 `Kind` 是 enum，模式要写明是哪一种情况
+enum Kind { Nil, Num(Int), Name(Str), Both(Str, Int) }
+check t() -> Finding budget steps 1000 total {
+    let k = Kind::Num(1);
+    match k { Kind { num: _ } => {} _ => {} }
+    Finding::pass()
+}

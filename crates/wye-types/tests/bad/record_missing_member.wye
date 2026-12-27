@@ -1,0 +1,7 @@
+// 期望 4:13 造 `Pair` 少了成员 `right`
+struct Pair { left: Int, right: Int }
+check t() -> Finding budget steps 1000 total {
+    let p = Pair { left: 1 };
+    if p.left > 0 { }
+    Finding::pass()
+}

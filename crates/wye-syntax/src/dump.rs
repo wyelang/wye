@@ -72,17 +72,25 @@ impl S {
     }
 }
 
-/// 没有函数、也没有引入的文件印出来就是那一项检查（和加函数之前一样）；有的话外面多一层 `(file 引入… 函数… 检查)`。
+/// 没有函数、没有类型、也没有引入的文件印出来就是那一项检查（和加函数之前一样）；有的话外面多一层 `(file 引入… 类型… 函数… 检查)`。
 pub fn file(f: &File) -> S {
-    if f.funcs.is_empty() && f.uses.is_empty() {
+    if f.funcs.is_empty() && f.uses.is_empty() && f.types.is_empty() {
         return check(&f.check);
     }
-    S::List(std::iter::once(atom("file")).chain(f.uses.iter().map(use_)).chain(f.funcs.iter().map(func)).chain([check(&f.check)]).collect())
+    S::List(std::iter::once(atom("file")).chain(f.uses.iter().map(use_)).chain(f.types.iter().map(type_def)).chain(f.funcs.iter().map(func)).chain([check(&f.check)]).collect())
 }
 
-/// 模块：`(module 名字 引入… 函数…)`。
+/// 模块：`(module 名字 引入… 类型… 函数…)`。
 pub fn module(m: &Module) -> S {
-    S::List([atom("module"), atom(&m.name)].into_iter().chain(m.uses.iter().map(use_)).chain(m.funcs.iter().map(func)).collect())
+    S::List([atom("module"), atom(&m.name)].into_iter().chain(m.uses.iter().map(use_)).chain(m.types.iter().map(type_def)).chain(m.funcs.iter().map(func)).collect())
+}
+
+/// `(struct 名字 (成员 类型)…)`、`(enum 名字 变体 (变体 类型…)…)`。
+fn type_def(d: &TypeDef) -> S {
+    match &d.kind {
+        TypeDefKind::Struct(fields) => list("struct", [atom(&d.name.name)].into_iter().chain(fields.iter().map(|f| list(&f.name.name, [ty(&f.ty)])))),
+        TypeDefKind::Enum(variants) => list("enum", [atom(&d.name.name)].into_iter().chain(variants.iter().map(|v| if v.fields.is_empty() { atom(&v.name.name) } else { list(&v.name.name, v.fields.iter().map(ty)) }))),
+    }
 }
 
 fn use_(u: &Use) -> S {
@@ -190,6 +198,7 @@ pub fn expr(e: &Expr) -> S {
         ExprKind::Tuple(items) => list("tuple", items.iter().map(expr)),
         ExprKind::Array(items) => list("array", items.iter().map(expr)),
         ExprKind::Index { recv, index } => list("index", [expr(recv), expr(index)]),
+        ExprKind::Record { name, fields } => list("record", [atom(&name.name)].into_iter().chain(fields.iter().map(|f| list(&format!("{}:", f.name.name), [expr(&f.value)])))),
         ExprKind::Block(b) => block(b),
         ExprKind::If { cond, then, else_ } => list("if", [expr(cond), block(then)].into_iter().chain(else_.iter().map(|e| expr(e)))),
         ExprKind::Match { scrutinee, arms } => list(
@@ -213,5 +222,6 @@ pub fn pat(p: &Pat) -> S {
         PatKind::Variant { path: p, args } => S::List([path(p)].into_iter().chain(args.iter().map(pat)).collect()),
         PatKind::Tuple(items) => list("tuple", items.iter().map(pat)),
         PatKind::Or(alts) => list("|", alts.iter().map(pat)),
+        PatKind::Record { name, fields } => list("record", [atom(&name.name)].into_iter().chain(fields.iter().map(|f| list(&format!("{}:", f.name.name), [pat(&f.pat)])))),
     }
 }

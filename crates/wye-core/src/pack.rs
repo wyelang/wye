@@ -8,6 +8,7 @@
 //! - **一个程序只有一种编码**。数字只能写成最短的样子，结尾不能有多余的字节。读得出来的包，再写一遍得到的字节一定和原来一样
 //!   （测试卡着）。所以“签名签的是这串字节”和“签的是这个程序”是一回事。
 //! - **函数、变体、字段写名字，不写编号**。标准库以后增减、调换顺序，旧包里的意思不会悄悄变成另一个函数；不认识的名字直接拒。
+//!   程序自己定义的类型是另一回事：它的变体、成员没有名字可写（名字是程序自己起的，不进包），写的是空名字加上第几个。
 //! - **不带源文件里的位置，也不带变量的名字**。它们不影响程序做什么，几丁也不看；包里只有会被核对的东西。
 //!
 //! 版本有十个（0 到 4，6 到 10）：没有自己定义函数的程序是版本 0，和加函数之前一个字节都不差，所以旧节点照样认；
@@ -21,16 +22,18 @@
 //! 这样的修复是版本 8：版本 6 的样子，同样多一张不变式表。不这样算就过得了的程序，还是原来的版本，一个字节不差。
 //! 版本 9（检查）和 10（修复）是带特性位的：版本号后面跟一个字节，位 0 是“关系里算上了可变变量”，位 1 是“按字节看文字”
 //! （对 `Str` 变量取下标、`Str.len`、`Str.substr`）；表的样子同版本 7 / 8，不变式表只在位 0 是 1 的时候有。
-//! 现在写成这两个版本的只有按字节看文字的程序（位 1 一定是 1）；不认识的位一律拒。以后加东西加位，不再加版本。
+//! 位 2 是“自己定义了类型”（S23）：特性位后面紧跟一张类型表（每个类型有几种情况、每种情况带哪几个成员；只能提到排在前面的类型），不能是空的。
+//! 写成这两个版本的只有按字节看文字的、自己定义了类型的程序（位 1、位 2 至少有一个是 1）；不认识的位一律拒。以后加东西加位，不再加版本。
 //! 不认识某个版本的旧节点把整包拒掉。
 //!
 //! 包可能是故意构造的：长度、套的层数都有上限，读到一半没了、多出来、不认识，一律是报错，不会崩。
 
 use std::fmt;
 
-use crate::ir::{Arm, At, BinOp, Block, Contract, Expr, ExprKind, FnContract, Function, Grant, Invariant, Iter, Limit, Local, Need, Pat, Program, Promise, Proof, Rel, Stmt, UnOp, What, VERSION, VERSION_WITHOUT_RECEIPTS, VERSION_WITH_ACTS, VERSION_WITH_ARRAYS, VERSION_WITH_CONTRACTS, VERSION_WITH_FLAGS, VERSION_WITH_FLAGS_ACTS, VERSION_WITH_FUNCS, VERSION_WITH_MOVING, VERSION_WITH_MOVING_ACTS, VERSION_WITH_PROOFS, FLAG_BYTES, FLAG_MOVING};
+use crate::ir::{Arm, At, BinOp, Block, Contract, Expr, ExprKind, FnContract, Function, Grant, Invariant, Iter, Limit, Local, Need, Pat, Program, Promise, Proof, Rel, Stmt, UnOp, What, VERSION, VERSION_WITHOUT_RECEIPTS, VERSION_WITH_ACTS, VERSION_WITH_ARRAYS, VERSION_WITH_CONTRACTS, VERSION_WITH_FLAGS, VERSION_WITH_FLAGS_ACTS, VERSION_WITH_FUNCS, VERSION_WITH_MOVING, VERSION_WITH_MOVING_ACTS, VERSION_WITH_PROOFS, FLAGS, FLAG_BYTES, FLAG_MOVING, FLAG_TYPES};
 use crate::stdlib::{Field, Func, Variant};
-use crate::ty::{Ty, MAX_TY_DEPTH};
+use crate::ty::{Ty, TypeDef, VariantDef, MAX_TYPES, MAX_TY_DEPTH};
+use std::sync::Arc;
 
 /// 包的头四个字节。
 pub const MAGIC: [u8; 4] = *b"WYE\0";
@@ -96,6 +99,13 @@ pub fn encode(p: &Program) -> Option<Vec<u8>> {
     w.num(u64::from(p.version()));
     if p.version() >= VERSION_WITH_FLAGS {
         w.byte(p.flags());
+    }
+    // 类型表：第 i 个定义的编号就是 i，只提到排在前面的。对不上的写不出来（读的一方也读不进去）。
+    if p.types.len() > MAX_TYPES || p.types.iter().enumerate().any(|(i, d)| d.id() as usize != i) {
+        return None;
+    }
+    if p.uses_types() {
+        w.list(&p.types, |w, d| w.list(d.variants(), |w, v| w.list(&v.fields, Writer::ty)));
     }
     w.text(&p.name);
     w.contract(&p.contract, acts);
@@ -196,6 +206,22 @@ impl Writer {
                 self.ty(t);
                 self.num(u64::from(*max));
             }
+            // 自己定义的类型：类型表里的第几个。
+            Ty::Def(d) => {
+                self.byte(16);
+                self.num(u64::from(d.id()));
+            }
+        }
+    }
+
+    /// 变体：语言自带的写名字；自己定义的写一个空名字，后面跟着是第几种情况。
+    fn variant(&mut self, v: Variant) {
+        match v {
+            Variant::Of(k) => {
+                self.num(0);
+                self.num(u64::from(k));
+            }
+            v => self.text(v.name()),
         }
     }
 
@@ -378,12 +404,19 @@ impl Writer {
             }
             ExprKind::Make(v, args) => {
                 self.byte(5);
-                self.text(v.name());
+                self.variant(*v);
                 self.list(args, Writer::expr);
             }
             ExprKind::Field(inner, f) => {
                 self.byte(6);
-                self.text(f.name());
+                // 字段也一样：自己定义的成员写空名字加第几个。
+                match f {
+                    Field::Part(i) => {
+                        self.num(0);
+                        self.num(u64::from(*i));
+                    }
+                    f => self.text(f.name()),
+                }
                 self.expr(inner);
             }
             ExprKind::Unary(op, inner) => {
@@ -467,7 +500,7 @@ impl Writer {
             }
             Pat::Variant(v, subs) => {
                 self.byte(5);
-                self.text(v.name());
+                self.variant(*v);
                 self.list(subs, Writer::pat);
             }
             Pat::Tuple(subs) => {
@@ -486,7 +519,7 @@ impl Writer {
 
 /// 把一个包读成程序。读得出来只说明格式对，不说明程序守规矩——那是几丁的事。
 pub fn decode(bytes: &[u8]) -> R<Program> {
-    let mut r = Reader { bytes, at: 0, depth: 0, funcs: false, contracts: false, relations: false, arrays: false, array_seen: false, acts: false, moving: false, by_byte: false };
+    let mut r = Reader { bytes, at: 0, depth: 0, funcs: false, contracts: false, relations: false, arrays: false, array_seen: false, acts: false, moving: false, by_byte: false, types: Vec::new(), shapes: false };
     if bytes.len() > MAX_PACK {
         return r.bad(format!("程序包有 {} 字节，最多 {MAX_PACK}", bytes.len()));
     }
@@ -510,14 +543,18 @@ pub fn decode(bytes: &[u8]) -> R<Program> {
     let flagged = version >= u64::from(VERSION_WITH_FLAGS);
     if flagged {
         let flags = r.byte()?;
-        if flags & !(FLAG_MOVING | FLAG_BYTES) != 0 {
+        if flags & !FLAGS != 0 {
             return r.bad(format!("版本 {version} 的程序包里有这里不认识的特性位（{flags:#04x}）"));
         }
-        if flags & FLAG_BYTES == 0 {
-            return r.bad(format!("版本 {version} 的程序包是按字节看文字的程序：没有用到的要写成前面的版本"));
+        if flags & (FLAG_BYTES | FLAG_TYPES) == 0 {
+            return r.bad(format!("版本 {version} 的程序包是按字节看文字的、或者自己定义了类型的程序：都没有用到的要写成前面的版本"));
         }
         r.moving = flags & FLAG_MOVING != 0;
-        r.by_byte = true;
+        r.by_byte = flags & FLAG_BYTES != 0;
+        r.shapes = flags & FLAG_TYPES != 0;
+    }
+    if r.shapes {
+        r.type_table()?;
     }
     let moving = r.moving;
     let name = r.text()?.to_string();
@@ -546,12 +583,14 @@ pub fn decode(bytes: &[u8]) -> R<Program> {
         return r.bad("程序已经结束，后面还有多余的字节");
     }
     let ret = if r.acts { Ty::Outcome } else { Ty::Finding };
-    let program = Program { name, at: At::default(), params: Vec::new(), ret, contract, locals, funcs, body, proofs, moving, invariants };
+    let types = std::mem::take(&mut r.types);
+    let program = Program { name, at: At::default(), params: Vec::new(), ret, contract, types, locals, funcs, body, proofs, moving, invariants };
     // 对文字的变量取下标，读的时候看不出来（要看变量表）：读完了对一遍。一个程序只有一种编码。
-    if program.uses_bytes() != flagged {
-        return r.bad(match flagged {
-            true => format!("版本 {version} 的程序包里至少要有一处按字节看文字：没有用到的要写成前面的版本"),
-            false => format!("版本 {VERSION_WITH_FLAGS} 以前的程序包里不能按字节看文字（对文字取下标）"),
+    if program.uses_bytes() != r.by_byte {
+        return r.bad(match (r.by_byte, flagged) {
+            (true, _) => format!("版本 {version} 的程序包里写了按字节看文字那一位，就至少要有一处按字节看文字：没有用到的不能写这一位"),
+            (false, true) => format!("版本 {version} 的程序包里没有写按字节看文字那一位，里面不能对文字取下标"),
+            (false, false) => format!("版本 {VERSION_WITH_FLAGS} 以前的程序包里不能按字节看文字（对文字取下标）"),
         });
     }
     Ok(program)
@@ -577,6 +616,10 @@ struct Reader<'a> {
     acts: bool,
     /// 这个包是按字节看文字的（版本 9、10，特性位 1）：只有它里面可以有 `Str.len`、`Str.substr`、对文字取下标。
     by_byte: bool,
+    /// 这个包自己定义了类型（版本 9、10，特性位 2）：只有它里面可以有类型表、自己定义的类型和它们的变体、成员。
+    shapes: bool,
+    /// 读到现在的类型表。一个定义只能提到已经在这里面的。
+    types: Vec<Arc<TypeDef>>,
 }
 
 impl<'a> Reader<'a> {
@@ -685,8 +728,43 @@ impl<'a> Reader<'a> {
                 self.array_seen = true;
                 Ty::array(self.ty(depth + 1)?, self.id()?)
             }
+            16 if self.shapes => {
+                let id = self.id()?;
+                match self.types.get(id as usize) {
+                    Some(def) => Ty::Def(def.clone()),
+                    None => return self.bad(format!("类型表里（还）没有第 {id} 个类型：只能提到排在前面的")),
+                }
+            }
             _ => return self.bad("不认识的类型"),
         })
+    }
+
+    /// 类型表：一个挨一个地读，读好一个才放进表里，所以后面的只能提到前面的。
+    fn type_table(&mut self) -> R<()> {
+        let n = self.num()?;
+        if n == 0 {
+            return self.bad("程序包里写着自己定义了类型，类型表却是空的：没有定义类型的不能写这一位");
+        }
+        if n > MAX_TYPES as u64 {
+            return self.bad(format!("程序包里定义了 {n} 种类型，最多 {MAX_TYPES} 种"));
+        }
+        for id in 0..n as u32 {
+            let variants = self.list(|r| Ok(VariantDef { name: String::new(), fields: r.list(|r| r.ty(2))?, names: Vec::new() }))?;
+            match TypeDef::new(id, "", false, variants) {
+                Ok(def) => self.types.push(Arc::new(def)),
+                Err(why) => return self.bad(format!("类型表里的第 {id} 个类型不成样子（{why:?}）")),
+            }
+        }
+        Ok(())
+    }
+
+    /// 变体：空名字后面跟着的是自己定义的类型的第几种情况（只有带类型表的包里能有）。
+    fn variant(&mut self) -> R<Variant> {
+        if self.shapes && self.bytes.get(self.at) == Some(&0) {
+            self.at += 1;
+            return Ok(Variant::Of(self.id()?));
+        }
+        self.named("变体", Variant::ALL, Variant::name)
     }
 
     fn contract(&mut self) -> R<Contract> {
@@ -795,24 +873,15 @@ impl<'a> Reader<'a> {
             2 => ExprKind::Bool(self.flag()?),
             3 => ExprKind::Local(self.id()?),
             4 => {
-                let f = self.named("函数", Func::ALL, Func::name)?;
-                if matches!(f, Func::SeqCollect | Func::ArrayLen) && !self.arrays {
-                    return self.bad(format!("版本 {VERSION_WITH_ARRAYS} 以前的程序包里不能用 {}", f.name()));
-                }
-                if f.bytes() && !self.by_byte {
-                    return self.bad(format!("版本 {VERSION_WITH_FLAGS} 以前的程序包里不能用 {}", f.name()));
-                }
-                if f.fix_only() && !self.acts {
-                    return self.bad(format!("只有修复（版本 {VERSION_WITH_ACTS} 的程序包）里能用 {}", f.name()));
-                }
+                let f = self.func()?;
                 ExprKind::Call(f, self.list(Self::expr)?)
             }
             5 => {
-                let v = self.named("变体", Variant::ALL, Variant::name)?;
+                let v = self.variant()?;
                 ExprKind::Make(v, self.list(Self::expr)?)
             }
             6 => {
-                let f = self.named("字段", Field::ALL, Field::name)?;
+                let f = self.field()?;
                 ExprKind::Field(self.boxed()?, f)
             }
             7 => {
@@ -842,6 +911,35 @@ impl<'a> Reader<'a> {
         })
     }
 
+    // 下面这几个单独写成函数：`kind` 是一层套一层往里走的，它自己用的栈越少越好。
+
+    /// 标准库里的一个函数，和“这个版本的包里能不能用它”。
+    fn func(&mut self) -> R<Func> {
+        let f = self.named("函数", Func::ALL, Func::name)?;
+        if matches!(f, Func::SeqCollect | Func::ArrayLen) && !self.arrays {
+            return self.bad(format!("版本 {VERSION_WITH_ARRAYS} 以前的程序包里不能用 {}", f.name()));
+        }
+        if f.bytes() && !self.by_byte {
+            return self.bad(match self.shapes {
+                true => format!("没有写按字节看文字那一位的程序包里不能用 {}", f.name()),
+                false => format!("版本 {VERSION_WITH_FLAGS} 以前的程序包里不能用 {}", f.name()),
+            });
+        }
+        if f.fix_only() && !self.acts {
+            return self.bad(format!("只有修复（版本 {VERSION_WITH_ACTS} 的程序包）里能用 {}", f.name()));
+        }
+        Ok(f)
+    }
+
+    /// 字段：空名字后面跟着的是自己定义的类型的第几个成员（只有带类型表的包里能有）。
+    fn field(&mut self) -> R<Field> {
+        if self.shapes && self.bytes.get(self.at) == Some(&0) {
+            self.at += 1;
+            return Ok(Field::Part(self.id()?));
+        }
+        self.named("字段", Field::ALL, Field::name)
+    }
+
     /// 表里的一个名字。
     fn named<T: Copy, const N: usize>(&mut self, what: &str, all: [T; N], name: fn(T) -> &'static str) -> R<T> {
         let got = self.text()?;
@@ -861,7 +959,7 @@ impl<'a> Reader<'a> {
                 3 => Pat::Str(r.text()?.to_string()),
                 4 => Pat::Bool(r.flag()?),
                 5 => {
-                    let v = r.named("变体", Variant::ALL, Variant::name)?;
+                    let v = r.variant()?;
                     Pat::Variant(v, r.list(Self::pat)?)
                 }
                 6 => Pat::Tuple(r.list(Self::pat)?),
@@ -883,7 +981,7 @@ mod tests {
     }
 
     fn reader(bytes: &[u8]) -> Reader<'_> {
-        Reader { bytes, at: 0, depth: 0, funcs: false, contracts: false, relations: false, arrays: false, array_seen: false, acts: false, moving: false, by_byte: false }
+        Reader { bytes, at: 0, depth: 0, funcs: false, contracts: false, relations: false, arrays: false, array_seen: false, acts: false, moving: false, by_byte: false, types: Vec::new(), shapes: false }
     }
 
     #[test]
@@ -906,7 +1004,7 @@ mod tests {
 
     fn tiny() -> Program {
         let pass = Expr { ty: Ty::Finding, kind: ExprKind::Call(Func::FindingPass, Vec::new()), at: At::default() };
-        Program { name: "t".into(), at: At::default(), params: Vec::new(), ret: Ty::Finding, contract: Contract { steps: Some(Limit { value: 1, at: At::default() }), total: true, ..Contract::default() }, locals: Vec::new(), funcs: Vec::new(), body: Block { stmts: Vec::new(), tail: Some(Box::new(pass)), ty: Ty::Finding }, proofs: Vec::new(), moving: false, invariants: Vec::new() }
+        Program { name: "t".into(), at: At::default(), params: Vec::new(), ret: Ty::Finding, contract: Contract { steps: Some(Limit { value: 1, at: At::default() }), total: true, ..Contract::default() }, types: Vec::new(), locals: Vec::new(), funcs: Vec::new(), body: Block { stmts: Vec::new(), tail: Some(Box::new(pass)), ty: Ty::Finding }, proofs: Vec::new(), moving: false, invariants: Vec::new() }
     }
 
     /// 最小的一个包，逐个字节写出来：格式变了，这里会先知道。
@@ -1141,7 +1239,7 @@ mod tests {
         let say = Expr { ty: Ty::Outcome, kind: ExprKind::Call(Func::OutcomeNothing, vec![text("n")]), at };
         let contract = Contract { tightens: vec![Grant { path: "/a".into(), at }], steps: Some(Limit { value: 1, at }), total: true, ..Contract::default() };
         let body = Block { stmts: vec![Stmt::Let { pat: Pat::Bind(0), init: act, else_: None }], tail: Some(Box::new(say)), ty: Ty::Outcome };
-        Program { name: "t".into(), at, params: Vec::new(), ret: Ty::Outcome, contract, locals: vec![Local { name: String::new(), ty: handed, mutable: false }], funcs: Vec::new(), body, proofs: Vec::new(), moving: false, invariants: Vec::new() }
+        Program { name: "t".into(), at, params: Vec::new(), ret: Ty::Outcome, contract, types: Vec::new(), locals: vec![Local { name: String::new(), ty: handed, mutable: false }], funcs: Vec::new(), body, proofs: Vec::new(), moving: false, invariants: Vec::new() }
     }
 
     #[test]
@@ -1360,11 +1458,17 @@ mod tests {
             old.extend((version == 7).then_some(0));
             assert!(decode(&old).unwrap_err().msg.contains("版本 9 以前的程序包里不能按字节看文字（对文字取下标）"), "{version}: {:?}", decode(&old));
         }
-        // 特性位：不认识的位不收；“按字节看文字”那一位必须是 1。
-        for (flags, why) in [(0, "没有用到的要写成前面的版本"), (1, "没有用到的要写成前面的版本"), (6, "不认识的特性位"), (0x82, "不认识的特性位"), (0xff, "不认识的特性位")] {
+        // 特性位：不认识的位不收；“按字节看文字”“自己定义了类型”这两位至少有一位是 1。
+        for (flags, why) in [(0, "没有用到的要写成前面的版本"), (1, "没有用到的要写成前面的版本"), (8, "不认识的特性位"), (0x0a, "不认识的特性位"), (0x82, "不认识的特性位"), (0xff, "不认识的特性位")] {
             let mut odd = bytes.clone();
             odd[5] = flags;
             assert!(decode(&odd).unwrap_err().msg.contains(why), "{flags}: {:?}", decode(&odd));
+        }
+        // 写了“自己定义了类型”那一位，后面就得跟着类型表：这里没有，读不成。
+        for flags in [4, 6, 7] {
+            let mut odd = bytes.clone();
+            odd[5] = flags;
+            assert!(decode(&odd).is_err(), "{flags}");
         }
         // 两位都是 1：关系里算上了可变变量的，最后多一张不变式表（可以是空的）；没有这张表就是缺字节。
         let mut both = bytes.clone();
@@ -1444,6 +1548,129 @@ mod tests {
         old.remove(5);
         old[4] = 6;
         assert!(decode(&old).unwrap_err().msg.contains("版本 9 以前的程序包里不能用 Str.len"), "{:?}", decode(&old));
+    }
+
+    /// 自己定义了类型的最小的包：`struct A { Int, Str }`、`enum B { .0(A), .1 }`，造一个 B，再对着它走一遍、取一个成员。
+    fn with_types() -> Program {
+        let at = At::default();
+        let v = |fields: Vec<Ty>| VariantDef { name: String::new(), fields, names: Vec::new() };
+        let a = Arc::new(TypeDef::new(0, "", false, vec![v(vec![Ty::Int, Ty::Str])]).unwrap());
+        let b = Arc::new(TypeDef::new(1, "", false, vec![v(vec![Ty::Def(a.clone())]), v(Vec::new())]).unwrap());
+        let (ta, tb) = (Ty::Def(a.clone()), Ty::Def(b.clone()));
+        let int = |kind| Expr { ty: Ty::Int, kind, at };
+        let mut p = tiny();
+        p.types = vec![a, b];
+        p.locals.push(Local { name: String::new(), ty: tb.clone(), mutable: false });
+        p.locals.push(Local { name: String::new(), ty: ta.clone(), mutable: false });
+        let inner = Expr { ty: ta.clone(), kind: ExprKind::Make(Variant::Of(0), vec![int(ExprKind::Int(1)), Expr { ty: Ty::Str, kind: ExprKind::Str("a".into()), at }]), at };
+        p.body.stmts.push(Stmt::Let { pat: Pat::Bind(0), init: Expr { ty: tb.clone(), kind: ExprKind::Make(Variant::Of(0), vec![inner]), at }, else_: None });
+        let part = int(ExprKind::Field(Box::new(Expr { ty: ta, kind: ExprKind::Local(1), at }), Field::Part(0)));
+        let arms = vec![Arm { pat: Pat::Variant(Variant::Of(0), vec![Pat::Bind(1)]), guard: None, body: part }, Arm { pat: Pat::Variant(Variant::Of(1), Vec::new()), guard: None, body: int(ExprKind::Int(0)) }];
+        p.body.stmts.push(Stmt::Expr(int(ExprKind::Match(Box::new(Expr { ty: tb, kind: ExprKind::Local(0), at }), arms))));
+        p
+    }
+
+    /// 自己定义了类型的程序：版本 9，特性位里多一位，特性位后面紧跟着类型表。名字一个都不进包。
+    #[test]
+    fn defining_types_sets_a_flag_and_brings_a_table() {
+        let p = with_types();
+        assert_eq!((p.version(), p.flags(), p.uses_types(), p.uses_bytes()), (9, FLAG_TYPES, true, false));
+        let bytes = encode(&p).unwrap();
+        let mut want = b"WYE\0".to_vec();
+        want.push(9); // 版本
+        want.push(4); // 特性位：只有“自己定义了类型”那一位
+        want.push(2); // 类型表：两个
+        want.extend([1, 2, 0, 2]); // 第 0 个：一种情况，两个成员，Int、Str
+        want.extend([2, 1, 16, 0, 0]); // 第 1 个：两种情况；头一种带一个成员，是第 0 个类型；第二种不带
+        want.extend([1, b't', 0, 0, 0, 0, 1, 1, 0, 1]); // 名字和契约，同上
+        want.extend([2, 16, 1, 0, 16, 0, 0]); // 两个变量：第 1 个类型、第 0 个类型；都不可变
+        want.push(0); // 函数表：空的也要写
+        want.extend([5, 2]); // 程序体：Finding，两句话
+        want.extend([0, 1, 0]); // let，没有 else；模式是第 0 个变量
+        want.extend([16, 1, 5, 0, 0, 1]); // 值：第 1 个类型，造一个值，空名字 + 第 0 种情况，一个成员
+        want.extend([16, 0, 5, 0, 0, 2]); // 成员：第 0 个类型，造一个值，空名字 + 第 0 种情况，两个成员
+        want.extend([0, 0, 2, 2, 1, 1, b'a']); // 数字 1、文字 "a"
+        want.extend([5, 0, 13]); // 一个表达式：Int，match
+        want.extend([16, 1, 3, 0]); // 对的是第 0 个变量
+        want.push(2); // 两支
+        want.extend([5, 0, 0, 1, 1, 1, 0]); // 模式：空名字 + 第 0 种情况，一个成员放进第 1 个变量；没有条件
+        want.extend([0, 6, 0, 0, 16, 0, 3, 1]); // Int，取成员，空名字 + 第 0 个，从第 1 个变量上
+        want.extend([5, 0, 1, 0, 0]); // 模式：空名字 + 第 1 种情况，不带成员；没有条件
+        want.extend([0, 0, 0]); // 数字 0
+        want.extend([1, 5, 4, 13]);
+        want.extend(b"Finding::pass");
+        want.push(0);
+        want.push(0); // 理由表：可以是空的
+        assert_eq!(bytes, want);
+        assert_eq!(decode(&bytes), Ok(p.clone()));
+        for cut in 0..bytes.len() {
+            assert!(decode(&bytes[..cut]).is_err(), "{cut}");
+        }
+        // 读出来的定义没有名字，印出来是编号。
+        assert_eq!(decode(&bytes).unwrap().locals[0].ty.to_string(), "类型#1");
+        // 去掉特性位和类型表，标成前面的版本：类型、变体、成员一样都不认。
+        for version in (0..9).filter(|v| *v != 5) {
+            let mut old = bytes.clone();
+            old.drain(5..16);
+            old[4] = version;
+            assert!(decode(&old).is_err(), "{version}");
+        }
+        // 只写“按字节看文字”那一位（类型表也去掉）：自己定义的类型不认。
+        let mut odd = bytes.clone();
+        odd.drain(6..16);
+        odd[5] = 2;
+        assert!(decode(&odd).unwrap_err().msg.contains("不认识的类型"), "{:?}", decode(&odd));
+        // 两位都写，哪里都没有按字节看文字：同一个程序的另一种写法，不收。
+        let mut odd = bytes.clone();
+        odd[5] = 6;
+        assert!(decode(&odd).unwrap_err().msg.contains("至少要有一处按字节看文字"), "{:?}", decode(&odd));
+        // 真的两样都用了的：两位都是 1。
+        let mut both = p.clone();
+        both.locals.push(Local { name: String::new(), ty: Ty::Str, mutable: false });
+        both.body.stmts.push(Stmt::Expr(Expr { ty: Ty::Int, kind: ExprKind::Index(2, Box::new(Expr { ty: Ty::Int, kind: ExprKind::Int(0), at: At::default() })), at: At::default() }));
+        assert_eq!((both.version(), both.flags()), (9, FLAG_BYTES | FLAG_TYPES));
+        assert_eq!(decode(&encode(&both).unwrap()), Ok(both.clone()));
+        // 只写了类型那一位的包里不能按字节看文字。
+        let mut odd = encode(&both).unwrap();
+        odd[5] = 4;
+        assert!(decode(&odd).unwrap_err().msg.contains("没有写按字节看文字那一位"), "{:?}", decode(&odd));
+        // 加上“关系里算上了可变变量”：最后多一张不变式表。
+        let mut moving = p.clone();
+        moving.moving = true;
+        assert_eq!((moving.version(), moving.flags()), (9, FLAG_MOVING | FLAG_TYPES));
+        assert_eq!(decode(&encode(&moving).unwrap()), Ok(moving));
+
+        // 类型表不成样子的：空的、太多、提到自己、提到后面的、成员不是数据、一种情况都没有。
+        let table = |table: &[u8]| {
+            let mut odd = bytes[..6].to_vec();
+            odd.extend(table);
+            odd.extend(&bytes[16..]);
+            decode(&odd).unwrap_err().msg
+        };
+        assert!(table(&[0]).contains("类型表却是空的"));
+        assert!(table(&[33]).contains("最多 32 种"));
+        assert!(table(&[2, 1, 2, 0, 16, 0, 2, 1, 16, 0, 0]).contains("只能提到排在前面的"));
+        assert!(table(&[2, 1, 2, 0, 16, 1, 2, 1, 16, 0, 0]).contains("只能提到排在前面的"));
+        assert!(table(&[2, 1, 2, 0, 13, 0, 3, 2, 1, 16, 0, 0]).contains("第 0 个类型不成样子（NotData(0, 1)）"));
+        assert!(table(&[2, 1, 2, 0, 5, 2, 1, 16, 0, 0]).contains("NotData(0, 1)"));
+        assert!(table(&[2, 0, 2, 1, 16, 0, 0]).contains("第 0 个类型不成样子（Empty）"));
+        assert!(table(&[2, 1, 0, 2, 1, 16, 0, 0]).contains("Empty"));
+        // 编号对不上的类型表写不出来。
+        let mut q = p.clone();
+        q.types.swap(0, 1);
+        assert_eq!(encode(&q), None);
+        let mut q = p.clone();
+        q.types.remove(0);
+        assert_eq!(encode(&q), None);
+
+        // 这样的修复是版本 10。
+        let mut fix = tiny_fix();
+        fix.types = p.types[..1].to_vec();
+        fix.locals.push(Local { name: String::new(), ty: Ty::Def(p.types[0].clone()), mutable: false });
+        assert_eq!((fix.version(), fix.flags()), (10, FLAG_TYPES));
+        let packed = encode(&fix).unwrap();
+        assert!(packed.starts_with(b"WYE\0\x0a\x04\x01\x01\x02\x00\x02\x01t"), "{packed:?}");
+        assert_eq!(decode(&packed), Ok(fix));
     }
 
     #[test]

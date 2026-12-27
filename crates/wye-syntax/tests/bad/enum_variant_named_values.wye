@@ -1,0 +1,3 @@
+// 期望 2:18 变体带的值没有名字
+enum Kind { Name { text: Str }, Number }
+check t() -> Finding total { Finding::pass() }

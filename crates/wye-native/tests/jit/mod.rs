@@ -411,6 +411,18 @@ impl Loaded {
                         .collect(),
                 )
             }
+            Ty::Def(def) => {
+                let tagged = def.variants().len() > 1;
+                let k = if tagged { w[0] as usize } else { 0 };
+                let v = def.variants().get(k).unwrap_or_else(|| panic!("{} 的标记是 {k}", def.name()));
+                let mut at = usize::from(tagged);
+                let items = v.fields.iter().map(|field| {
+                    let from = at;
+                    at += words(field).unwrap() as usize;
+                    self.datum(field, &w[from..at], texts)
+                });
+                Datum::Form(k as u32, items.collect())
+            }
             other => panic!("探针交不出 {other}"),
         }
     }

@@ -1,0 +1,2 @@
+// 期望 2:26 文件里只有类型，没有 check
+struct Pair { left: Int }

@@ -1,0 +1,7 @@
+// 期望 5:15 `Kind::Num` 带一个成员，要写成 Kind::Num(…)
+enum Kind { Nil, Num(Int), Name(Str), Both(Str, Int) }
+check t() -> Finding budget steps 1000 total {
+    let k = Kind::Num(1);
+    match k { Kind::Num => {} _ => {} }
+    Finding::pass()
+}

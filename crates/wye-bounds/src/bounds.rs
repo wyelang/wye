@@ -1014,6 +1014,7 @@ impl<'a> Cx<'a> {
                 Abs::Seq(Box::new(self.top(item)), count)
             }
             Ty::Array(item, max) => Abs::Arr(Box::new(self.top(item)), Range { lo: 0, hi: i64::from(*max) }),
+            Ty::Def(d) => Abs::Form(d.variants().iter().map(|v| v.fields.iter().map(|t| self.top(t)).collect()).collect()),
             Ty::Never => Abs::Nothing,
             Ty::Bool | Ty::Unit | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => Abs::Plain,
         }
@@ -1029,6 +1030,9 @@ impl<'a> Cx<'a> {
             (Abs::Res(x, e), Ty::Result(t, f)) => Abs::Res(Box::new(self.fit(*x, t)), Box::new(self.fit(*e, f))),
             (Abs::Tuple(items), Ty::Tuple(tys)) if items.len() == tys.len() => Abs::Tuple(items.into_iter().zip(tys).map(|(x, t)| self.fit(x, t)).collect()),
             (Abs::Seq(x, count), Ty::Seq(t)) => Abs::Seq(Box::new(self.fit(*x, t)), count),
+            (Abs::Form(forms), Ty::Def(d)) if forms.len() == d.variants().len() && forms.iter().zip(d.variants()).all(|(form, v)| form.len() == v.fields.len()) => {
+                Abs::Form(forms.into_iter().zip(d.variants()).map(|(form, v)| form.into_iter().zip(&v.fields).map(|(x, t)| self.fit(x, t)).collect()).collect())
+            }
             (Abs::Arr(x, len), Ty::Array(t, max)) => {
                 let all = Range { lo: 0, hi: i64::from(*max) };
                 Abs::Arr(Box::new(self.fit(*x, t)), len.meet(all).unwrap_or(all))
@@ -1113,13 +1117,18 @@ impl<'a> Cx<'a> {
                 self.set(*id, abs);
             }
             Pat::Variant(variant, subs) => {
+                // 自己定义的类型的第 k 种情况：各个成员对各自的那一个。
+                let parts = match (variant, abs) {
+                    (Variant::Of(k), Some(Abs::Form(forms))) => forms.get(*k as usize).filter(|items| items.len() == subs.len()),
+                    _ => None,
+                };
                 let inner = match (variant, abs) {
                     (_, Some(Abs::Nothing)) => Some(&Abs::Nothing),
                     (Variant::Some, Some(Abs::Opt(x))) | (Variant::Ok, Some(Abs::Res(x, _))) | (Variant::Err, Some(Abs::Res(_, x))) => Some(&**x),
                     _ => None,
                 };
-                for sub in subs {
-                    self.bind(sub, inner);
+                for (i, sub) in subs.iter().enumerate() {
+                    self.bind(sub, parts.and_then(|items| items.get(i)).or(inner));
                 }
             }
             Pat::Tuple(subs) => {
@@ -1723,22 +1732,41 @@ impl<'a> Cx<'a> {
             ExprKind::Invoke(k, args) => self.invoke(*k, args, e)?,
             ExprKind::Make(variant, args) => {
                 let (mut vals, cost) = self.all(args)?;
+                // 自己定义的类型：这一种情况的成员就是给的这几个，别的情况里没有值。
+                let made = match (variant, &e.ty) {
+                    (Variant::Of(k), Ty::Def(d)) => {
+                        let mut forms: Vec<Vec<Abs>> = d.variants().iter().map(|v| vec![Abs::Nothing; v.fields.len()]).collect();
+                        match forms.get_mut(*k as usize) {
+                            Some(form) if form.len() == vals.len() => *form = std::mem::take(&mut vals),
+                            // 对不上（类型检查过的程序里不会出现）：退回“什么都不知道”。
+                            _ => forms = d.variants().iter().map(|v| v.fields.iter().map(|t| self.top(t)).collect()).collect(),
+                        }
+                        Some(Abs::Form(forms))
+                    }
+                    _ => None,
+                };
                 let one = vals.pop().unwrap_or(Abs::Nothing);
-                let abs = match variant {
-                    Variant::Some => Abs::Opt(Box::new(one)),
-                    Variant::None => Abs::Opt(Box::new(Abs::Nothing)),
-                    Variant::Ok => Abs::Res(Box::new(one), Box::new(Abs::Nothing)),
-                    Variant::Err => Abs::Res(Box::new(Abs::Nothing), Box::new(one)),
-                    Variant::FsNotFound | Variant::FsDenied | Variant::FsTooBig | Variant::FsNotFile | Variant::FsOther => Abs::Plain,
+                let abs = match (variant, made) {
+                    (_, Some(made)) => made,
+                    (Variant::Some, _) => Abs::Opt(Box::new(one)),
+                    (Variant::None, _) => Abs::Opt(Box::new(Abs::Nothing)),
+                    (Variant::Ok, _) => Abs::Res(Box::new(one), Box::new(Abs::Nothing)),
+                    (Variant::Err, _) => Abs::Res(Box::new(Abs::Nothing), Box::new(one)),
+                    (Variant::FsNotFound | Variant::FsDenied | Variant::FsTooBig | Variant::FsNotFile | Variant::FsOther, _) => Abs::Plain,
+                    (Variant::Of(_), None) => self.top(&e.ty),
                 };
                 (abs, cost)
             }
             ExprKind::Field(inner, field) => {
-                let (_, cost) = self.expr(inner)?;
-                let abs = match field {
-                    Field::ListenerPort => Abs::Int(Range { lo: 0, hi: MAX_PORT }),
-                    Field::ProcPid => Abs::Int(Range { lo: 0, hi: MAX_PID }),
-                    Field::ListenerProcess | Field::ProcName => Abs::Str(Text { root: None, max: MAX_NAME }),
+                let (from, cost) = self.expr(inner)?;
+                let abs = match (field, from) {
+                    (Field::ListenerPort, _) => Abs::Int(Range { lo: 0, hi: MAX_PORT }),
+                    (Field::ProcPid, _) => Abs::Int(Range { lo: 0, hi: MAX_PID }),
+                    (Field::ListenerProcess | Field::ProcName, _) => Abs::Str(Text { root: None, max: MAX_NAME }),
+                    // 自己定义的 struct 的第几个成员：造它的时候放进去的是什么样，取出来就是什么样。
+                    (Field::Part(_), Abs::Nothing) => Abs::Nothing,
+                    (Field::Part(i), Abs::Form(mut forms)) if forms.len() == 1 && (*i as usize) < forms[0].len() => forms.swap_remove(0).swap_remove(*i as usize),
+                    (Field::Part(_), _) => self.top(&e.ty),
                 };
                 (abs, cost)
             }
@@ -2319,6 +2347,7 @@ fn texts(abs: &mut Abs, f: &mut dyn FnMut(&mut Text)) {
             texts(e, f);
         }
         Abs::Tuple(items) => items.iter_mut().for_each(|i| texts(i, f)),
+        Abs::Form(forms) => forms.iter_mut().flatten().for_each(|i| texts(i, f)),
         Abs::Seq(x, count) => {
             texts(x, f);
             if let Some(t) = &mut count.text {

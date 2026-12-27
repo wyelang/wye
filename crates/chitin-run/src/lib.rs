@@ -121,6 +121,8 @@ pub enum Datum {
     Ok(Box<Datum>),
     Err(Box<Datum>),
     Tuple(Vec<Datum>),
+    /// 探针自己定义的类型的一个值：是第几种情况（struct 只有第 0 种），和这种情况的各个成员，按定义里写的先后。
+    Form(u32, Vec<Datum>),
 }
 
 /// 探针用到的公理由谁来给：照名字找到程序外面的那段代码，拿参数去调用它。

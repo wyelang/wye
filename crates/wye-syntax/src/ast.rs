@@ -6,27 +6,59 @@ use crate::span::Span;
 pub struct File {
     /// 从别的文件引入的函数，写在文件的最前面。
     pub uses: Vec<Use>,
+    /// 文件里自己定义的类型，按写的先后。和函数一样，写在 check 前面还是后面都一样。
+    pub types: Vec<TypeDef>,
     /// 文件里自己定义的函数，按写的先后。写在 check 前面还是后面都一样。
     pub funcs: Vec<FnDef>,
     pub check: Check,
 }
 
-/// 模块：只放函数的文件，给别的文件引入。文件名去掉 `.wye` 就是模块的名字。
+/// 模块：只放函数和类型的文件，给别的文件引入。文件名去掉 `.wye` 就是模块的名字。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Module {
     pub name: String,
     pub uses: Vec<Use>,
+    pub types: Vec<TypeDef>,
     pub funcs: Vec<FnDef>,
 }
 
-/// 一个文件读出来是这两样里的一样：有 check（或探针）的是程序，只有函数的是模块。
+/// 程序自己定义的一种数据：`struct 名字 { 成员: 类型, … }` 或者 `enum 名字 { 变体, 变体(类型, …) }`。
+/// 只是数据：不带方法，不带类型参数。
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypeDef {
+    pub name: Ident,
+    pub kind: TypeDefKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TypeDefKind {
+    /// 几样有名字的成员摆在一起。
+    Struct(Vec<FieldDef>),
+    /// 几种情况里的一种，每种可以带值（值没有名字，按位置）。
+    Enum(Vec<VariantDef>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FieldDef {
+    pub name: Ident,
+    pub ty: Type,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VariantDef {
+    pub name: Ident,
+    pub fields: Vec<Type>,
+}
+
+/// 一个文件读出来是这两样里的一样：有 check（或探针）的是程序，只有函数和类型的是模块。
 #[derive(Clone, Debug, PartialEq)]
 pub enum Parsed {
     Program(File),
     Module(Module),
 }
 
-/// `use 模块名::{函数名, 函数名};`：用到哪个函数写哪个，没有“全部引入”，也不能改名。
+/// `use 模块名::{函数名, 类型名};`：用到哪个函数、哪个类型写哪个，没有“全部引入”，也不能改名。大写开头的是类型。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Use {
     pub module: Ident,
@@ -238,12 +270,21 @@ pub enum ExprKind {
     Array(Vec<Expr>),
     /// `parts[2]`
     Index { recv: Box<Expr>, index: Box<Expr> },
+    /// `Token { kind: 1, text: word }`：造一个自己定义的 struct 的值，每个成员都要写。
+    Record { name: Ident, fields: Vec<FieldInit> },
     Block(Block),
     If { cond: Box<Expr>, then: Block, else_: Option<Box<Expr>> },
     Match { scrutinee: Box<Expr>, arms: Vec<Arm> },
     Return(Option<Box<Expr>>),
     Break,
     Continue,
+}
+
+/// `kind: 1`
+#[derive(Clone, Debug, PartialEq)]
+pub struct FieldInit {
+    pub name: Ident,
+    pub value: Expr,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -328,4 +369,13 @@ pub enum PatKind {
     Tuple(Vec<Pat>),
     /// `3306 | 5432`
     Or(Vec<Pat>),
+    /// `Token { kind: k, text: _ }`：把一个自己定义的 struct 拆开，每个成员都要写。
+    Record { name: Ident, fields: Vec<FieldPat> },
+}
+
+/// `kind: k`
+#[derive(Clone, Debug, PartialEq)]
+pub struct FieldPat {
+    pub name: Ident,
+    pub pat: Pat,
 }

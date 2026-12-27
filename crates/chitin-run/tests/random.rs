@@ -25,7 +25,7 @@ use wye_core::pack;
 use wye_core::rules::HELD;
 
 mod gen;
-use gen::{Gen, Rng, DIR, FILES};
+use gen::{Gen, Rng, DIR, FILES, OWN};
 
 /// 摆一套环境。文件专挑难对付的：全是换行、全是分隔符、不是 UTF-8、正好顶到上限。
 fn sandbox(rng: &mut Rng) -> Sandbox {
@@ -94,6 +94,9 @@ struct Tally {
     /// 放行的、被拒的里面，按字节看文字的；放行的里面，没有数组、取字节的下标靠理由才过的；放行的里面两个特性位都是 1 的。
     with_bytes: u32,
     refused_with_bytes: u32,
+    with_types: u32,
+    with_types_alone: u32,
+    refused_with_types: u32,
     with_byte_proofs: u32,
     with_both_flags: u32,
     /// 把理由改坏：改了多少回；两边都还放行的（跑了）；两边都拒的。
@@ -515,6 +518,7 @@ fn round(seed: u64, tally: &mut Tally) {
     let related = program.funcs.iter().any(|f| f.contract.as_ref().is_some_and(|c| c.relational()));
     let arrays = program.uses_arrays();
     let bytes = program.uses_bytes();
+    let types = program.uses_types();
     // 只看范围算不出来的地方，找一找有没有别的理由。找到的挂在程序上，后面两边都照着它核对。
     wye_bounds::prove_on_this_stack(&mut program);
     let proved = !program.proofs.is_empty();
@@ -531,6 +535,7 @@ fn round(seed: u64, tally: &mut Tally) {
         tally.refused_with_relations += u32::from(related);
         tally.refused_with_arrays += u32::from(arrays);
         tally.refused_with_bytes += u32::from(bytes);
+        tally.refused_with_types += u32::from(types);
         return;
     };
     program.contract.steps = Some(Limit { value: worst.steps, at });
@@ -550,16 +555,19 @@ fn round(seed: u64, tally: &mut Tally) {
     tally.with_arrays += u32::from(arrays);
     tally.with_index_proofs += u32::from(program.proofs.iter().any(|p| p.what == What::Index));
     tally.with_bytes += u32::from(bytes);
+    tally.with_types += u32::from(types);
+    tally.with_types_alone += u32::from(types && !bytes && !program.moving);
     tally.with_byte_proofs += u32::from(bytes && !arrays && program.proofs.iter().any(|p| p.what == What::Index));
     tally.with_both_flags += u32::from(bytes && program.moving);
     // 关系里算上了可变变量的是版本 7（修复是 8）。不算的里面：修复是版本 6 的包；别的里面，用了数组的是版本 4，没用的还是原来的版本。
     let fix = program.is_fix();
     assert_eq!(text.starts_with("fix ") || text.contains(" fix t()"), fix, "{text}");
-    // 按字节看文字的是版本 9（修复是 10）：版本号后面跟着特性位，算没算上可变变量在那里面。
+    // 按字节看文字的、自己定义了类型的是版本 9（修复是 10）：版本号后面跟着特性位，算没算上可变变量也在那里面。
     let version = package.get(4).copied();
-    assert_eq!(version >= Some(9), bytes, "{text}");
-    if bytes {
-        assert_eq!((version, package[5]), (Some(if fix { 10 } else { 9 }), 2 | u8::from(program.moving)), "{text}");
+    assert_eq!(version >= Some(9), bytes || types, "{text}");
+    assert_eq!(types, OWN.iter().any(|(name, _)| text.contains(name)), "{text}");
+    if bytes || types {
+        assert_eq!((version, package[5]), (Some(if fix { 10 } else { 9 }), u8::from(program.moving) | (2 * u8::from(bytes)) | (4 * u8::from(types))), "{text}");
     } else {
         assert_eq!(version >= Some(7), program.moving, "{text}");
         assert_eq!(version == Some(6) || version == Some(8), fix, "{text}");
@@ -635,6 +643,8 @@ fn moved(seed: u64, tally: &mut [u32; 4]) {
     };
     assert_eq!((together.steps(), together.bytes()), (apart.steps(), apart.bytes()), "{}", shown());
     assert_eq!(together.program().funcs.len(), apart.program().funcs.len(), "{}", shown());
+    // 自己定义的类型写在哪个文件里、谁先谁后，接好以后的类型表都是同一张（名字不算：模块里的带着模块名）。
+    assert_eq!(together.program().types, apart.program().types, "{}", shown());
     tally[2] += 1;
     if together.steps() > MOST_STEPS {
         return;
@@ -923,6 +933,8 @@ fn front_end_chitin_and_the_real_run_agree() {
     assert!(sum(|t| t.with_contracts) as u64 * 20 > count && sum(|t| t.refused_with_contracts) as u64 * 50 > count, "带契约的太少");
     assert!(sum(|t| t.with_proofs) as u64 * 30 > count && sum(|t| t.with_relations) as u64 * 60 > count, "带理由的太少");
     assert!(sum(|t| t.with_arrays) as u64 * 20 > count && sum(|t| t.refused_with_arrays) as u64 * 50 > count && sum(|t| t.with_index_proofs) as u64 * 300 > count, "用数组的太少");
+    println!("自己定义的类型：放行的里面 {} 个用了（{} 个特性位里只有它这一位），拒绝的里面 {} 个用了", sum(|t| t.with_types), sum(|t| t.with_types_alone), sum(|t| t.refused_with_types));
+    assert!(sum(|t| t.with_types) as u64 * 10 > count && sum(|t| t.refused_with_types) as u64 * 20 > count && sum(|t| t.with_types_alone) as u64 * 100 > count, "自己定义了类型的太少");
     assert!(sum(|t| t.with_bytes) as u64 * 10 > count && sum(|t| t.refused_with_bytes) as u64 * 20 > count && sum(|t| t.with_byte_proofs) as u64 * 100 > count && sum(|t| t.with_both_flags) as u64 * 1000 > count, "按字节看文字的太少");
     assert!(sum(|t| t.tampered_refused) > 0 && sum(|t| t.tampered_still_fine) > 0, "改坏的理由没有测到两头");
     assert!(sum(|t| t.moving) as u64 * 50 > count && sum(|t| t.with_invariants) as u64 * 100 > count && sum(|t| t.with_kept) as u64 * 300 > count && sum(|t| t.tampered_invariants) > 0, "带不变式的太少");

@@ -1,0 +1,9 @@
+// 期望 6:15 这里的值是 Kind，模式却是 Side 的变体 `Side::Left`
+enum Kind { Nil, Num(Int), Name(Str), Both(Str, Int) }
+enum Side { Left, Right }
+check t() -> Finding budget steps 1000 total {
+    let k = Kind::Num(1);
+    match k { Side::Left => {} _ => {} }
+    match Side::Left { Side::Left => {} Side::Right => {} }
+    Finding::pass()
+}

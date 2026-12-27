@@ -1,0 +1,7 @@
+// 期望 5:5 match 没有写全：漏了 `Kind::Num(_)`
+enum Kind { Nil, Num(Int), Name(Str), Both(Str, Int) }
+check t() -> Finding budget steps 1000 total {
+    let k = Kind::Num(1);
+    match k { Kind::Nil => {} Kind::Num(0) => {} Kind::Name(_) => {} Kind::Both(_, _) => {} }
+    Finding::pass()
+}

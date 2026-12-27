@@ -364,9 +364,13 @@ pub enum Variant {
     FsTooBig,
     FsNotFile,
     FsOther,
+    /// 程序自己定义的类型的第几种情况（S23）。是哪个类型的，看这个值（或者被对的那个值）的类型。
+    /// 不在 [`Variant::ALL`] 里，按名字也找不到：名字是程序自己起的，只有前端知道。
+    Of(u32),
 }
 
 impl Variant {
+    /// 语言自带的那几个。
     pub const ALL: [Variant; 9] = [Variant::Some, Variant::None, Variant::Ok, Variant::Err, Variant::FsNotFound, Variant::FsDenied, Variant::FsTooBig, Variant::FsNotFile, Variant::FsOther];
 
     /// 源程序里的写法。
@@ -381,6 +385,7 @@ impl Variant {
             Variant::FsTooBig => "FsError::TooBig",
             Variant::FsNotFile => "FsError::NotFile",
             Variant::FsOther => "FsError::Other",
+            Variant::Of(_) => "自己定义的变体",
         }
     }
 
@@ -389,11 +394,12 @@ impl Variant {
         match self {
             Variant::Some | Variant::None => "Option",
             Variant::Ok | Variant::Err => "Result",
+            Variant::Of(_) => "自己定义的类型",
             _ => "FsError",
         }
     }
 
-    /// 带几个成员。
+    /// 带几个成员。自己定义的要看是哪个类型（[`Variant::fields`]），这里说不出来。
     pub fn arity(self) -> usize {
         match self {
             Variant::Some | Variant::Ok | Variant::Err => 1,
@@ -412,6 +418,8 @@ impl Variant {
             (Variant::None, Ty::Option(_)) => Some(Vec::new()),
             (Variant::Ok, Ty::Result(t, _)) => Some(vec![(**t).clone()]),
             (Variant::Err, Ty::Result(_, e)) => Some(vec![(**e).clone()]),
+            (Variant::Of(k), Ty::Def(d)) => d.variants().get(k as usize).map(|v| v.fields.clone()),
+            (Variant::Of(_), _) => None,
             (v, Ty::FsError) if v.owner() == "FsError" => Some(Vec::new()),
             _ => None,
         }
@@ -419,7 +427,10 @@ impl Variant {
 
     /// `ty` 的全部变体；`ty` 不是枚举就是空的。
     pub fn of(ty: &Ty) -> Vec<Variant> {
-        Variant::ALL.into_iter().filter(|v| v.fields(ty).is_some()).collect()
+        match ty {
+            Ty::Def(d) => (0..d.variants().len() as u32).map(Variant::Of).collect(),
+            _ => Variant::ALL.into_iter().filter(|v| v.fields(ty).is_some()).collect(),
+        }
     }
 }
 
@@ -429,9 +440,12 @@ pub enum Field {
     ListenerProcess,
     ProcName,
     ProcPid,
+    /// 程序自己定义的 struct 的第几个成员（S23）。不在 [`Field::ALL`] 里，按名字也找不到。
+    Part(u32),
 }
 
 impl Field {
+    /// 语言自带的那几个。
     pub const ALL: [Field; 4] = [Field::ListenerPort, Field::ListenerProcess, Field::ProcName, Field::ProcPid];
 
     /// 核心表示里的名字：`Listener.port`。
@@ -441,13 +455,26 @@ impl Field {
             Field::ListenerProcess => "Listener.process",
             Field::ProcName => "Proc.name",
             Field::ProcPid => "Proc.pid",
+            Field::Part(_) => "自己定义的成员",
         }
     }
 
+    /// 语言自带的字段是什么类型。自己定义的成员要看是哪个类型，用 [`Field::of`]。
     pub fn ty(self) -> Ty {
         match self {
             Field::ListenerPort | Field::ProcPid => Ty::Int,
             Field::ListenerProcess | Field::ProcName => Ty::Str,
+            Field::Part(_) => Ty::Never,
+        }
+    }
+
+    /// 从 `recv` 这种值上取这个字段，取出来的是什么类型；`recv` 没有这个字段就是 `None`。
+    /// 自己定义的类型只有 struct（只有一种情况的）能按成员取。
+    pub fn of(self, recv: &Ty) -> Option<Ty> {
+        match (self, recv) {
+            (Field::Part(i), Ty::Def(d)) => d.only()?.fields.get(i as usize).cloned(),
+            (Field::Part(_), _) => None,
+            (f, recv) => (f.parts().0 == recv.head()).then(|| f.ty()),
         }
     }
 
@@ -490,6 +517,27 @@ mod tests {
         assert_eq!(Variant::of(&Ty::option(Ty::Int)), [Variant::Some, Variant::None]);
         assert_eq!(Variant::of(&Ty::FsError).len(), 5);
         assert!(Variant::of(&Ty::Int).is_empty());
+        assert_eq!((Field::ListenerPort.of(&Ty::Listener), Field::ListenerPort.of(&Ty::Proc), Field::ProcName.of(&Ty::Proc)), (Some(Ty::Int), None, Some(Ty::Str)));
+    }
+
+    /// 自己定义的类型：变体和成员按位置认，是哪个类型的看值的类型。
+    #[test]
+    fn a_defined_type_brings_its_own_variants_and_fields() {
+        use crate::ty::{TypeDef, VariantDef};
+        let v = |fields: Vec<Ty>| VariantDef { name: String::new(), fields, names: Vec::new() };
+        let token = Ty::def(TypeDef::new(0, "Token", true, vec![v(vec![Ty::Int, Ty::Str])]).unwrap());
+        let lex = Ty::def(TypeDef::new(1, "Lex", false, vec![v(vec![token.clone()]), v(vec![Ty::Int, Ty::Int]), v(Vec::new())]).unwrap());
+        assert_eq!(Variant::of(&lex), [Variant::Of(0), Variant::Of(1), Variant::Of(2)]);
+        assert_eq!(Variant::of(&token), [Variant::Of(0)]);
+        assert_eq!(Variant::Of(0).fields(&lex), Some(vec![token.clone()]));
+        assert_eq!(Variant::Of(1).fields(&lex), Some(vec![Ty::Int, Ty::Int]));
+        assert_eq!(Variant::Of(2).fields(&lex), Some(Vec::new()));
+        assert_eq!((Variant::Of(3).fields(&lex), Variant::Of(0).fields(&Ty::option(Ty::Int)), Variant::Some.fields(&lex), Variant::FsOther.fields(&lex)), (None, None, None, None));
+        // 成员只有 struct 能取；enum 的、别的类型的都取不了。
+        assert_eq!((Field::Part(0).of(&token), Field::Part(1).of(&token), Field::Part(2).of(&token)), (Some(Ty::Int), Some(Ty::Str), None));
+        assert_eq!((Field::Part(0).of(&lex), Field::Part(0).of(&Ty::Tuple(vec![Ty::Int, Ty::Int])), Field::ProcPid.of(&token)), (None, None, None));
+        // 按名字找不到它们：名字只有前端知道。
+        assert!(Variant::lookup(Variant::Of(0).name()).is_none() && field(&token, "kind").is_none() && method(&token, "len").is_none());
     }
 
     /// 这张表是后门的反面：里面不该有能写内容、能删东西、能联网、能执行命令的名字。

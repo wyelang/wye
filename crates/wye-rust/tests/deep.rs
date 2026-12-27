@@ -27,5 +27,5 @@ fn the_deepest_probes_can_be_written_out() {
         }
         done
     });
-    assert_eq!(small.unwrap().join().unwrap(), SHAPES.len() - 4);
+    assert_eq!(small.unwrap().join().unwrap(), SHAPES.len() - 5);
 }

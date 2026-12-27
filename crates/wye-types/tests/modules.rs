@@ -92,6 +92,13 @@ fn the_modules_used_by_the_bad_cases_are_what_they_claim() {
     // 两个模块互相引入、函数绕着圈调用：从哪一个查起都拦得住。
     assert!(alone("loop_a").unwrap_err().contains("绕了一圈又调用了自己"));
     assert!(alone("loop_b").unwrap_err().contains("绕了一圈又调用了自己"));
+    // 带着类型的那几个。
+    assert_eq!(alone("shapes").unwrap(), ["shapes::sum", "shapes::flip"]);
+    assert_eq!(alone("shapes_too").unwrap(), ["shapes_too::alike"]);
+    assert_eq!(alone("hands_on").unwrap(), ["hands_on::left"]);
+    assert_eq!(alone("knot").unwrap_err(), "类型 `Node` 里面又有它自己");
+    // 只有类型的文件也是模块。
+    assert!(alone("many_a").unwrap().is_empty() && alone("many_b").unwrap().is_empty());
 }
 
 #[test]
@@ -217,4 +224,67 @@ fn a_module_on_its_own() {
     // 一个模块自己最多 32 个函数（和程序文件一样）。
     let many: String = (0..33).map(|k| format!("fn f{k}() -> Int {{ {k} }}\n")).collect();
     assert_eq!(alone(&many, &[]).unwrap_err(), "一个文件最多 32 个函数");
+}
+
+fn types(p: &wye_core::ir::Program) -> Vec<&str> {
+    p.types.iter().map(|d| d.name()).collect()
+}
+
+/// 模块里也能放类型。和函数一样：每个文件只看得见自己定义的和引入的；查完以后，用到的接进程序的类型表里，
+/// 和把它们直接写在程序文件里是同一个程序。
+#[test]
+fn types_live_in_modules_too() {
+    let shapes = "struct Pair { left: Int, right: Int }
+enum Side { Left, Right }
+struct Unused { v: Int }
+fn pick(p: Pair, s: Side) -> Int { match s { Side::Left => p.left, Side::Right => p.right } }
+fn flip(s: Side) -> Side { match s { Side::Left => Side::Right, Side::Right => Side::Left } }
+fn or<T>(found: Option<T>, fallback: T) -> T { match found { Some(x) => x, None => fallback } }";
+    let body = "check t() -> Finding total { let absent: Option<Pair> = None; let p = or(absent, Pair { left: 1, right: 2 }); if pick(p, flip(Side::Left)) > 1 { } Finding::pass() }";
+    let program = with(&[("shapes", shapes)], &format!("use shapes::{{Pair, pick, flip, Side, or}};\n{body}")).unwrap();
+    // 类型表里只有用到的，先用到的在前，名字前面带着模块名；模块里没用到的类型不带（函数也是）。
+    assert_eq!(types(&program), ["shapes::Pair", "shapes::Side"]);
+    assert_eq!(names(&program), ["shapes::pick", "shapes::flip", "shapes::or<shapes::Pair>"]);
+    // 和把它们直接写在程序文件里是同一个程序：打出来的包一字不差（名字不进包）。
+    let flat = check_source(&format!("{body}\n{}", shapes.replace("struct Unused { v: Int }\n", ""))).unwrap();
+    assert_eq!(types(&flat), ["Pair", "Side"]);
+    assert_eq!(pack::encode(&program).unwrap(), pack::encode(&flat).unwrap());
+    // 模块里的类型不用都用到；可是也要查得过。
+    let broken = shapes.replace("struct Unused { v: Int }", "struct Unused { v: Missing }");
+    assert_eq!(with(&[("shapes", &broken)], &format!("use shapes::{{Pair, pick, flip, Side, or}};\n{body}")).unwrap_err().msg, "不认识的类型 `Missing`");
+
+    // 只有名字写出来的才要引入：`Line::Entry(g)` 里的 g 是一个 Group，程序没有写这个名字，就不用引入它。
+    let lines = "struct Group { name: Str, gid: Int }
+enum Line { Blank, Entry(Group) }
+fn parse(line: Str) -> Line { if line.is_empty() { Line::Blank } else { Line::Entry(Group { name: line, gid: 0 }) } }";
+    let program = with(&[("lines", lines)], "use lines::{Line, parse};\ncheck t() -> Finding total { match parse(\"a\") { Line::Entry(g) => { if g.gid > 0 && g.name.is_empty() { } } Line::Blank => {} } Finding::pass() }").unwrap();
+    assert_eq!(types(&program), ["lines::Group", "lines::Line"]);
+    // 写了名字却没有引入：说它在哪个模块里、怎么引入。
+    let d = with(&[("lines", lines)], "use lines::{Line, parse};\ncheck t() -> Finding total { match parse(\"a\") { Line::Entry(Group { name: n, gid: _ }) => { if n.is_empty() { } } Line::Blank => {} } Finding::pass() }").unwrap_err();
+    assert!(d.msg == "没有 `Group` 这个类型" && d.hint.as_deref().is_some_and(|h| h.contains("use lines::{Group};")), "{} / {:?}", d.msg, d.hint);
+
+    // 模块里的函数收的、交的类型，照那个模块里看得见的来认：程序自己不用认识它。
+    let apart = [("a", "use b::{Pair}; fn left(p: Pair) -> Int { p.left }"), ("b", "struct Pair { left: Int, right: Int } fn make() -> Pair { Pair { left: 1, right: 2 } }")];
+    let program = with(&apart, "use a::{left}; use b::{make}; check t() -> Finding total { if left(make()) > 0 { } Finding::pass() }").unwrap();
+    assert_eq!((types(&program), names(&program)), (vec!["b::Pair"], vec!["a::left", "b::make"]));
+    // 程序自己也有一个叫 Pair 的，没有引入模块的那一个：不打架，是两个类型。
+    let program = with(&apart, "use a::{left}; use b::{make}; struct Pair { a: Str, b: Str } check t() -> Finding total { let mine = Pair { a: \"x\", b: \"y\" }; if left(make()) > 0 && mine.a == mine.b { } Finding::pass() }").unwrap();
+    assert_eq!(types(&program), ["Pair", "b::Pair"]);
+    // 拿程序自己的那个去给模块的函数：名字一样也不行，而且要说得出差别。
+    let d = with(&apart, "use a::{left}; struct Pair { a: Str, b: Str } check t() -> Finding total { if left(Pair { a: \"x\", b: \"y\" }) > 0 { } Finding::pass() }").unwrap_err();
+    assert!(d.msg == "`left` 的参数 `p` 要的是 Pair，这里是 Pair" && d.hint.as_deref().is_some_and(|h| h.contains("这是两个文件里各自定义的 `Pair`")), "{} / {:?}", d.msg, d.hint);
+
+    // 泛型函数写在模块里、用着模块自己的类型：出各份的时候照模块里看得见的来认。
+    let generic = "struct Wrap { v: Int }
+fn wrap(v: Int) -> Wrap { Wrap { v: v } }
+fn first<T>(x: T, w: Wrap) -> T { if w.v > 0 { } x }";
+    let program = with(&[("g", generic)], "use g::{first, wrap}; check t() -> Finding total { if first(1, wrap(2)) > 0 && first(\"a\", wrap(3)).is_empty() { } Finding::pass() }").unwrap();
+    assert_eq!((types(&program), names(&program)), (vec!["g::Wrap"], vec!["g::wrap", "g::first<Int>", "g::first<Str>"]));
+
+    // 只有类型、没有函数的文件也是模块。
+    let program = with(&[("kinds", "enum Kind { Nil, Num(Int) }")], "use kinds::{Kind}; check t() -> Finding total { match Kind::Num(1) { Kind::Num(n) => { if n > 0 { } } Kind::Nil => {} } Finding::pass() }").unwrap();
+    assert_eq!(types(&program), ["kinds::Kind"]);
+    // 带着模块名写不行：类型和函数一样，先引入，再直接用名字。
+    let d = with(&[("kinds", "enum Kind { Nil, Num(Int) }")], "use kinds::{Kind}; check t() -> Finding total { match kinds::Kind::Num(1) { Kind::Num(n) => { if n > 0 { } } Kind::Nil => {} } Finding::pass() }").unwrap_err();
+    assert!(d.msg == "`kinds` 是模块：它的类型要先引入，再直接用名字" && d.hint.as_deref().is_some_and(|h| h.contains("Kind::Num")), "{} / {:?}", d.msg, d.hint);
 }

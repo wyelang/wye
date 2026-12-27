@@ -1,0 +1,6 @@
+// 期望 2:26 成员 `left` 写了两次
+struct Pair { left: Int, left: Str }
+check t() -> Finding budget steps 1000 total {
+    if 1 > 0 { }
+    Finding::pass()
+}

@@ -1,0 +1,8 @@
+// 期望 6:54 结论的说明只能直接写成字符串，这里是变量 `t`
+enum Kind { Nil, Num(Int), Name(Str), Both(Str, Int) }
+check t() -> Finding reads "/etc/hosts" budget steps 100000, bytes 4K total {
+    let Ok(text) = fs::read("/etc/hosts", max: 4K) else { return Finding::skipped("x"); };
+    let k = Kind::Name(text);
+    match k { Kind::Name(t) => { return Finding::hit(t); } _ => {} }
+    Finding::pass()
+}

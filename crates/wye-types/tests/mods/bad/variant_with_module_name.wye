@@ -1,0 +1,6 @@
+// 期望 4:16 `shapes` 是模块：它的类型要先引入，再直接用名字
+use shapes::{flip};
+check t() -> Finding budget steps 1000 total {
+    match flip(shapes::Side::Left) { _ => {} }
+    Finding::pass()
+}

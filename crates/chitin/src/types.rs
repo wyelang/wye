@@ -9,6 +9,10 @@
 //! 数组：成员只能是数据，最多 [`MAX_ARRAY`] 个；里面有数组的值只能放在不可变的变量里（第三层算内存、认长度都靠这一条）；
 //! 下标只能用在变量上；下标越不越界是第三层的事。
 //!
+//! 自己定义的类型：程序带着一张类型表，第 i 个的编号就是 i，只提到排在前面的（所以不会自己套自己），成员都是数据，
+//! 展开以后不太大——这几条造得出来的定义都守着（`TypeDef::new`），这里核对的是：程序里每个地方提到的定义，
+//! 就是表里那个编号上的那一个；表里每个定义都用到。变体、成员按位置认，是哪个类型的看值的类型。
+//!
 //! 回执和修复的结论要恰好用一次：它们只出现在修复的程序体里，不进元组、一串值、可变的变量，
 //! 模式里不能用 `_` 丢掉，`let … else` 对不上的那一边不能带着；每条路上恰好交代一次在 [`crate::once`] 里核对。
 
@@ -16,8 +20,10 @@ use wye_core::cost::{MAX_INPUT, MAX_PARAMS};
 use wye_core::expand;
 use wye_core::ir::{BinOp, Block, Expr, ExprKind, FnContract, Iter, LocalId, Need, Pat, Program, Rel, Stmt, UnOp};
 use wye_core::rules::{MAX_ARRAY, MAX_AXIOMS, MAX_AXIOM_STEPS, MAX_FUNCS, MAX_RELS};
+use std::sync::Arc;
+
 use wye_core::stdlib::{self, Func};
-use wye_core::ty::{Ty, MAX_TUPLE};
+use wye_core::ty::{Ty, TypeDef, MAX_TUPLE, MAX_TYPES};
 
 use crate::cover::{self, covers};
 use crate::once;
@@ -51,6 +57,8 @@ struct Cx<'a> {
     unit: usize,
     /// 第几个函数被调用过。
     called: Vec<bool>,
+    /// 类型表里第几个定义被提到过。
+    used: Vec<bool>,
 }
 
 pub fn check(p: &Program) -> R<()> {
@@ -60,14 +68,15 @@ pub fn check(p: &Program) -> R<()> {
     let Some(starts) = p.starts() else { return Err("各个函数的变量个数和变量表对不上".into()) };
     // 程序体自己的变量排在最前面，到第一个函数的变量为止。
     let main = starts.first().copied().unwrap_or(p.locals.len() as LocalId);
-    let mut cx = Cx { program: p, life: vec![Life::Unborn; p.locals.len()], live: Vec::new(), loops: 0, fuel: cover::FUEL, starts, own: 0..0, ret: Ty::Never, unit: 0, called: vec![false; p.funcs.len()] };
+    let mut cx = Cx { program: p, life: vec![Life::Unborn; p.locals.len()], live: Vec::new(), loops: 0, fuel: cover::FUEL, starts, own: 0..0, ret: Ty::Never, unit: 0, called: vec![false; p.funcs.len()], used: vec![false; p.types.len()] };
+    type_table(p)?;
     for (i, l) in p.locals.iter().enumerate() {
-        well_formed(&l.ty).map_err(|e| format!("变量 ${i}：{e}"))?;
+        cx.well_formed(&l.ty).map_err(|e| format!("变量 ${i}：{e}"))?;
     }
     // 要么是检查：没有参数，给出结论；要么是修复：没有参数，给出修复的结论；要么是探针：有参数，给出数据。没有第四种。
     match (p.params.len(), &p.ret) {
         (0, Ty::Finding | Ty::Outcome) => {}
-        (1..=MAX_PARAMS, t) if t.is_data() => well_formed(t).map_err(|e| format!("返回类型：{e}"))?,
+        (1..=MAX_PARAMS, t) if t.is_data() => cx.well_formed(t).map_err(|e| format!("返回类型：{e}"))?,
         (n, t) => return Err(format!("{n} 个参数、给出 {t} 的程序，不是检查，不是修复，也不是探针")),
     }
     for k in 0..p.funcs.len() {
@@ -96,30 +105,76 @@ pub fn check(p: &Program) -> R<()> {
     if let Some(k) = cx.called.iter().position(|c| !c) {
         return Err(format!("第 {k} 个函数没有被调用过"));
     }
+    // 每个定义都用到：程序里哪里提到了它，或者用到了的定义里有它。从后往前看一遍就够——定义只提到排在前面的。
+    for i in (0..p.types.len()).rev() {
+        if !cx.used[i] {
+            return Err(format!("第 {i} 个类型没有用到"));
+        }
+        for field in p.types[i].variants().iter().flat_map(|v| &v.fields) {
+            mentioned(field, &mut |d| cx.used[d.id() as usize] = true);
+        }
+    }
     expand::check(p).map(|_| ()).map_err(|(_, e)| e.msg)
 }
 
-/// 一个值的类型：不太大，元组是 2 到 8 个成员，里面没有 `Never`；数组的成员是数据，最多几个在 1 到 [`MAX_ARRAY`] 之间。
-fn well_formed(t: &Ty) -> R<()> {
-    fn parts(t: &Ty) -> R<()> {
+/// 类型表：不太多；第 i 个的编号就是 i；每个定义的成员本身成样子，提到的定义就是表里排在它前面的那一个。
+fn type_table(p: &Program) -> R<()> {
+    if p.types.len() > MAX_TYPES {
+        return Err(format!("自己定义的类型超过了 {MAX_TYPES} 种"));
+    }
+    for (i, def) in p.types.iter().enumerate() {
+        if def.id() as usize != i {
+            return Err(format!("类型表里的第 {i} 个类型，编号却是 {}", def.id()));
+        }
+        // 只看排在前面的那一段：提到的定义得是那里面的。
+        for field in def.variants().iter().flat_map(|v| &v.fields) {
+            shaped(field, &p.types[..i]).map_err(|e| format!("第 {i} 个类型的成员：{e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// 类型里提到的每个自己定义的类型（只看这个类型自己写着的，不往定义里面走）。
+fn mentioned(t: &Ty, f: &mut dyn FnMut(&Arc<TypeDef>)) {
+    match t {
+        Ty::Def(d) => f(d),
+        Ty::Option(t) | Ty::Seq(t) | Ty::Array(t, _) => mentioned(t, f),
+        Ty::Result(t, e) => {
+            mentioned(t, f);
+            mentioned(e, f);
+        }
+        Ty::Tuple(items) => items.iter().for_each(|t| mentioned(t, f)),
+        Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => {}
+    }
+}
+
+/// 一个值的类型：不太大，元组是 2 到 8 个成员，里面没有 `Never`；数组的成员是数据，最多几个在 1 到 [`MAX_ARRAY`] 之间；
+/// 提到的自己定义的类型，就是 `types` 里那个编号上的那一个。
+fn shaped(t: &Ty, types: &[Arc<TypeDef>]) -> R<()> {
+    fn parts(t: &Ty, types: &[Arc<TypeDef>]) -> R<()> {
         match t {
             Ty::Never => Err("值的类型里不能有 Never".into()),
             Ty::Tuple(items) if !(2..=MAX_TUPLE).contains(&items.len()) => Err(format!("元组有 {} 个成员", items.len())),
             // 回执和结论只能一份一份地拿在变量里：放进元组、一串值里，就看不住“恰好用一次”了。
             Ty::Tuple(items) if items.iter().any(Ty::once) => Err(format!("元组 {t} 里放着回执或者结论")),
             Ty::Seq(item) if item.once() => Err(format!("一串值 {t} 里放着回执或者结论")),
-            Ty::Tuple(items) => items.iter().try_for_each(parts),
-            Ty::Option(t) | Ty::Seq(t) => parts(t),
+            Ty::Tuple(items) => items.iter().try_for_each(|t| parts(t, types)),
+            Ty::Option(t) | Ty::Seq(t) => parts(t, types),
             Ty::Array(item, max) if !item.is_data() || !(1..=MAX_ARRAY).contains(max) => Err(format!("数组 {t} 不成样子")),
-            Ty::Array(item, _) => parts(item),
-            Ty::Result(t, e) => parts(t).and_then(|()| parts(e)),
+            Ty::Array(item, _) => parts(item, types),
+            Ty::Result(t, e) => parts(t, types).and_then(|()| parts(e, types)),
+            // 是不是同一个定义，比的是编号和每种情况的成员（一路比到底；定义展开以后不大，比得完）。
+            Ty::Def(d) => match types.get(d.id() as usize) {
+                Some(listed) if Arc::ptr_eq(listed, d) || listed == d => Ok(()),
+                _ => Err(format!("类型表里没有 {t} 这个定义")),
+            },
             Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc => Ok(()),
             // 泛型是写程序那一侧的事，到这里每个函数的类型都该是定了的。
             Ty::Param(_) => Err(format!("类型里还留着类型参数 {t}")),
         }
     }
     if t.fits() {
-        parts(t)
+        parts(t, types)
     } else {
         Err("类型太大了".into())
     }
@@ -147,13 +202,21 @@ fn merge<'t>(tys: impl Iterator<Item = &'t Ty>) -> R<Ty> {
 }
 
 impl Cx<'_> {
+    /// 程序里写着的一个类型：成样子，提到的定义都在类型表里；顺手记下用到了哪几个定义。
+    fn well_formed(&mut self, t: &Ty) -> R<()> {
+        shaped(t, &self.program.types)?;
+        let used = &mut self.used;
+        mentioned(t, &mut |d| used[d.id() as usize] = true);
+        Ok(())
+    }
+
     /// 第 `k` 个函数：头几个变量是参数，收的和交的都只能是数据。
     fn function(&mut self, k: usize) -> R<()> {
         let (f, start) = (&self.program.funcs[k], self.starts[k]);
         if f.params as usize > MAX_PARAMS {
             return Err(format!("第 {k} 个函数的参数超过了 {MAX_PARAMS} 个"));
         }
-        well_formed(&f.ret).map_err(|e| format!("第 {k} 个函数的返回类型：{e}"))?;
+        self.well_formed(&f.ret).map_err(|e| format!("第 {k} 个函数的返回类型：{e}"))?;
         if !f.ret.is_data() {
             return Err(format!("第 {k} 个函数交出来的是 {}，不是数据", f.ret));
         }
@@ -217,6 +280,11 @@ impl Cx<'_> {
         wye_core::rules::axiom_name(&f.name).map_err(|e| e.msg)?;
         if p.funcs[..k].iter().any(|g| g.outside.is_some() && g.name == f.name) {
             return Err(format!("有两条公理都叫 {}", f.name));
+        }
+        // 外面的代码不认识程序自己定义的类型：公理收的、交的里面都不能有。
+        let start = self.starts[k] as usize;
+        if f.ret.has_def() || p.locals[start..start + f.params as usize].iter().any(|l| l.ty.has_def()) {
+            return Err(format!("第 {k} 个函数是公理，收的或者交的里面有自己定义的类型"));
         }
         Ok(())
     }
@@ -415,7 +483,7 @@ impl Cx<'_> {
         if ty == Ty::Never {
             Ok(())
         } else {
-            well_formed(&ty)
+            self.well_formed(&ty)
         }
     }
 
@@ -516,11 +584,11 @@ impl Cx<'_> {
             }
             ExprKind::Field(inner, f) => {
                 self.value(inner)?;
-                let name = f.name().split_once('.').map_or("", |(_, n)| n);
-                if stdlib::field(&inner.ty, name) != Some(*f) {
-                    return Err(format!("{} 没有字段 {}", inner.ty, f.name()));
+                // 自己定义的类型只有 struct（只有一种情况的）能按成员取，取第几个、是什么类型，看它的定义。
+                match f.of(&inner.ty) {
+                    Some(ty) => ty,
+                    None => return Err(format!("{} 没有字段 {}", inner.ty, f.name())),
                 }
-                f.ty()
             }
             ExprKind::Unary(op, inner) => {
                 let ty = match op {

@@ -1,0 +1,6 @@
+// 期望 3:39 公理收的、交的里面不能有自己定义的类型
+enum Kind { Nil, Num(Int), Name(Str), Both(Str, Int) }
+axiom fn kind_of(line: Str max 64) -> Kind budget steps 10;
+probe t(line: Str max 64) -> Int budget steps 1000 total {
+    match kind_of(line) { Kind::Num(n) => n, _ => 0 }
+}

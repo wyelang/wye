@@ -1,0 +1,5 @@
+// 期望 3:15 模式里的名字前面不带 `shapes::`
+check t() -> Finding total {
+    match s { shapes::Side::Left => {} _ => {} }
+    Finding::pass()
+}

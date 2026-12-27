@@ -28,7 +28,7 @@ fn sample_policy() -> Policy {
 #[test]
 fn all_examples_keep_their_contracts() {
     let all = examples();
-    assert_eq!(all.len(), 20);
+    assert_eq!(all.len(), 21);
     let policy = sample_policy();
     for (name, text) in &all {
         let (program, card) = check_source(text, Some(&policy)).unwrap_or_else(|d| panic!("{}", d.render(&Source::new(text), name)));

@@ -1,0 +1,2 @@
+struct Pair { first: Str, second: Str }
+fn alike(p: Pair) -> Bool { p.first == p.second }

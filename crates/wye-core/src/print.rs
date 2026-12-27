@@ -1,10 +1,12 @@
 //! 把核心表示印成文字，给 `wye check --core` 和测试用。
 //!
 //! 变量印成 `$编号`，类型见最前面的 `locals`。块、if、match 后面紧跟着的是它的类型。
+//! 自己定义的类型印成 `%编号`，定义见最前面的 `types`；它的第几种情况、第几个成员印成 `.编号`。
 //! 只是给人看的。下发给节点的程序包是另一种格式，见 `pack.rs`。
 
 use crate::ir::*;
 use crate::sexp::S;
+use crate::stdlib::{Field, Variant};
 use crate::ty::Ty;
 
 pub fn program(p: &Program) -> S {
@@ -14,6 +16,16 @@ pub fn program(p: &Program) -> S {
             items.push(S::atom("mut"));
         }
         S::list(&format!("${i}"), items)
+    });
+    // 自己定义的类型：名字、是 struct 还是 enum，然后每种情况一项（名字和各个成员的类型）。
+    let types = (!p.types.is_empty()).then(|| {
+        S::list(
+            "types",
+            p.types.iter().map(|d| {
+                let variants = d.variants().iter().map(|v| S::list(if v.name.is_empty() { "_" } else { &v.name }, v.fields.iter().map(ty)));
+                S::list(&format!("%{}", d.id()), [S::atom(if d.name().is_empty() { "_" } else { d.name() }), S::atom(if d.record() { "struct" } else { "enum" })].into_iter().chain(variants))
+            }),
+        )
     });
     let head = if p.is_probe() {
         S::list("probe", [S::atom(&p.name), S::list("params", p.params.iter().map(|max| S::atom(max.to_string()))), ty(&p.ret)])
@@ -76,7 +88,7 @@ pub fn program(p: &Program) -> S {
             }),
         )
     });
-    S::list("core", [S::atom(p.version().to_string()), head, contract(&p.contract), S::list("locals", locals)].into_iter().chain(funcs).chain([block(&p.body)]).chain(proofs).chain(invariants))
+    S::list("core", [S::atom(p.version().to_string()), head, contract(&p.contract)].into_iter().chain(types).chain([S::list("locals", locals)]).chain(funcs).chain([block(&p.body)]).chain(proofs).chain(invariants))
 }
 
 /// 理由里用到的一条：`k3` 是记下的第 3 条关系，`i3` 是不变式表里的第 3 条；后面是乘数。
@@ -121,12 +133,20 @@ pub fn ty(t: &Ty) -> S {
         Ty::Array(item, max) => S::list("Array", [ty(item), S::atom(max.to_string())]),
         Ty::Tuple(items) => S::list("Tuple", items.iter().map(ty)),
         Ty::Unit => S::atom("Unit"),
+        Ty::Def(d) => S::atom(format!("%{}", d.id())),
         plain => S::atom(plain.head()),
     }
 }
 
 pub fn block(b: &Block) -> S {
     S::list("block", [ty(&b.ty)].into_iter().chain(b.stmts.iter().map(stmt)).chain(b.tail.iter().map(|e| S::list("value", [expr(e)]))))
+}
+
+fn variant(v: Variant) -> String {
+    match v {
+        Variant::Of(k) => format!(".{k}"),
+        v => v.name().to_string(),
+    }
 }
 
 fn local(id: LocalId) -> S {
@@ -158,7 +178,8 @@ pub fn expr(e: &Expr) -> S {
         ExprKind::Call(f, args) => S::list("call", [S::atom(f.name())].into_iter().chain(args.iter().map(expr))),
         ExprKind::Invoke(k, args) => S::list("invoke", [S::atom(format!("#{k}"))].into_iter().chain(args.iter().map(expr))),
         // 变体的值总是写明类型：单看 `None` 看不出是哪一种 Option。
-        ExprKind::Make(v, args) => S::list("make", [S::atom(v.name()), ty(&e.ty)].into_iter().chain(args.iter().map(expr))),
+        ExprKind::Make(v, args) => S::list("make", [S::atom(variant(*v)), ty(&e.ty)].into_iter().chain(args.iter().map(expr))),
+        ExprKind::Field(recv, Field::Part(i)) => S::list("field", [S::atom(format!(".{i}")), expr(recv)]),
         ExprKind::Field(recv, field) => S::list("field", [S::atom(field.name()), expr(recv)]),
         ExprKind::Array(items) => S::list("array", items.iter().map(expr)),
         ExprKind::Index(id, index) => S::list("index", [local(*id), expr(index)]),
@@ -184,8 +205,8 @@ pub fn pat(p: &Pat) -> S {
         Pat::Int(n) => S::atom(n.to_string()),
         Pat::Str(s) => S::quoted(s),
         Pat::Bool(b) => S::atom(b.to_string()),
-        Pat::Variant(v, args) if args.is_empty() => S::atom(v.name()),
-        Pat::Variant(v, args) => S::list(v.name(), args.iter().map(pat)),
+        Pat::Variant(v, args) if args.is_empty() => S::atom(variant(*v)),
+        Pat::Variant(v, args) => S::list(&variant(*v), args.iter().map(pat)),
         Pat::Tuple(items) => S::list("tuple", items.iter().map(pat)),
         Pat::Or(alts) => S::list("|", alts.iter().map(pat)),
     }

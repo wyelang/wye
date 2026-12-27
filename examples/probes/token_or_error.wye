@@ -1,0 +1,103 @@
+// 词和报错：从一行的开头切下一个词，切不出来就说为什么。
+// 和 next_token 做的是同一件事，只是交出来的不再是“用 1、2、3、4 代表哪一种”的元组和一个什么都不说的 None，
+// 而是这个探针自己定义的类型：词是什么样、错是哪一种，读的人和用它的代码都不用再记编号。
+
+// 词是哪一种。
+enum Kind {
+    Name,      // 字母或下划线开头，后面是字母、数字、下划线
+    Number,    // 一串数字
+    Quoted,    // 从 " 到合上的 "，里面反斜杠后面的那个字节不管是什么都跳过
+    Symbol,    // 别的一个字节
+}
+
+// 一个词：哪一种，原文里的那一截。
+struct Token {
+    kind: Kind,
+    text: Str,
+}
+
+// 切不出来的三种情况。
+enum LexError {
+    Nothing,            // 一个词都没有
+    Unclosed(Int),      // 引号没有合上；带着这一行去掉空白以后有多少字节
+    NotAscii(Int),      // 开头是一个不是 ASCII 的字；带着那个字节
+}
+
+fn letter(c: Int) -> Bool {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_'
+}
+
+fn digit(c: Int) -> Bool {
+    c >= b'0' && c <= b'9'
+}
+
+// 在第 at 个字节前面切一刀：前面是这个词，后面是剩下的。
+fn cut(kind: Kind, text: Str, at: Int) -> Result<(Token, Str), LexError> {
+    let Some(word) = text.substr(0, at) else {
+        return Err(LexError::Nothing);
+    };
+    let Some(rest) = text.substr(at, text.len() - at) else {
+        return Err(LexError::Nothing);
+    };
+    Ok((Token { kind: kind, text: word }, rest))
+}
+
+probe token_or_error(line: Str max 4K) -> Result<(Token, Str), LexError>
+    budget steps 400_000
+    total
+{
+    let text = line.trim();
+    if text.len() < 1 {
+        return Err(LexError::Nothing);
+    }
+    let first = text[0];
+    // 这个词到第几个字节前面为止。先当它一直到头。
+    let mut end = text.len();
+    if letter(first) {
+        for i in 1..text.len() {
+            let c = text[i];
+            if !letter(c) && !digit(c) {
+                end = i;
+                break;
+            }
+        }
+        return cut(Kind::Name, text, end);
+    }
+    if digit(first) {
+        for i in 1..text.len() {
+            if !digit(text[i]) {
+                end = i;
+                break;
+            }
+        }
+        return cut(Kind::Number, text, end);
+    }
+    if first == b'"' {
+        let mut skip = false;
+        let mut closed = false;
+        for i in 1..text.len() {
+            if skip {
+                skip = false;
+                continue;
+            }
+            let c = text[i];
+            if c == b'\\' {
+                skip = true;
+                continue;
+            }
+            if c == b'"' {
+                end = i + 1;
+                closed = true;
+                break;
+            }
+        }
+        if !closed {
+            return Err(LexError::Unclosed(text.len()));
+        }
+        return cut(Kind::Quoted, text, end);
+    }
+    if first >= 128 {
+        return Err(LexError::NotAscii(first));
+    }
+    cut(Kind::Symbol, text, 1)
+}

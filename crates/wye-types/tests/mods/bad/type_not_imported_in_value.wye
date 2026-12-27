@@ -1,0 +1,6 @@
+// 期望 4:12 没有 `Pair` 这个类型
+use shapes::{sum};
+check t() -> Finding budget steps 1000 total {
+    if sum(Pair { left: 1, right: 2 }) > 0 { }
+    Finding::pass()
+}

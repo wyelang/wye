@@ -1718,3 +1718,159 @@ fn damaged_packages_never_crash() {
     assert!(tried > 60_000 && admitted > 0, "{admitted} / {tried}");
     assert!(admit(&packages[0]).is_ok());
 }
+
+/// 自己定义的类型：类型表、造值、取成员、模式，改动任何一处都拒。
+#[test]
+fn damaging_an_own_type_is_refused() {
+    use std::sync::Arc;
+    use wye_core::stdlib::{Field, Variant};
+    use wye_core::ty::{TypeDef, VariantDef};
+    let text = "enum Kind { Nil, Num(Int), Name(Str), Both(Str, Int) } struct Token { kind: Kind, at: Int } check t() -> Finding budget steps 41 total { let k = Kind::Both(\"a\", 2); let t = Token { kind: k, at: 7 }; let Token { kind: inner, at: pos } = t; if pos > t.at { } match inner { Kind::Nil => {} Kind::Num(n) => { if n > 0 { } } Kind::Name(s) => { if s.is_empty() { } } Kind::Both(s, n) => { if s.is_empty() && n > 0 { } } } Finding::pass() }";
+    let p = wye_bounds::check_source(text, None).unwrap().0;
+    // 预算是对着价目表手算的，一点不宽（算式见 wye-bounds/tests/rules.rs 里自己定义的类型那一条）。
+    assert_eq!(check(p.clone()).unwrap().steps(), 41);
+    // 用了自己定义的类型的是版本 9 的包，特性位里是第 2 位（值 4）。去掉那一位、添上别的位、标成前面的版本，都读不通。
+    let package = pack::encode(&p).unwrap();
+    assert!(package.starts_with(b"WYE\0\x09\x04"));
+    assert_eq!(admit(&package).unwrap().steps(), 41);
+    for flags in [0, 1, 2, 3, 5, 6, 7, 8, 12, 0x84] {
+        let mut other = package.clone();
+        other[5] = flags;
+        assert!(admit(&other).is_err(), "{flags}");
+    }
+    for version in 0..9 {
+        let mut old = package.clone();
+        old[4] = version;
+        assert!(admit(&old).is_err(), "{version}");
+    }
+    // 名字（类型的、各种情况的、成员的）不进包。
+    for name in ["Kind", "Token", "Both", "kind"] {
+        assert!(!package.windows(name.len()).any(|w| w == name.as_bytes()), "{name}");
+    }
+
+    let refused = |what: &str, layer: Layer, why: &str, edit: &dyn Fn(&mut Program)| {
+        let mut q = p.clone();
+        edit(&mut q);
+        let refusal = check(q).expect_err(what);
+        assert!(refusal.layer == layer && refusal.msg.contains(why), "{what}: {refusal}");
+    };
+    let def = |id: u32, variants: Vec<Vec<Ty>>| Arc::new(TypeDef::new(id, "", false, variants.into_iter().map(|fields| VariantDef { name: String::new(), fields, names: Vec::new() }).collect()).unwrap());
+    let kind = || Ty::Def(p.types[0].clone());
+    // 类型表。
+    refused("拿掉类型表", Layer::Types, "", &|q| q.types.clear());
+    refused("拿掉后一个类型", Layer::Types, "", &|q| drop(q.types.pop()));
+    refused("两个类型换个位置", Layer::Types, "", &|q| q.types.swap(0, 1));
+    refused("多带一个没有用到的类型", Layer::Types, "没有用到", &|q| q.types.push(def(2, vec![vec![Ty::Int]])));
+    refused("同一个类型带两遍", Layer::Types, "", &|q| q.types.push(q.types[1].clone()));
+    // 表里的定义换了，用到它的地方没换：提到的类型必须就是表里那个编号上的那一个。
+    refused("表里的 Kind 少一种情况", Layer::Types, "", &|q| q.types[0] = def(0, vec![vec![], vec![Ty::Int], vec![Ty::Str]]));
+    refused("表里的 Kind 多一种情况", Layer::Types, "", &|q| q.types[0] = def(0, vec![vec![], vec![Ty::Int], vec![Ty::Str], vec![Ty::Str, Ty::Int], vec![]]));
+    refused("表里的 Kind 有一种情况换了成员的类型", Layer::Types, "", &|q| q.types[0] = def(0, vec![vec![], vec![Ty::Str], vec![Ty::Str], vec![Ty::Str, Ty::Int]]));
+    refused("表里的 Token 换了成员的先后", Layer::Types, "", &|q| q.types[1] = def(1, vec![vec![Ty::Int, kind()]]));
+    refused("表里的 Token 多一个成员", Layer::Types, "", &|q| q.types[1] = def(1, vec![vec![kind(), Ty::Int, Ty::Int]]));
+    // 造不出来的定义：提到了排在自己后面的、自己、不是数据的东西、数组。
+    assert!(TypeDef::new(0, "", false, vec![VariantDef { name: String::new(), fields: vec![Ty::Def(p.types[1].clone())], names: Vec::new() }]).is_err());
+    assert!(TypeDef::new(1, "", false, vec![VariantDef { name: String::new(), fields: vec![Ty::Def(p.types[1].clone())], names: Vec::new() }]).is_err());
+    for field in [Ty::Finding, Ty::Outcome, Ty::Change, Ty::Unit, Ty::seq(Ty::Str), Ty::array(Ty::Int, 2), Ty::option(Ty::Finding)] {
+        assert!(TypeDef::new(2, "", false, vec![VariantDef { name: String::new(), fields: vec![field.clone()], names: Vec::new() }]).is_err(), "{field}");
+    }
+
+    // 程序里的每一处：造值、取成员、模式。
+    let each = |what: &str, layer: Layer, why: &str, change: &dyn Fn(Part) -> bool| {
+        let all = each_change(&p, change);
+        assert!(!all.is_empty(), "{what}");
+        for q in all {
+            let refusal = check(q).expect_err(what);
+            assert!(refusal.layer == layer && refusal.msg.contains(why), "{what}: {refusal}");
+        }
+    };
+    each("造值说成后一种情况", Layer::Types, "", &|part| match part {
+        Part::Expr(Expr { kind: ExprKind::Make(Variant::Of(k), _), .. }) => {
+            *k += 1;
+            true
+        }
+        _ => false,
+    });
+    each("造值说成前一种情况", Layer::Types, "", &|part| match part {
+        Part::Expr(Expr { kind: ExprKind::Make(Variant::Of(k), _), .. }) if *k > 0 => {
+            *k -= 1;
+            true
+        }
+        _ => false,
+    });
+    each("造值少一个成员", Layer::Types, "", &|part| match part {
+        Part::Expr(Expr { kind: ExprKind::Make(Variant::Of(_), items), .. }) => items.pop().is_some(),
+        _ => false,
+    });
+    each("造值说成另一个类型", Layer::Types, "", &|part| match part {
+        Part::Expr(e) if matches!(e.kind, ExprKind::Make(Variant::Of(_), _)) => {
+            e.ty = Ty::Def(p.types[if e.ty == kind() { 1 } else { 0 }].clone());
+            true
+        }
+        _ => false,
+    });
+    for other in [0, 2, u32::MAX] {
+        each("取另一个成员", Layer::Types, "", &|part| match part {
+            Part::Expr(Expr { kind: ExprKind::Field(_, Field::Part(i)), .. }) => {
+                *i = other;
+                true
+            }
+            _ => false,
+        });
+    }
+    for step in 1..4 {
+        each("模式说成另一种情况", Layer::Types, "", &|part| match part {
+            Part::Pat(Pat::Variant(Variant::Of(k), _)) => {
+                *k = (*k + step) % 4;
+                true
+            }
+            _ => false,
+        });
+    }
+    each("模式少一个成员", Layer::Types, "", &|part| match part {
+        Part::Pat(Pat::Variant(Variant::Of(_), items)) => items.pop().is_some(),
+        _ => false,
+    });
+    each("变量的类型换成另一个定义", Layer::Types, "", &|part| match part {
+        Part::Ty(t) if matches!(t, Ty::Def(_)) => {
+            *t = Ty::Def(p.types[if *t == kind() { 1 } else { 0 }].clone());
+            true
+        }
+        _ => false,
+    });
+
+    // match 要写全：两种情况，两支说的却是同一种。
+    let sides = wye_bounds::check_source("enum Side { Left, Right } check t() -> Finding budget steps 100 total { let s = Side::Left; match s { Side::Left => {} Side::Right => {} } Finding::pass() }", None).unwrap().0;
+    let all = each_change(&sides, &|part| match part {
+        Part::Expr(Expr { kind: ExprKind::Match(_, arms), .. }) => {
+            arms[1].pat = arms[0].pat.clone();
+            true
+        }
+        _ => false,
+    });
+    assert_eq!(all.len(), 1);
+    for q in all {
+        let refusal = check(q.clone()).expect_err("match 漏了一种情况");
+        assert!(refusal.layer == Layer::Types && refusal.msg.contains("模式没有盖住 Side 的每一种情况"), "{refusal}");
+        // 程序包里没有名字：从包里读出来的类型，说的是它在类型表里排第几。
+        let said = admit(&pack::encode(&q).unwrap()).unwrap_err().to_string();
+        assert!(said.contains("模式没有盖住 类型#0 的每一种情况"), "{said}");
+    }
+
+    // 类型对得上、数不一样：成员带着各自的范围，换一个成员取，圈数就变了。
+    // let 5（语句、模式、造值、两个数）；for 的头 4（语句、数、取成员、变量）；3 圈，每圈 6（圈、模式、if、比较、变量、数）；结论 1。
+    let pair = wye_bounds::check_source("struct Pair { left: Int, right: Int } check t() -> Finding budget steps 28 total { let p = Pair { left: 3, right: 9 }; for i in 0..p.left { if i > 5 { } } Finding::pass() }", None).unwrap().0;
+    assert_eq!(check(pair.clone()).unwrap().steps(), 5 + 4 + 3 * 6 + 1);
+    let all = each_change(&pair, &|part| match part {
+        Part::Expr(Expr { kind: ExprKind::Field(_, Field::Part(i)), .. }) => {
+            *i = 1;
+            true
+        }
+        _ => false,
+    });
+    assert_eq!(all.len(), 1);
+    for q in all {
+        let refusal = check(q).expect_err("取另一个成员");
+        assert!(refusal.layer == Layer::Bounds && refusal.msg.contains("步"), "{refusal}");
+    }
+}

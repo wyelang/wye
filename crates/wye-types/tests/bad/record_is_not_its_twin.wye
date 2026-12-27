@@ -1,0 +1,8 @@
+// 期望 6:12 `sum` 的参数 `p` 要的是 Pair，这里是 Twin
+struct Pair { left: Int, right: Int }
+struct Twin { left: Int, right: Int }
+fn sum(p: Pair) -> Int { p.left + p.right }
+check t() -> Finding budget steps 1000 total {
+    if sum(Twin { left: 1, right: 2 }) > 0 { }
+    Finding::pass()
+}

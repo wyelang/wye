@@ -9,8 +9,10 @@
 //! 它保留了源程序的结构（块、if、match、for），没有拆成跳转：
 //! 有结构，“每个循环都有上界”才好核对。
 
+use std::sync::Arc;
+
 use crate::stdlib::{self, Field, Func, Variant};
-use crate::ty::Ty;
+use crate::ty::{Ty, TypeDef};
 
 /// 核心表示的版本。0 是没有自己定义函数的程序，1 是有的，2 是有函数带着契约的，
 /// 3 是带着理由的（[`Program::proofs`]），或者函数的契约里写了关系的；4 是用了数组的；都还在变，不保证兼容。
@@ -29,13 +31,18 @@ pub const VERSION_WITH_MOVING: u32 = 7;
 pub const VERSION_WITH_MOVING_ACTS: u32 = 8;
 /// 9 是带特性位的检查，10 是带特性位的修复（S22）：版本号后面跟一个字节，每一位说程序用了哪一样新东西；
 /// 表的样子同版本 7 / 8（不变式表只在 [`FLAG_MOVING`] 那一位是 1 的时候有）。以后加东西加位，不再加版本。
-/// 现在只有按字节看文字的程序（[`Program::uses_bytes`]）写成这两个版本；没用到的照旧是原来的版本，一个字节不差。
+/// 按字节看文字的程序（[`Program::uses_bytes`]）、自己定义了类型的程序（[`Program::uses_types`]）写成这两个版本；
+/// 没用到的照旧是原来的版本，一个字节不差。
 pub const VERSION_WITH_FLAGS: u32 = 9;
 pub const VERSION_WITH_FLAGS_ACTS: u32 = 10;
 /// 特性位：关系里算上了可变变量（[`Program::moving`]）。
 pub const FLAG_MOVING: u8 = 1;
 /// 特性位：按字节看文字（[`Program::uses_bytes`]）。
 pub const FLAG_BYTES: u8 = 2;
+/// 特性位：程序自己定义了类型（[`Program::types`]）。这一位是 1 的，特性位后面紧跟着一张类型表。
+pub const FLAG_TYPES: u8 = 4;
+/// 现在认得的特性位。别的位是 1 的程序包不收。
+pub const FLAGS: u8 = FLAG_MOVING | FLAG_BYTES | FLAG_TYPES;
 
 pub type LocalId = u32;
 
@@ -56,6 +63,9 @@ pub struct Program {
     /// 交出来的是什么。检查是 `Finding`；探针是一份数据（[`Ty::is_data`]）。
     pub ret: Ty,
     pub contract: Contract,
+    /// 程序自己定义的类型（S23）。一个定义只能提到排在它前面的，第 i 个的编号就是 i；每个都要用到。
+    /// 程序里别处出现的 [`Ty::Def`] 都得是这张表里的某一个（几丁核对）。大多数程序一个也没有。
+    pub types: Vec<Arc<TypeDef>>,
     /// 全部变量。程序体自己的排在最前面，后面是各个函数的，一个函数的挨在一起（见 [`Program::starts`]）。
     /// 变量的编号在整个程序里不重复：没有递归，一个函数同一时刻只在跑一次，所以不用给每次调用另开一份。
     pub locals: Vec<Local>,
@@ -252,13 +262,18 @@ impl Program {
         found
     }
 
+    /// 程序有没有自己定义类型（S23）。
+    pub fn uses_types(&self) -> bool {
+        !self.types.is_empty()
+    }
+
     /// 带特性位的版本（9、10）里，版本号后面的那个字节。
     pub fn flags(&self) -> u8 {
-        (if self.moving { FLAG_MOVING } else { 0 }) | (if self.uses_bytes() { FLAG_BYTES } else { 0 })
+        (if self.moving { FLAG_MOVING } else { 0 }) | (if self.uses_bytes() { FLAG_BYTES } else { 0 }) | (if self.uses_types() { FLAG_TYPES } else { 0 })
     }
 
     pub fn version(&self) -> u32 {
-        if self.uses_bytes() {
+        if self.uses_bytes() || self.uses_types() {
             return if self.is_fix() { VERSION_WITH_FLAGS_ACTS } else { VERSION_WITH_FLAGS };
         }
         if self.moving {

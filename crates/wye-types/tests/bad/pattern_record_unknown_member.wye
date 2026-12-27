@@ -1,0 +1,8 @@
+// 期望 5:25 `Pair` 没有叫 `middle` 的成员
+struct Pair { left: Int, right: Int }
+check t() -> Finding budget steps 1000 total {
+    let p = Pair { left: 1, right: 2 };
+    let Pair { left: a, middle: _, right: _ } = p;
+    if a > 0 { }
+    Finding::pass()
+}

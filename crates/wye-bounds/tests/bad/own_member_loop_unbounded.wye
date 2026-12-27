@@ -1,0 +1,9 @@
+// 期望 7:22 这个循环要转多少圈，算不出来：不知道它到多大的数为止
+struct Pair { left: Int, right: Int }
+check t() -> Finding reads "/etc/hosts" budget steps 100000, bytes 4K total {
+    let Ok(text) = fs::read("/etc/hosts", max: 4K) else { return Finding::skipped("x"); };
+    let Some(n) = text.parse_int() else { return Finding::skipped("y"); };
+    let p = Pair { left: 0, right: n };
+    for i in p.left..p.right { if i > 3 { } }
+    Finding::pass()
+}

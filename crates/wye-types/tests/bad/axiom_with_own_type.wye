@@ -1,0 +1,7 @@
+// 期望 3:19 公理收的、交的里面不能有自己定义的类型
+struct Pair { left: Int, right: Int }
+axiom fn weigh(p: Pair) -> Int budget steps 10;
+probe t(line: Str max 64) -> Int budget steps 1000 total {
+    if line.is_empty() { return 0; }
+    weigh(Pair { left: 1, right: 2 })
+}

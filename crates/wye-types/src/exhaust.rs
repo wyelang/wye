@@ -1,7 +1,7 @@
 //! `match` 有没有把每种情况都写到；`let` 的模式是不是一定对得上。
 //!
 //! 做法是常见的那一种：把每一支的模式排成一行，一列一列地看。
-//! 这一列的类型只有有限几种形状（`Bool`、`Option`、`Result`、`FsError`、元组），就每种形状各查一遍；
+//! 这一列的类型只有有限几种形状（`Bool`、`Option`、`Result`、`FsError`、元组、自己定义的类型），就每种形状各查一遍；
 //! 是数字、文字这种列举不完的，就只有 `_` 和变量名能兜底。
 //!
 //! 这个问题最坏情况下很费时间，而输入可能是故意构造的，所以有两道上限：
@@ -47,17 +47,29 @@ fn ctors(ty: &Ty) -> Option<Vec<(Ctor, Vec<Ty>)>> {
         Ty::Bool => Some(vec![(Ctor::Bool(true), Vec::new()), (Ctor::Bool(false), Vec::new())]),
         Ty::Unit => Some(vec![(Ctor::Tuple, Vec::new())]),
         Ty::Tuple(items) => Some(vec![(Ctor::Tuple, items.clone())]),
-        Ty::Option(_) | Ty::Result(..) | Ty::FsError => Some(Variant::of(ty).into_iter().filter_map(|v| Some((Ctor::Variant(v), v.fields(ty)?))).collect()),
+        Ty::Option(_) | Ty::Result(..) | Ty::FsError | Ty::Def(_) => Some(Variant::of(ty).into_iter().filter_map(|v| Some((Ctor::Variant(v), v.fields(ty)?))).collect()),
         Ty::Int | Ty::Str | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::Listener | Ty::Proc | Ty::Seq(_) | Ty::Array(..) | Ty::Param(_) => None,
     }
 }
 
-fn show(ctor: Ctor, args: &[String]) -> String {
-    match ctor {
-        Ctor::Bool(b) => b.to_string(),
-        Ctor::Variant(v) if args.is_empty() => v.name().to_string(),
-        Ctor::Variant(v) => format!("{}({})", v.name(), args.join(", ")),
-        Ctor::Tuple => format!("({})", args.join(", ")),
+/// 漏掉的那个值写出来是什么样。自己定义的类型照源程序里的写法：`Token { kind: _, text: _ }`、`Lex::Word(_)`。
+fn show(ctor: Ctor, args: &[String], ty: &Ty) -> String {
+    match (ctor, ty) {
+        (Ctor::Bool(b), _) => b.to_string(),
+        (Ctor::Variant(Variant::Of(k)), Ty::Def(def)) => {
+            let Some(v) = def.variants().get(k as usize) else { return "_".to_string() };
+            if def.record() {
+                let members: Vec<String> = v.names.iter().zip(args).map(|(name, arg)| format!("{name}: {arg}")).collect();
+                format!("{} {{ {} }}", def.name(), members.join(", "))
+            } else if args.is_empty() {
+                format!("{}::{}", def.name(), v.name)
+            } else {
+                format!("{}::{}({})", def.name(), v.name, args.join(", "))
+            }
+        }
+        (Ctor::Variant(v), _) if args.is_empty() => v.name().to_string(),
+        (Ctor::Variant(v), _) => format!("{}({})", v.name(), args.join(", ")),
+        (Ctor::Tuple, _) => format!("({})", args.join(", ")),
     }
 }
 
@@ -126,7 +138,7 @@ fn go(rows: Vec<Vec<&Pat>>, tys: &[Ty], fuel: &mut u32, depth: u32) -> Result<Op
         let inner: Vec<Ty> = fields.iter().chain(rest).cloned().collect();
         if let Some(mut found) = go(narrowed, &inner, fuel, depth + 1)? {
             let tail = found.split_off(fields.len());
-            return Ok(Some(std::iter::once(show(ctor, &found)).chain(tail).collect()));
+            return Ok(Some(std::iter::once(show(ctor, &found, ty)).chain(tail).collect()));
         }
     }
     Ok(None)
@@ -189,6 +201,34 @@ mod tests {
         assert_eq!(gap(&[t(Pat::Wild, some(Pat::Bool(true))), t(Pat::Wild, none())], &pair).as_deref(), Some("(true, Some(false))"));
         let nested = Ty::option(Ty::option(Ty::Int));
         assert_eq!(gap(&[some(some(Pat::Wild)), none()], &nested).as_deref(), Some("Some(None)"));
+    }
+
+    /// 自己定义的类型：enum 的每种情况都要写到，struct 往成员里看；漏了的照源程序的写法说出来。
+    #[test]
+    fn defined_types_are_covered_variant_by_variant() {
+        use wye_core::ty::{TypeDef, VariantDef};
+        let token = Ty::def(TypeDef::new(0, "Token", true, vec![VariantDef { name: "Token".into(), fields: vec![Ty::Bool, Ty::Str], names: vec!["known".into(), "text".into()] }]).unwrap());
+        let lex = Ty::def(
+            TypeDef::new(1, "Lex", false, vec![
+                VariantDef { name: "Word".into(), fields: vec![token.clone()], names: Vec::new() },
+                VariantDef { name: "Pair".into(), fields: vec![Ty::Int, Ty::option(Ty::Int)], names: Vec::new() },
+                VariantDef { name: "End".into(), fields: Vec::new(), names: Vec::new() },
+            ])
+            .unwrap(),
+        );
+        let of = |k: u32, subs: Vec<Pat>| Pat::Variant(Variant::Of(k), subs);
+        // struct 只有一种情况：成员都兜住了就是写全了。
+        assert_eq!(gap(&[of(0, vec![Pat::Wild, Pat::Bind(0)])], &token), None);
+        assert_eq!(gap(&[of(0, vec![Pat::Bool(true), Pat::Wild])], &token).as_deref(), Some("Token { known: false, text: _ }"));
+        assert_eq!(gap(&[of(0, vec![Pat::Wild, Pat::Str("x".into())])], &token).as_deref(), Some("Token { known: true, text: _ }"));
+        // enum：漏了哪一种说哪一种。
+        assert_eq!(gap(&[of(0, vec![Pat::Wild]), of(1, vec![Pat::Wild, Pat::Wild]), of(2, Vec::new())], &lex), None);
+        assert_eq!(gap(&[of(0, vec![Pat::Wild]), of(1, vec![Pat::Wild, Pat::Wild])], &lex).as_deref(), Some("Lex::End"));
+        assert_eq!(gap(&[of(0, vec![Pat::Wild]), of(2, Vec::new())], &lex).as_deref(), Some("Lex::Pair(_, _)"));
+        assert_eq!(gap(&[of(0, vec![Pat::Wild]), of(1, vec![Pat::Wild, none()]), of(2, Vec::new())], &lex).as_deref(), Some("Lex::Pair(_, Some(_))"));
+        assert_eq!(gap(&[of(0, vec![of(0, vec![Pat::Bool(false), Pat::Wild])]), of(1, vec![Pat::Wild, Pat::Wild]), of(2, Vec::new())], &lex).as_deref(), Some("Lex::Word(Token { known: true, text: _ })"));
+        assert_eq!(gap(&[of(2, Vec::new()), Pat::Wild], &lex), None);
+        assert_eq!(gap(&[], &lex).as_deref(), Some("_"));
     }
 
     /// 输入可能是故意构造的：不管多难，都要很快给出结论或者明说查不完。

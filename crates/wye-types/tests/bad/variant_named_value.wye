@@ -1,0 +1,7 @@
+// 期望 4:23 `Kind::Num` 里面直接写值，不写名字
+enum Kind { Nil, Num(Int), Name(Str), Both(Str, Int) }
+check t() -> Finding budget steps 1000 total {
+    let k = Kind::Num(max: 1);
+    match k { Kind::Nil => {} _ => {} }
+    Finding::pass()
+}

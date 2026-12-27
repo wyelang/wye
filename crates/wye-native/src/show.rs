@@ -165,7 +165,8 @@ impl Show {
     }
 
     /// 印出栈上第 `off` 个字节开始的那个值。写法和 Rust 印元组、`Option`、`Result` 的一样；
-    /// 文字是原样的字节夹在两个引号中间，不转义。
+    /// 文字是原样的字节夹在两个引号中间，不转义。程序自己定义的类型照 Wye 里造它的写法印：
+    /// `Token { kind: Kind::Name, text: "x" }`、`Kind::Name`、`LexError::BadChar(0, 65)`。
     fn value(&mut self, ty: &Ty, off: i32) -> R<()> {
         match ty {
             Ty::Int => {
@@ -194,6 +195,38 @@ impl Show {
                     at += 8 * words(item)? as i32;
                 }
                 self.say(")");
+            }
+            Ty::Def(def) => {
+                let tagged = def.variants().len() > 1;
+                let end = self.a.label();
+                for (k, v) in def.variants().iter().enumerate() {
+                    let next = self.a.label();
+                    if tagged {
+                        self.a.alui_m(Alu::Cmp, at(Rsp, off), k as i32);
+                        self.a.jcc(Cc::Ne, next);
+                    }
+                    let (open, close) = match (def.record(), v.fields.is_empty()) {
+                        (true, _) => (format!("{} {{ ", def.name()), " }"),
+                        (false, true) => (format!("{}::{}", def.name(), v.name), ""),
+                        (false, false) => (format!("{}::{}(", def.name(), v.name), ")"),
+                    };
+                    self.say(&open);
+                    let mut place = off + 8 * i32::from(tagged);
+                    for (i, field) in v.fields.iter().enumerate() {
+                        if i > 0 {
+                            self.say(", ");
+                        }
+                        if let (true, Some(name)) = (def.record(), v.names.get(i)) {
+                            self.say(&format!("{name}: "));
+                        }
+                        self.value(field, place)?;
+                        place += 8 * words(field)? as i32;
+                    }
+                    self.say(close);
+                    self.a.jmp(end);
+                    self.a.bind(next);
+                }
+                self.a.bind(end);
             }
             other => return Err(format!("直接出机器码的后端里没有 {other} 这种值")),
         }

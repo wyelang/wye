@@ -1,0 +1,7 @@
+// 期望 5:12 `sum` 的参数 `p` 要的是 Pair，这里是 Pair
+use shapes::{sum};
+use shapes_too::{Pair};
+check t() -> Finding budget steps 1000 total {
+    if sum(Pair { first: "a", second: "b" }) > 0 { }
+    Finding::pass()
+}

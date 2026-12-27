@@ -1,0 +1,36 @@
+// 和 examples/21_privileged_group_members.wye 是同一项检查，类型和函数换成从模块 group 里引入。
+// 打出来的程序包和都写在这个文件里的那一版一个字节都不差：模块只在写程序的这一侧。
+//
+// 引入的是这个文件里提到名字的那些：`Line`（match 里要写它的三种情况）和 `parse`。
+// `Group` 在这里只是拿它的成员来用，没有提到它的名字，所以不用引入。
+use group::{Line, parse};
+
+check privileged_group_members() -> Finding
+    reads  "/etc/group"
+    budget steps 7_500_000, bytes 64K
+    total
+{
+    let Ok(text) = fs::read("/etc/group", max: 64K) else {
+        return Finding::skipped("读不到 /etc/group");
+    };
+    for line in text.lines() {
+        match parse(line) {
+            Line::Blank => {}
+            Line::Broken => {
+                return Finding::skipped("/etc/group 里有看不懂的行，没有查");
+            }
+            Line::Entry(group) => {
+                if group.members.is_empty() {
+                    continue;
+                }
+                if group.gid == 0 {
+                    return Finding::hit("GID 是 0 的组里有成员");
+                }
+                if group.name == "docker" {
+                    return Finding::hit("docker 组里有成员：能用 docker 的人等于有 root");
+                }
+            }
+        }
+    }
+    Finding::pass()
+}

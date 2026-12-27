@@ -1,0 +1,6 @@
+// 期望 4:16 没有 `Side` 这个类型
+use shapes::{flip};
+check t() -> Finding budget steps 1000 total {
+    match flip(Side::Left) { _ => {} }
+    Finding::pass()
+}

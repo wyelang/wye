@@ -1,0 +1,6 @@
+// 期望 2:16 模块 `hands_on` 里没有类型 `Pair`
+use hands_on::{Pair, left};
+check t() -> Finding budget steps 1000 total {
+    if left(Pair { left: 1, right: 2 }) > 0 { }
+    Finding::pass()
+}

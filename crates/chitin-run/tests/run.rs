@@ -436,6 +436,7 @@ fn the_examples_say_what_they_should() {
     let defs = "file /etc/login.defs";
     let ports = "file /etc/sysctl.conf net.ipv4.ip_local_port_range";
     let passwd = "file /etc/passwd";
+    let group = "file /etc/group";
     let (two, odd) = ("本机端口范围写得不对：要两个数字", "本机端口范围写得不对：上限比下限小，或者超出了 1 到 65535");
     let cases: Vec<(&str, String, Result<Finding, Stop>)> = vec![
         ("01_file_exists", "file /etc/ld.so.preload x".into(), hit("存在 /etc/ld.so.preload")),
@@ -581,6 +582,21 @@ fn the_examples_say_what_they_should() {
         ("20_odd_account_names", format!("{passwd} {} x:x:10:0::/:\\n", "a".repeat(40)), hit("有用户名超过 32 个字节")),
         ("20_odd_account_names", format!("{passwd} {}", "a:x:1:1::/:\\n".repeat(300)), skipped("/etc/passwd 超过 256 行，没有查")),
         ("20_odd_account_names", "".into(), skipped("读不到 /etc/passwd")),
+        // 没有成员的组、注释、空行、只写了三段的老写法：没有问题。成员那一段只有空白也算没有。
+        ("21_privileged_group_members", format!("{group} root:x:0:\\ndaemon:x:1:\\n# docker:x:998:eve\\n\\ndocker:x:998:\\nold:x:5\\ndocker:x:998:  \\n"), pass.clone()),
+        // 有成员的普通组不管；名字要整个对上。
+        ("21_privileged_group_members", format!("{group} adm:x:4:syslog,alice\\ndockerx:x:997:alice\\n"), pass.clone()),
+        ("21_privileged_group_members", format!("{group} root:x:0:alice\\n"), hit("GID 是 0 的组里有成员")),
+        // 看的是 GID，不是名字：换了名字的 0 号组一样。数字两边的空白不算。
+        ("21_privileged_group_members", format!("{group} wheel:x: 0 :bob,carol\\n"), hit("GID 是 0 的组里有成员")),
+        ("21_privileged_group_members", format!("{group} root:x:0:\\ndocker:x:998:alice\\n"), hit("docker 组里有成员：能用 docker 的人等于有 root")),
+        // 先碰到哪一条就是哪一条。
+        ("21_privileged_group_members", format!("{group} docker:x:998:alice\\nroot:x:0:alice\\n"), hit("docker 组里有成员：能用 docker 的人等于有 root")),
+        // 看不懂的行：没有冒号、只有两段、GID 不是数字。说查不了，不是当它没有。
+        ("21_privileged_group_members", format!("{group} root:x:0:\\nnocolon\\nroot:x:0:alice\\n"), skipped("/etc/group 里有看不懂的行，没有查")),
+        ("21_privileged_group_members", format!("{group} two:x\\n"), skipped("/etc/group 里有看不懂的行，没有查")),
+        ("21_privileged_group_members", format!("{group} sys:x:zero:alice\\n"), skipped("/etc/group 里有看不懂的行，没有查")),
+        ("21_privileged_group_members", "".into(), skipped("读不到 /etc/group")),
     ];
     for (name, facts, want) in &cases {
         let admitted = example(name);
@@ -590,7 +606,7 @@ fn the_examples_say_what_they_should() {
     }
     let mut covered: Vec<_> = cases.iter().map(|c| c.0).collect();
     covered.dedup();
-    assert_eq!(covered.len(), 20);
+    assert_eq!(covered.len(), 21);
 }
 
 /// `examples/modules/` 里的程序：函数是从同一个目录下的模块引入的。走的是完整的一条路，打成包、过几丁、再执行。
@@ -617,6 +633,15 @@ fn a_program_that_uses_modules_runs_like_any_other() {
     let holds = |package: &[u8], word: &str| package.windows(word.len()).any(|w| w == word.as_bytes());
     assert!(holds(&package, "tmp_mount_options") && holds(&package, "/etc/fstab"), "检查的名字和它读的文件是在包里的");
     for word in ["field", "hardened", "has_option"] {
+        assert!(!holds(&package, word), "包里有 {word}");
+    }
+
+    // 类型也只在写程序的这一侧有名字：从模块里引入的和写在自己文件里的是同一个包，包里没有它们叫什么。
+    let (package, admitted) = module_example("privileged_group_members");
+    let flat = std::fs::read_to_string(format!("{}/../../examples/21_privileged_group_members.wye", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    assert_eq!(package, pack::encode(&wye_types::check_source(&flat).unwrap()).unwrap());
+    assert_eq!((admitted.program().types.len(), admitted.program().funcs.len()), (2, 1));
+    for word in ["Group", "Line", "Entry", "Broken", "gid", "rest"] {
         assert!(!holds(&package, word), "包里有 {word}");
     }
 
@@ -918,4 +943,90 @@ fn a_probe_is_called_with_text_and_never_run_as_a_check() {
     assert!(matches!(run_on_this_stack(&probe, &Sandbox::default()).outcome, Err(Stop::Broken(_))));
     let check = compile("", "Finding::pass()");
     assert!(matches!(call(&check, &[]).0, Err(Stop::Broken(_))));
+}
+
+/// 自己定义的类型：造一个值、取成员、拆开、match。步数照价目表手算——和元组、Option 一个价：
+/// 造一个值 1 步加各个成员，取成员 1 步，模式对上了每个节点 1 步、对不上的只算试的那 1 步。
+#[test]
+fn own_types() {
+    let types = "enum Kind { Nil, Num(Int), Name(Str), Both(Str, Int) } struct Token { kind: Kind, at: Int }";
+    let go = |fns: &str, body: &str| {
+        let text = format!("{types} {fns} check t() -> Finding budget steps 1 total {{ {body} }}");
+        let mut program = wye_types::check_source(&text).unwrap_or_else(|d| panic!("{}：{text}", d.msg));
+        wye_perms::check(&program).unwrap_or_else(|d| panic!("{}：{text}", d.msg));
+        wye_bounds::prove(&mut program).unwrap();
+        let worst = wye_bounds::measure_on_this_stack(&program).unwrap_or_else(|d| panic!("{}：{text}", d.msg));
+        program.contract.steps = Some(Limit { value: worst.steps, at: Default::default() });
+        if worst.bytes > 0 {
+            program.contract.bytes = Some(Limit { value: worst.bytes, at: Default::default() });
+        }
+        let package = pack::encode(&program).unwrap();
+        // 用了自己定义的类型：版本 9，特性位里有第 2 位；类型、各种情况、成员的名字都不进包。
+        assert!(package.starts_with(b"WYE\0\x09") && package[5] & 4 == 4, "{body}");
+        for name in ["Kind", "Token", "Both", "kind"] {
+            assert!(!package.windows(name.len()).any(|w| w == name.as_bytes()), "{name}");
+        }
+        let admitted = chitin::admit(&package).unwrap();
+        let ran = run_on_this_stack(&admitted, &Sandbox::default());
+        assert!(ran.steps <= admitted.steps(), "{body}");
+        let said = match ran.outcome {
+            Ok(Finding::Hit(_)) => "命中",
+            Ok(Finding::Pass) => "没发现",
+            Ok(Finding::Skipped(_)) => "查不了",
+            Err(_) => "停了",
+        };
+        (said, ran.steps)
+    };
+    let look = |kind: &str| {
+        format!(
+            "let t = Token {{ kind: {kind}, at: 7 }}; match t.kind {{ Kind::Nil => Finding::skipped(\"x\"), Kind::Num(n) => if n > t.at {{ Finding::hit(\"y\") }} else {{ Finding::pass() }}, Kind::Name(s) => if s.is_empty() {{ Finding::hit(\"y\") }} else {{ Finding::pass() }}, Kind::Both(s, n) => if s == \"a\" && n + t.at == 9 {{ Finding::hit(\"y\") }} else {{ Finding::pass() }} }}"
+        )
+    };
+    // let：语句 1、造 Token 1、造 Kind::Both 1、文字 1、两个数 2、模式 1。match 1、取成员 1、变量 1。
+    // 模式：Nil、Num、Name 各试一下 3，Both(s, n) 对上了 3。
+    // 那一支：if 1、&& 1；左边：比较 1、变量 1、文字 1、比两段文字 1；右边：比较 1、加 1、变量 1、取成员 1、变量 1、数 1；走进去的那一支 2。
+    assert_eq!(go("", &look("Kind::Both(\"a\", 2)")), ("命中", 7 + 3 + 6 + 14));
+    // 带一个数的那一种：let 少一个文字，6；模式试 Nil 1、Num(n) 对上 2；那一支：if 1、比较 1、变量 1、取成员 1、变量 1，走进去的 2。
+    assert_eq!(go("", &look("Kind::Num(9)")), ("命中", 6 + 3 + 3 + 7));
+    assert_eq!(go("", &look("Kind::Num(7)")), ("没发现", 6 + 3 + 3 + 7));
+    // 带一段文字的那一种：模式试 Nil、Num 2、Name(s) 对上 2；那一支：if 1、is_empty 1、变量 1，走进去的 2。
+    assert_eq!(go("", &look("Kind::Name(\"\")")), ("命中", 6 + 3 + 4 + 5));
+    // 不带值的那一种：let 5；模式 Nil 对上 1；那一支：调用 1、文字 1。
+    assert_eq!(go("", &look("Kind::Nil")), ("查不了", 5 + 3 + 1 + 2));
+
+    // 放进数组、放进可变的变量再换掉、一个一个走、用带成员名字的模式拆开（成员写的先后随便）、和别的值一起放进元组里 match。
+    let walk = "let a = [Token { kind: Kind::Num(1), at: 1 }, Token { kind: Kind::Name(\"乙\"), at: 2 }]; let mut last = a[0]; for t in a { if t.at > last.at { last = t; } } let Token { at: pos, kind: k } = last; match (k, pos) { (Kind::Name(name), 2) if name == \"乙\" => Finding::hit(\"y\"), (Kind::Both(_, _), _) => Finding::skipped(\"x\"), _ => Finding::pass() }";
+    assert_eq!(go("", walk).0, "命中");
+    assert_eq!(go("", &walk.replace("at: 2 }", "at: 0 }")).0, "没发现");
+    // 函数收自己定义的类型、交出自己定义的类型；泛型函数也收。
+    let fns = "fn back(t: Token) -> Token { Token { kind: t.kind, at: 0 - t.at } } fn or<T>(found: Option<T>, fallback: T) -> T { match found { Some(x) => x, None => fallback } }";
+    let through = "let absent: Option<Token> = None; let t = or(absent, back(Token { kind: Kind::Num(3), at: 5 })); match t { Token { kind: Kind::Num(n), at: pos } if pos == 0 - 5 && n == 3 => Finding::hit(\"y\"), Token { kind: Kind::Name(_), at: _ } => Finding::skipped(\"x\"), Token { kind: Kind::Both(_, _), at: _ } => Finding::skipped(\"x\"), _ => Finding::pass() }";
+    assert_eq!(go(fns, through).0, "命中");
+    assert_eq!(go(fns, &through.replace("n == 3", "n == 4")).0, "没发现");
+}
+
+/// 用自己定义的类型的探针样例（S23）：交出来的是「词」或者「为什么切不出来」，不再是编号和一个什么都不说的 None。
+#[test]
+fn a_probe_gives_its_own_types() {
+    let text = std::fs::read_to_string(format!("{}/../../examples/probes/token_or_error.wye", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let probe = chitin::check(wye_bounds::check_source(&text, None).unwrap().0).unwrap();
+    assert_eq!(probe.steps(), 393_430);
+    // 调用的一方拿到的是「第几种情况、带着什么」：Kind 的四种照定义的先后是 0 到 3；Token 是 struct，只有第 0 种，成员照定义的先后。
+    let token = |kind: u32, word: &str, rest: &str| Ok(Datum::Ok(Box::new(Datum::Tuple(vec![Datum::Form(0, vec![Datum::Form(kind, vec![]), Datum::Str(word.into())]), Datum::Str(rest.into())]))));
+    let error = |which: u32, with: &[i64]| Ok(Datum::Err(Box::new(Datum::Form(which, with.iter().map(|n| Datum::Int(*n)).collect()))));
+    for (line, want) in [
+        ("PermitRootLogin no", token(0, "PermitRootLogin", " no")),
+        ("  8080;", token(1, "8080", ";")),
+        ("\"a b\" c", token(2, "\"a b\"", " c")),
+        ("= 1", token(3, "=", " 1")),
+        ("", error(0, &[])),
+        (" \t ", error(0, &[])),
+        // 引号没有合上：带着去掉空白以后这一行有多少字节。
+        ("  \"abc", error(1, &[4])),
+        // 开头不是 ASCII：带着那个字节（「一」的第一个字节是 0xE4）。
+        ("一二", error(2, &[0xe4])),
+    ] {
+        let (got, steps) = call(&probe, &[line]);
+        assert!(got == want && steps <= probe.steps(), "{line}：{got:?}（{steps} 步）");
+    }
 }

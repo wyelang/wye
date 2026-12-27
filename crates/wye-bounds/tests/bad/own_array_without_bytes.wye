@@ -1,0 +1,7 @@
+// 期望 3:7 契约里没有写内存预算
+struct Pair { left: Int, right: Int }
+check t() -> Finding budget steps 1000 total {
+    let ps = [Pair { left: 1, right: 2 }, Pair { left: 3, right: 4 }];
+    for p in ps { if p.left > p.right { } }
+    Finding::pass()
+}

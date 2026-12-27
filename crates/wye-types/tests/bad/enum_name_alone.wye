@@ -1,0 +1,7 @@
+// 期望 4:13 `Kind` 是 enum，要写明是哪一种情况
+enum Kind { Nil, Num(Int), Name(Str), Both(Str, Int) }
+check t() -> Finding budget steps 1000 total {
+    let k = Kind;
+    match k { Kind::Nil => {} _ => {} }
+    Finding::pass()
+}

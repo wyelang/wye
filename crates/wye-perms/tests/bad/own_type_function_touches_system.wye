@@ -1,0 +1,7 @@
+// 期望 3:47 函数里不能碰系统
+struct Pair { left: Int, right: Int }
+fn pair() -> Pair { Pair { left: 1, right: if fs::exists("/etc/hosts") { 1 } else { 0 } } }
+check t() -> Finding stats "/etc/hosts" budget steps 1000 total {
+    if pair().left > 0 { }
+    Finding::pass()
+}

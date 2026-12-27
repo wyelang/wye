@@ -1,0 +1,10 @@
+// 期望 4:7 这个程序连同引入的一共用到 40 个自己定义的类型，最多 32 个
+use many_a::{A20};
+use many_b::{B20};
+check t() -> Finding budget steps 1000 total {
+    let a: Option<A20> = None;
+    let b: Option<B20> = None;
+    match a { Some(_) => {} None => {} }
+    match b { Some(_) => {} None => {} }
+    Finding::pass()
+}

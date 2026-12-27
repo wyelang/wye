@@ -95,7 +95,7 @@ fn calls(p: &Program) -> Vec<Func> {
 #[test]
 fn all_examples_type_check() {
     let all = examples();
-    assert_eq!(all.len(), 20);
+    assert_eq!(all.len(), 21);
     let mut used = Vec::new();
     for (name, text) in &all {
         let core = check_source(text).unwrap_or_else(|d| panic!("{}", d.render(&Source::new(text), name)));
@@ -114,7 +114,7 @@ fn all_examples_type_check() {
     }
     // 探针的样例在 examples/probes/ 里：不碰系统，只读一行文字。
     let probes = examples_in("probes");
-    assert_eq!(probes.len(), 7);
+    assert_eq!(probes.len(), 8);
     for (name, text) in &probes {
         let core = check_source(text).unwrap_or_else(|d| panic!("{}", d.render(&Source::new(text), name)));
         assert!(core.is_probe() && core.contract.total && core.contract.steps.is_some(), "{name}");

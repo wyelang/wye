@@ -1,0 +1,2 @@
+struct Node { value: Int, next: Option<Node> }
+fn one() -> Int { 1 }

@@ -1,0 +1,6 @@
+// 期望 3:13 不认识 `Nope`
+check t() -> Finding budget steps 1000 total {
+    let k = Nope;
+    if k > 0 { }
+    Finding::pass()
+}

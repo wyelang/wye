@@ -1,0 +1,6 @@
+// 期望 2:8 类型 `Pair` 没有用到
+struct Pair { left: Int, right: Int }
+check t() -> Finding budget steps 1000 total {
+    if 1 > 0 { }
+    Finding::pass()
+}

@@ -1,0 +1,7 @@
+// 期望 5:10 Pair 没有 `.total()` 这个方法
+struct Pair { left: Int, right: Int }
+check t() -> Finding budget steps 1000 total {
+    let p = Pair { left: 1, right: 2 };
+    if p.total() > 0 { }
+    Finding::pass()
+}

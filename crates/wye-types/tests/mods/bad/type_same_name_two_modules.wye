@@ -1,0 +1,7 @@
+// 期望 3:18 已经从另一个模块引入了一个 `Pair`
+use shapes::{Pair, sum};
+use shapes_too::{Pair};
+check t() -> Finding budget steps 1000 total {
+    if sum(Pair { left: 1, right: 2 }) > 0 { }
+    Finding::pass()
+}

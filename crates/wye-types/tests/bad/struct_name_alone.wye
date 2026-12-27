@@ -1,0 +1,7 @@
+// 期望 4:13 `Pair` 是 struct，要连同成员一起写
+struct Pair { left: Int, right: Int }
+check t() -> Finding budget steps 1000 total {
+    let p = Pair;
+    if p.left > 0 { }
+    Finding::pass()
+}

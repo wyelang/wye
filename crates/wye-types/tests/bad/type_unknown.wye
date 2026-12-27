@@ -1,0 +1,6 @@
+// 期望 2:13 不认识的类型 `Token`
+fn first(p: Token) -> Int { 1 }
+check t() -> Finding budget steps 1000 total {
+    if first(1) > 0 { }
+    Finding::pass()
+}

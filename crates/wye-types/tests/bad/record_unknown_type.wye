@@ -1,0 +1,6 @@
+// 期望 3:13 没有 `Pair` 这个类型
+check t() -> Finding budget steps 1000 total {
+    let p = Pair { left: 1, right: 2 };
+    if p.left > 0 { }
+    Finding::pass()
+}

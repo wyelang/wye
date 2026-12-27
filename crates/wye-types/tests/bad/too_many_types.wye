@@ -1,0 +1,38 @@
+// 期望 34:8 一个文件最多定义 32 个类型
+struct Ty0 { v: Int }
+struct Ty1 { v: Int }
+struct Ty2 { v: Int }
+struct Ty3 { v: Int }
+struct Ty4 { v: Int }
+struct Ty5 { v: Int }
+struct Ty6 { v: Int }
+struct Ty7 { v: Int }
+struct Ty8 { v: Int }
+struct Ty9 { v: Int }
+struct Ty10 { v: Int }
+struct Ty11 { v: Int }
+struct Ty12 { v: Int }
+struct Ty13 { v: Int }
+struct Ty14 { v: Int }
+struct Ty15 { v: Int }
+struct Ty16 { v: Int }
+struct Ty17 { v: Int }
+struct Ty18 { v: Int }
+struct Ty19 { v: Int }
+struct Ty20 { v: Int }
+struct Ty21 { v: Int }
+struct Ty22 { v: Int }
+struct Ty23 { v: Int }
+struct Ty24 { v: Int }
+struct Ty25 { v: Int }
+struct Ty26 { v: Int }
+struct Ty27 { v: Int }
+struct Ty28 { v: Int }
+struct Ty29 { v: Int }
+struct Ty30 { v: Int }
+struct Ty31 { v: Int }
+struct Extra { v: Int }
+check t() -> Finding budget steps 1000 total {
+    if 1 > 0 { }
+    Finding::pass()
+}

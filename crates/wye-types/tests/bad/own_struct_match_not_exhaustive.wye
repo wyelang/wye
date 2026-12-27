@@ -1,0 +1,7 @@
+// 期望 5:5 match 没有写全：漏了 `Pair { left: _, right: _ }`
+struct Pair { left: Int, right: Int }
+check t() -> Finding budget steps 1000 total {
+    let p = Pair { left: 1, right: 2 };
+    match p { Pair { left: 0, right: _ } => {} Pair { left: _, right: 0 } => {} }
+    Finding::pass()
+}

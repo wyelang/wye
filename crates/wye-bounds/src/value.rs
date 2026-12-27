@@ -74,6 +74,8 @@ pub(crate) enum Abs {
     Seq(Box<Abs>, Count),
     /// 数组：每个成员是什么样，有几个成员。
     Arr(Box<Abs>, Range),
+    /// 自己定义的类型：每种情况一项，里面是这种情况各个成员的样子（不是这种情况的，成员都是 `Nothing`）。
+    Form(Vec<Vec<Abs>>),
 }
 
 /// 两条路各给出一个值，合起来是什么样。两个值的形状对不上就是 `None`（类型检查过的程序里不会出现）。
@@ -87,6 +89,9 @@ pub(crate) fn join(a: Abs, b: Abs) -> Option<Abs> {
         (Abs::Arr(x, m), Abs::Arr(y, n)) => Abs::Arr(Box::new(join(*x, *y)?), m.hull(n)),
         (Abs::Res(x, e), Abs::Res(y, f)) => Abs::Res(Box::new(join(*x, *y)?), Box::new(join(*e, *f)?)),
         (Abs::Tuple(xs), Abs::Tuple(ys)) if xs.len() == ys.len() => Abs::Tuple(xs.into_iter().zip(ys).map(|(x, y)| join(x, y)).collect::<Option<Vec<_>>>()?),
+        (Abs::Form(xs), Abs::Form(ys)) if xs.len() == ys.len() && xs.iter().zip(&ys).all(|(x, y)| x.len() == y.len()) => {
+            Abs::Form(xs.into_iter().zip(ys).map(|(x, y)| x.into_iter().zip(y).map(|(x, y)| join(x, y)).collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>()?)
+        }
         (Abs::Seq(x, c), Abs::Seq(y, d)) => {
             let text = match (c.text, d.text) {
                 (Some(s), Some(t)) => Some(s.join(t)),
@@ -119,6 +124,7 @@ pub(crate) fn strip_if(abs: &mut Abs, gone: &dyn Fn(LocalId) -> bool) {
             strip_if(e, gone);
         }
         Abs::Tuple(items) => items.iter_mut().for_each(|i| strip_if(i, gone)),
+        Abs::Form(forms) => forms.iter_mut().flatten().for_each(|i| strip_if(i, gone)),
         Abs::Seq(x, count) => {
             strip_if(x, gone);
             if let Some(t) = &mut count.text {
@@ -145,6 +151,7 @@ pub(crate) fn reroot(abs: &mut Abs, piece: LocalId, whole: Option<LocalId>) {
             reroot(e, piece, whole);
         }
         Abs::Tuple(items) => items.iter_mut().for_each(|i| reroot(i, piece, whole)),
+        Abs::Form(forms) => forms.iter_mut().flatten().for_each(|i| reroot(i, piece, whole)),
         Abs::Seq(x, count) => {
             reroot(x, piece, whole);
             if let Some(t) = &mut count.text {
@@ -177,6 +184,14 @@ mod tests {
         // 形状对不上：说不出合起来是什么。
         assert_eq!(join(Abs::Int(a), Abs::Plain), None);
         assert_eq!(join(Abs::Tuple(vec![Abs::Plain]), Abs::Tuple(vec![Abs::Plain, Abs::Plain])), None);
+        // 自己定义的类型：一种情况一种情况地合，成员一个一个地合；不是这种情况的那边没有值。
+        let int = |lo, hi| Abs::Int(Range { lo, hi });
+        let a = Abs::Form(vec![vec![int(1, 2), Abs::Nothing], vec![Abs::Nothing]]);
+        let b = Abs::Form(vec![vec![int(5, 6), Abs::Plain], vec![int(0, 0)]]);
+        assert_eq!(join(a.clone(), b), Some(Abs::Form(vec![vec![int(1, 6), Abs::Plain], vec![int(0, 0)]])));
+        assert_eq!(join(a.clone(), Abs::Form(vec![vec![int(1, 2)], vec![Abs::Nothing]])), None);
+        assert_eq!(join(a.clone(), Abs::Form(vec![vec![int(1, 2), Abs::Nothing]])), None);
+        assert_eq!(join(a, Abs::Tuple(vec![int(1, 2), Abs::Nothing])), None);
         // 两个数组：成员合起来，个数取能包住两边的范围。
         let arr = |text, lo, hi| Abs::Arr(Box::new(Abs::Str(text)), Range { lo, hi });
         assert_eq!(join(arr(line, 3, 3), arr(word, 0, 8)), Some(arr(Text { root: None, max: 100 }, 0, 8)));

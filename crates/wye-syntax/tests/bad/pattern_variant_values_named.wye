@@ -1,0 +1,6 @@
+// 期望 4:26 变体带的值没有名字
+enum Kind { Nil, Num(Int), Name(Str), Both(Str, Int) }
+check t() -> Finding total {
+    match k { Kind::Name { text: t } => {} _ => {} }
+    Finding::pass()
+}

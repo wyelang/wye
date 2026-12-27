@@ -1,0 +1,9 @@
+// 期望 3:40 最坏要 81,926 步
+enum Kind { Nil, Num(Int), Name(Str), Both(Str, Int) }
+check t() -> Finding sees procs budget steps 81925 total {
+    let o = Kind::Nil;
+    for p in host::procs() {
+        match o { Kind::Name(v) => { for w in v.split(p.name) { if w.is_empty() { } } } _ => {} }
+    }
+    Finding::pass()
+}

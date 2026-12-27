@@ -1,0 +1,8 @@
+// 期望 6:8 `==` 只能比 Int、Str、Bool，这里是 Pair
+struct Pair { left: Int, right: Int }
+check t() -> Finding budget steps 1000 total {
+    let p = Pair { left: 1, right: 2 };
+    let q = Pair { left: 1, right: 2 };
+    if p == q { }
+    Finding::pass()
+}

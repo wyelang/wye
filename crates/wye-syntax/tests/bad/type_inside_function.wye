@@ -1,0 +1,6 @@
+// 期望 3:5 类型只能定义在文件的最外层
+fn one() -> Int {
+    enum Kind { Left, Right }
+    1
+}
+check t() -> Finding total { Finding::pass() }

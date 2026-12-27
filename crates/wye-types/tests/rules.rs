@@ -493,3 +493,37 @@ fn a_receipt_is_accounted_for_exactly_once_on_every_path() {
     ok(&many(63));
     assert!(e(&many(64)).contains("放回执和结论的变量最多 64 个"));
 }
+
+/// 自己定义的类型：核心表示里是一张表，名字只留在表里；造值、取成员、模式都只说「第几个类型的第几种情况、第几个成员」。
+#[test]
+fn own_types_become_a_table_and_numbers() {
+    let text = "struct Token { kind: Kind, at: Int } enum Kind { Nil, Num(Int), Name(Str), Both(Str, Int) } check t() -> Finding total { let k = Kind::Both(\"a\", 2); let t = Token { kind: k, at: 7 }; let Token { at: pos, kind: inner } = t; if pos > t.at { } match inner { Kind::Num(n) => { if n > 0 { } } _ => {} } Finding::pass() }";
+    let program = check_source(text).unwrap();
+    assert!(program.uses_types() && program.version() == 9);
+    let core = print::program(&program).compact();
+    // 写的时候 Token 在前；表里被提到的排在前面（一个类型只能提到排在它前面的）。struct 就是只有一种情况的类型。
+    assert!(core.contains("(types (%0 Kind enum (Nil) (Num Int) (Name Str) (Both Str Int)) (%1 Token struct (Token %0 Int)))"), "{core}");
+    assert!(core.contains("(let $0 (make .3 %0 \"a\" 2))") && core.contains("(let $1 (make .0 %1 $0 7))"), "{core}");
+    // 模式里成员写的先后随便，出来的照定义里的先后；取成员说的是第几个。
+    let local = |name: &str| program.locals.iter().position(|l| l.name == name).unwrap();
+    assert!(core.contains(&format!("(let (.0 ${} ${}) $1)", local("inner"), local("pos"))), "{core}");
+    assert!(core.contains("(field .1 $1)") && core.contains("(arm (.1 $"), "{core}");
+    // 没有自己定义类型的程序照旧，和以前一个字节都不差。
+    assert!(!check_source(&source(PASS)).unwrap().uses_types());
+
+    // 表里的先后是“先用到的在前”，和写的先后没有关系。
+    let order = |body: &str| {
+        let p = check_source(&format!("struct Zed {{ v: Int }} struct Abe {{ v: Int }} check t() -> Finding total {{ {body} Finding::pass() }}")).unwrap();
+        p.types.iter().map(|d| d.name().to_string()).collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(order("let a = Abe { v: 1 }; let z = Zed { v: a.v }; if z.v > 0 { }"), "Abe Zed");
+    assert_eq!(order("let z = Zed { v: 1 }; let a = Abe { v: z.v }; if a.v > 0 { }"), "Zed Abe");
+
+    // 函数收得了、交得出；泛型函数照用到的类型出一份，名字里带着类型的名字。
+    let fns = "struct Pair { left: Int, right: Int } fn swap(p: Pair) -> Pair { Pair { left: p.right, right: p.left } } fn or<T>(found: Option<T>, fallback: T) -> T { match found { Some(x) => x, None => fallback } }";
+    let program = check_source(&with(fns, "let absent: Option<Pair> = None; if or(absent, swap(Pair { left: 1, right: 2 })).left > 1 { } Finding::pass()")).unwrap();
+    assert_eq!(program.funcs.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["swap", "or<Pair>"]);
+    // 两个类型成员一模一样，也不是同一个类型。
+    let twins = "struct Pair { left: Int, right: Int } struct Twin { left: Int, right: Int } fn sum(p: Pair) -> Int { p.left + p.right }";
+    assert_eq!(check_source(&with(twins, "if sum(Twin { left: 1, right: 2 }) > 0 { } Finding::pass()")).unwrap_err().msg, "`sum` 的参数 `p` 要的是 Pair，这里是 Twin");
+}

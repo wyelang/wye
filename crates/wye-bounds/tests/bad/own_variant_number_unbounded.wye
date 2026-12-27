@@ -1,0 +1,8 @@
+// 期望 6:36 这里可能算出超出 Int 范围的数
+enum Kind { Nil, Num(Int), Name(Str), Both(Str, Int) }
+check t() -> Finding reads "/etc/hosts" budget steps 100000, bytes 4K total {
+    let Ok(text) = fs::read("/etc/hosts", max: 4K) else { return Finding::skipped("x"); };
+    let k = match text.parse_int() { Some(n) => Kind::Num(n), None => Kind::Nil };
+    match k { Kind::Num(n) => { if n + 1 > 5 { } } _ => {} }
+    Finding::pass()
+}

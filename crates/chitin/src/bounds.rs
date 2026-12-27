@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, HashSet};
 use wye_core::ir::{BinOp, Block, Expr, ExprKind, FnContract, Function, Iter, LocalId, Need, Pat, Program, Proof, Rel, Stmt, UnOp, What};
 use wye_core::rules::{HELD, MAX_ARRAY};
 use wye_core::stdlib::{Field, Func, Variant};
-use wye_core::ty::Ty;
+use wye_core::ty::{Ty, TypeDef};
 use wye_core::walk;
 
 use crate::proof::{self, Form, Notes};
@@ -193,6 +193,8 @@ enum Val {
     Seq(Box<Val>, u64, Option<Text>),
     /// 数组：每个成员的样子；有几个成员。
     Arr(Box<Val>, Span),
+    /// 自己定义的类型：每种情况一项，里面是这种情况各个成员的样子（不是这种情况的，成员都是 `Void`）。
+    Form(Vec<Vec<Val>>),
 }
 
 const SHAPE: &str = "值的样子和类型对不上";
@@ -209,9 +211,22 @@ fn join(a: Val, b: Val) -> R<Val> {
         (Val::Arr(x, n), Val::Arr(y, m)) => Val::Arr(Box::new(join(*x, *y)?), n.hull(m)),
         (Val::Res(x, e), Val::Res(y, f)) => Val::Res(Box::new(join(*x, *y)?), Box::new(join(*e, *f)?)),
         (Val::Tup(xs), Val::Tup(ys)) if xs.len() == ys.len() => Val::Tup(xs.into_iter().zip(ys).map(|(x, y)| join(x, y)).collect::<R<_>>()?),
+        (Val::Form(xs), Val::Form(ys)) if xs.len() == ys.len() && xs.iter().zip(&ys).all(|(x, y)| x.len() == y.len()) => {
+            Val::Form(xs.into_iter().zip(ys).map(|(x, y)| x.into_iter().zip(y).map(|(x, y)| join(x, y)).collect::<R<_>>()).collect::<R<_>>()?)
+        }
         (Val::Seq(x, n, s), Val::Seq(y, m, t)) => Val::Seq(Box::new(join(*x, *y)?), n.max(m), s.zip(t).map(|(s, t)| text(s, t))),
         _ => return Err(SHAPE.into()),
     })
+}
+
+/// 造一个自己定义的类型的值：第 `k` 种情况，成员是 `vals`；别的情况里没有值。
+fn made(def: &TypeDef, k: u32, vals: Vec<Val>) -> R<Val> {
+    let mut forms: Vec<Vec<Val>> = def.variants().iter().map(|v| vec![Val::Void; v.fields.len()]).collect();
+    match forms.get_mut(k as usize) {
+        Some(form) if form.len() == vals.len() => *form = vals,
+        _ => return Err(SHAPE.into()),
+    }
+    Ok(Val::Form(forms))
 }
 
 /// `gone` 说“是”的变量出了作用域：值里不再提它们，只留下“最长多少”。
@@ -226,6 +241,7 @@ fn forget(v: &mut Val, gone: &dyn Fn(LocalId) -> bool) {
             forget(e, gone);
         }
         Val::Tup(items) => items.iter_mut().for_each(|i| forget(i, gone)),
+        Val::Form(forms) => forms.iter_mut().flatten().for_each(|i| forget(i, gone)),
         Val::Seq(x, _, t) => {
             forget(x, gone);
             t.iter_mut().for_each(cut);
@@ -244,6 +260,7 @@ fn each_text(v: &mut Val, f: &mut dyn FnMut(&mut Text)) {
             each_text(e, f);
         }
         Val::Tup(items) => items.iter_mut().for_each(|i| each_text(i, f)),
+        Val::Form(forms) => forms.iter_mut().flatten().for_each(|i| each_text(i, f)),
         Val::Seq(x, _, t) => {
             each_text(x, f);
             t.iter_mut().for_each(f);
@@ -267,6 +284,7 @@ fn adopt(v: &mut Val, piece: LocalId, whole: Option<LocalId>) {
             adopt(e, piece, whole);
         }
         Val::Tup(items) => items.iter_mut().for_each(|i| adopt(i, piece, whole)),
+        Val::Form(forms) => forms.iter_mut().flatten().for_each(|i| adopt(i, piece, whole)),
         Val::Seq(x, _, t) => {
             adopt(x, piece, whole);
             t.iter_mut().for_each(swap);
@@ -956,6 +974,7 @@ impl<'a> Run<'a> {
                 Val::Seq(Box::new(self.any(item)), max, text)
             }
             Ty::Array(item, max) => Val::Arr(Box::new(self.any(item)), Span(0, i64::from(*max))),
+            Ty::Def(d) => Val::Form(d.variants().iter().map(|v| v.fields.iter().map(|t| self.any(t)).collect()).collect()),
             Ty::Bool | Ty::Unit | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => Val::Any,
         }
     }
@@ -997,6 +1016,11 @@ impl<'a> Run<'a> {
             (Pat::Bind(id), v) => self.bind(*id, v.clone()),
             (Pat::Variant(_, subs) | Pat::Tuple(subs), Val::Void) => subs.iter().try_for_each(|s| self.pat(s, &Val::Void)),
             (Pat::Variant(Variant::Some, subs), Val::Opt(x)) | (Pat::Variant(Variant::Ok, subs), Val::Res(x, _)) | (Pat::Variant(Variant::Err, subs), Val::Res(_, x)) => subs.iter().try_for_each(|s| self.pat(s, x)),
+            // 自己定义的类型的第 k 种情况：各个成员对各自的那一个。
+            (Pat::Variant(Variant::Of(k), subs), Val::Form(forms)) => match forms.get(*k as usize) {
+                Some(items) if items.len() == subs.len() => subs.iter().zip(items).try_for_each(|(s, i)| self.pat(s, i)),
+                _ => Err(SHAPE.into()),
+            },
             (Pat::Variant(_, subs), _) if subs.is_empty() => Ok(()),
             (Pat::Tuple(subs), Val::Tup(items)) if subs.len() == items.len() => subs.iter().zip(items).try_for_each(|(s, i)| self.pat(s, i)),
             (Pat::Tuple(subs), Val::Any) if subs.is_empty() => Ok(()),
@@ -1437,6 +1461,39 @@ impl<'a> Run<'a> {
         Ok((vals, bill))
     }
 
+    /// 造一个变体的值。
+    #[inline(never)]
+    fn make(&mut self, v: Variant, args: &[Expr], ty: &Ty) -> R<(Val, Bill)> {
+        let (mut vals, bill) = self.all(args)?;
+        let mut one = || Box::new(vals.pop().unwrap_or(Val::Void));
+        let val = match (v, ty) {
+            (Variant::Some | Variant::None, _) => Val::Opt(one()),
+            (Variant::Ok, _) => Val::Res(one(), Box::new(Val::Void)),
+            (Variant::Err, _) => Val::Res(Box::new(Val::Void), one()),
+            (Variant::FsNotFound | Variant::FsDenied | Variant::FsTooBig | Variant::FsNotFile | Variant::FsOther, _) => Val::Any,
+            // 自己定义的类型：这一种情况的成员就是给的这几个，别的情况里没有值。
+            (Variant::Of(k), Ty::Def(def)) => made(def, k, vals)?,
+            (Variant::Of(_), _) => return Err(SHAPE.into()),
+        };
+        Ok((val, bill))
+    }
+
+    /// 取一个成员。
+    #[inline(never)]
+    fn field(&mut self, inner: &Expr, f: Field) -> R<(Val, Bill)> {
+        let (from, bill) = self.expr(inner)?;
+        let val = match (f, from) {
+            (Field::ListenerPort, _) => Val::Int(Span(0, MAX_PORT)),
+            (Field::ProcPid, _) => Val::Int(Span(0, MAX_PID)),
+            (Field::ListenerProcess | Field::ProcName, _) => Val::Str(Text { from: None, max: MAX_NAME }),
+            // 自己定义的 struct 的第几个成员：造它的时候放进去的是什么样，取出来就是什么样。
+            (Field::Part(_), Val::Void) => Val::Void,
+            (Field::Part(i), Val::Form(mut forms)) if forms.len() == 1 && (i as usize) < forms[0].len() => forms.swap_remove(0).swap_remove(i as usize),
+            (Field::Part(_), _) => return Err(SHAPE.into()),
+        };
+        Ok((val, bill))
+    }
+
     fn expr(&mut self, e: &Expr) -> R<(Val, Bill)> {
         // 这个式子上挂着的理由说的范围。加减乘算完以后，先和它取重叠，再看装不装得下。
         let said = if self.notes.on() && e.ty == Ty::Int { self.said(e)? } else { (None, None) };
@@ -1457,25 +1514,9 @@ impl<'a> Run<'a> {
             }
             ExprKind::Call(f, args) => self.call(*f, args)?,
             ExprKind::Invoke(k, args) => self.invoke(*k, args, e)?,
-            ExprKind::Make(v, args) => {
-                let (mut vals, bill) = self.all(args)?;
-                let mut one = || Box::new(vals.pop().unwrap_or(Val::Void));
-                let val = match v {
-                    Variant::Some | Variant::None => Val::Opt(one()),
-                    Variant::Ok => Val::Res(one(), Box::new(Val::Void)),
-                    Variant::Err => Val::Res(Box::new(Val::Void), one()),
-                    Variant::FsNotFound | Variant::FsDenied | Variant::FsTooBig | Variant::FsNotFile | Variant::FsOther => Val::Any,
-                };
-                (val, bill)
-            }
-            ExprKind::Field(inner, f) => {
-                let val = match f {
-                    Field::ListenerPort => Val::Int(Span(0, MAX_PORT)),
-                    Field::ProcPid => Val::Int(Span(0, MAX_PID)),
-                    Field::ListenerProcess | Field::ProcName => Val::Str(Text { from: None, max: MAX_NAME }),
-                };
-                (val, self.expr(inner)?.1)
-            }
+            // 这两样各是一个单独的函数：`expr` 一层套一层地走，它自己的栈帧越小越好。
+            ExprKind::Make(v, args) => self.make(*v, args, &e.ty)?,
+            ExprKind::Field(inner, f) => self.field(inner, *f)?,
             ExprKind::Unary(op, inner) => {
                 let (v, bill) = self.expr(inner)?;
                 let val = match op {
@@ -1683,8 +1724,15 @@ impl<'a> Run<'a> {
         if f.scans() && !matches!(f, Func::SeqNth | Func::SeqCollect) {
             bill.add(Self::scan(&texts));
         }
-        // 接收者（`Str` 的方法）那段文字。类型核对过，一定有；接收者不会有值时，当作空的。
-        let recv = texts.first().copied().unwrap_or(Text { from: None, max: 0 });
+        // 接收者（`Str` 的方法）那段文字：只看接收者自己，不是参数里的头一段文字。
+        // 接收者不会有值的时候（走不到的地方；已知是 `None` 的 `Option` 里面的那一段），当作空的。
+        let recv = match vals.first() {
+            Some(Val::Str(t)) => *t,
+            Some(Val::Void) | None => Text { from: None, max: 0 },
+            // 用得着接收者那段文字的方法，接收者却不是文字：不往下猜。
+            Some(_) if matches!(f, Func::StrLines | Func::StrSplit | Func::StrTrim | Func::StrStripPrefix | Func::StrSplitOnce | Func::StrSubstr) => return Err(SHAPE.into()),
+            Some(_) => Text { from: None, max: 0 },
+        };
         let opt = |v| Val::Opt(Box::new(v));
         let val = match f {
             Func::FsRead | Func::FsReadDir => {

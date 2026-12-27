@@ -1,0 +1,6 @@
+// 期望 4:29 这里不能用 `..`
+struct Pair { left: Int, right: Int }
+check t() -> Finding total {
+    let p = Pair { left: 1, .. };
+    Finding::pass()
+}

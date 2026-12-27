@@ -1,0 +1,3 @@
+// 期望 2:17 括号里没有写带的是什么类型的值
+enum Kind { Name(), Number }
+check t() -> Finding total { Finding::pass() }

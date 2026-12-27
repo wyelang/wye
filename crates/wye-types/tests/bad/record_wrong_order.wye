@@ -1,0 +1,7 @@
+// 期望 4:20 造 `Pair` 时成员要照定义里的先后写：这里该是 `left`，写的是 `right`
+struct Pair { left: Int, right: Int }
+check t() -> Finding budget steps 1000 total {
+    let p = Pair { right: 2, left: 1 };
+    if p.left > 0 { }
+    Finding::pass()
+}

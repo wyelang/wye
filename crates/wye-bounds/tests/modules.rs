@@ -59,9 +59,11 @@ fn the_module_examples_pass_all_four_layers_and_the_sample_policy() {
     assert_eq!(
         seen,
         [
+            "module group 1",
             "module login_defs 2 login_defs::field=1606693 login_defs::days=1607243",
             "module mount 1",
             "check password_warn_age 2 8274707 32768",
+            "check privileged_group_members 1 7418049 65536",
             "module text 3",
             "check tmp_mount_options 3 6690890 16384",
             "check weak_password_hash 2 7747291 32768"
@@ -72,6 +74,9 @@ fn the_module_examples_pass_all_four_layers_and_the_sample_policy() {
     assert_eq!(check_source(&flat, None).unwrap().2.steps(), 6_690_890);
     let flat = std::fs::read_to_string(dir().join("15_password_warn_age.wye")).unwrap();
     assert_eq!(check_source(&flat, None).unwrap().2.steps(), 8_274_707);
+    // 类型从模块里引入的也一样。
+    let flat = std::fs::read_to_string(dir().join("21_privileged_group_members.wye")).unwrap();
+    assert_eq!(check_source(&flat, None).unwrap().2.steps(), 7_418_049);
 }
 
 /// 带契约的函数单独核对出来的数：照契约里最坏的情况调用一次。步数是对着价目表手算的。

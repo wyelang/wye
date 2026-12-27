@@ -1,0 +1,74 @@
+// 旧格式做不了：要把一行拆成一条有名字的记录，再分几种情况看。
+// 检查 /etc/group：GID 是 0 的组、docker 组里不该有成员。
+// 进了 GID 0 的组，就能读写只给 root 组的文件；能用 docker 的人可以把整个磁盘挂进容器里，等于有 root。
+//
+// 这里的两个类型是程序自己定义的。`struct` 是几个有名字的成员摆在一起，`enum` 是几种情况里的一种、
+// 每种可以带着值。它们只是数据：不带方法，不能自己套自己，结论里照旧带不出它们。
+
+// /etc/group 的一行：组名:密码:GID:成员,成员,…
+struct Group {
+    name: Str,
+    gid: Int,
+    members: Str,
+}
+
+// 一行是什么：空行或注释；看不懂；一个组。
+enum Line {
+    Blank,
+    Broken,
+    Entry(Group),
+}
+
+fn parse(line: Str) -> Line {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with("#") {
+        return Line::Blank;
+    }
+    let Some((name, rest)) = line.split_once(":") else {
+        return Line::Broken;
+    };
+    // 第二段是组的密码，用不着。
+    let Some((_, rest)) = rest.split_once(":") else {
+        return Line::Broken;
+    };
+    // 最后一段可以没有（老的文件里有只写三段的）：当成没有成员。
+    let (gid, members) = match rest.split_once(":") {
+        Some((gid, members)) => (gid, members.trim()),
+        None => (rest, ""),
+    };
+    let Some(gid) = gid.trim().parse_int() else {
+        return Line::Broken;
+    };
+    Line::Entry(Group { name: name, gid: gid, members: members })
+}
+
+check privileged_group_members() -> Finding
+    reads  "/etc/group"
+    budget steps 7_500_000, bytes 64K
+    total
+{
+    let Ok(text) = fs::read("/etc/group", max: 64K) else {
+        return Finding::skipped("读不到 /etc/group");
+    };
+    for line in text.lines() {
+        // 三种情况都要写到：少写一种，类型检查不放行。
+        match parse(line) {
+            Line::Blank => {}
+            Line::Broken => {
+                return Finding::skipped("/etc/group 里有看不懂的行，没有查");
+            }
+            Line::Entry(group) => {
+                if group.members.is_empty() {
+                    continue;
+                }
+                if group.gid == 0 {
+                    return Finding::hit("GID 是 0 的组里有成员");
+                }
+                if group.name == "docker" {
+                    return Finding::hit("docker 组里有成员：能用 docker 的人等于有 root");
+                }
+            }
+        }
+    }
+    Finding::pass()
+}

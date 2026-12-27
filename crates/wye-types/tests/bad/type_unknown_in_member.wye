@@ -1,0 +1,6 @@
+// 期望 2:33 不认识的类型 `Token`
+struct Pair { left: Int, right: Token }
+check t() -> Finding budget steps 1000 total {
+    if 1 > 0 { }
+    Finding::pass()
+}

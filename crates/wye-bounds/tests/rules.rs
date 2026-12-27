@@ -1477,3 +1477,46 @@ fn an_action_costs_a_system_call() {
     // 动作不读内容：不用写 bytes。
     assert_eq!(check_source(&fix("budget steps 77 total", three), None).unwrap().2.budget_bytes(), None);
 }
+
+/// 自己定义的类型：造一个值 1 步加各个成员，取成员 1 步，模式每个节点 1 步——和元组、Option 一个价。
+/// 成员里的数带着自己的范围走；内存照成员加起来算。
+#[test]
+fn own_types_cost_what_tuples_cost_and_carry_their_ranges() {
+    let types = "enum Kind { Nil, Num(Int), Name(Str), Both(Str, Int) } struct Token { kind: Kind, at: Int }";
+    let measured = |contract: &str, body: &str| with_fns(types, contract, body).unwrap_or_else(|d| panic!("{body}\n{}", d.msg));
+    let steps = |body: &str| measured("", body).steps;
+    // 两个 let 各 5（语句、模式、造值、两个成员）；拆开的 let 5（语句、模式三个节点、变量）；if 6（语句、if、比较、变量、取成员、变量）；
+    // match：语句 1、match 1、变量 1、四支的模式 1 + 2 + 2 + 3、最贵的那一支 8（块、if、&&、调用、变量、比较、变量、数）；结论 1。
+    let body = "let k = Kind::Both(\"a\", 2); let t = Token { kind: k, at: 7 }; let Token { kind: inner, at: pos } = t; if pos > t.at { } match inner { Kind::Nil => {} Kind::Num(n) => { if n > 0 { } } Kind::Name(s) => { if s.is_empty() { } } Kind::Both(s, n) => { if s.is_empty() && n > 0 { } } }";
+    assert_eq!(steps(&format!("{body} {PASS}")), 5 + 5 + 5 + 6 + (3 + 8 + 8) + 1);
+
+    // 成员里的数带着范围：拿它当圈数，和直接写那个数只差“取成员、变量”换掉“数”的那 1 步。
+    let looped = |top: &str, at: u32| steps(&format!("let t = Token {{ kind: Kind::Nil, at: {at} }}; match t.kind {{ _ => {{}} }} for i in 0..{top} {{ if i > 5 {{ {HIT} }} }} {PASS}"));
+    for at in [3, 10] {
+        assert_eq!(looped("t.at", at) - looped(&at.to_string(), at), 1, "{at}");
+    }
+    assert!(looped("t.at", 10) > looped("t.at", 3));
+    // 变体带着的数也一样：从 match 里拿出来还是那个范围。
+    let inside = |n: u32, top: &str| steps(&format!("let t = Token {{ kind: Kind::Num({n}), at: 1 }}; if t.at > 0 {{ }} match t.kind {{ Kind::Num(n) => {{ for i in 0..{top} {{ if i > n {{ {HIT} }} }} }} _ => {{}} }} {PASS}"));
+    assert_eq!(inside(4, "n"), inside(4, "4"));
+    assert!(inside(9, "n") > inside(4, "n"));
+    // 函数交出来的值，成员的范围跟着这一次的参数走：比直接写 3 多出调用 1、参数 1、函数体 4（造值、造 Kind::Nil、变量、取成员换掉数以后再多 1）。
+    let made = format!("{types} fn at(n: Int) -> Token {{ Token {{ kind: Kind::Nil, at: n }} }}");
+    let called = |top: &str| with_fns(&made, "", &format!("match at(1).kind {{ _ => {{}} }} for i in 0..{top} {{ if i > 5 {{ {HIT} }} }} {PASS}")).unwrap_or_else(|d| panic!("{top}\n{}", d.msg)).steps;
+    assert_eq!(called("at(3).at") - called("3"), 1 + 1 + 3 + 1 - 1);
+
+    // 文件里读出来的数放进成员，还是没有范围；先限住再放进去就行。
+    let from_file = |guard: &str| with_fns(types, READS, &format!("{READ} {NUM} {guard} let t = Token {{ kind: Kind::Nil, at: n }}; match t.kind {{ _ => {{}} }} for i in 0..t.at {{ if i > 5 {{ {HIT} }} }} {PASS}"));
+    assert!(from_file("").unwrap_err().msg.contains("这个循环要转多少圈，算不出来"));
+    assert!(from_file("if n < 0 || n > 9 { return Finding::skipped(\"太大\"); }").is_ok());
+    // 成员不跟着 if 收窄（收窄的只有不可变的 Int 变量）：先拿到变量里。
+    let narrowed = |take: &str, top: &str| with_fns(types, READS, &format!("{READ} {NUM} let t = Token {{ kind: Kind::Nil, at: n }}; match t.kind {{ _ => {{}} }} {take} if {top} >= 0 && {top} < 10 {{ for i in 0..{top} {{ if i > 5 {{ {HIT} }} }} }} {PASS}"));
+    assert!(narrowed("", "t.at").unwrap_err().msg.contains("这个循环要转多少圈，算不出来"));
+    assert!(narrowed("let at = t.at;", "at").is_ok());
+
+    // 内存：各个成员加起来（不止一种情况的取最宽的那一种），再加 8——只有一种情况的 struct 也加。
+    // Kind：最宽的是 Both（文字 16、数 8），加 8 是 32；Token：32 + 8，再加 8 是 48。变量 2 × 48，写出来的数组 2 × 48。
+    assert_eq!(measured("", &format!("let a = [Token {{ kind: Kind::Nil, at: 1 }}, Token {{ kind: Kind::Num(2), at: 2 }}]; for t in a {{ match t.kind {{ _ => {{}} }} if t.at > 0 {{ }} }} {PASS}")).bytes, 96 + 96);
+    // 只有一个成员的类型一个套一个，账上每套一层多 8 字节：A 16，B 24，C 32；变量和写出来的数组各 1 × 32。
+    assert_eq!(with_fns("struct Aa { n: Int } struct Bb { a: Aa } struct Cc { b: Bb }", "", &format!("let xs = [Cc {{ b: Bb {{ a: Aa {{ n: 1 }} }} }}]; for c in xs {{ if c.b.a.n > 0 {{ }} }} {PASS}")).unwrap().bytes, 32 + 32);
+}

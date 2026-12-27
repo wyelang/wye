@@ -319,7 +319,8 @@ fn functions_sit_outside_the_check() {
     // 尖括号在别处还是比大小。
     assert_eq!(expr("a < b"), "(< a b)");
     // 别的定义还是没有。
-    assert!(e(&format!("struct A {{}} {check}")).msg.contains("现在还不支持 `struct`"));
+    assert!(e(&format!("trait A {{}} {check}")).msg.contains("现在还不支持 `trait`"));
+    assert!(e(&format!("impl A {{}} {check}")).msg.contains("Wye 的类型不带方法"));
 }
 
 #[test]
@@ -344,8 +345,8 @@ fn uses_come_first_and_a_module_holds_only_functions() {
     assert_eq!(module("fn g() -> Int { 1 } check c() -> Finding { x }").unwrap_err(), "模块里只能有函数，这里却是一项 check");
     assert_eq!(module("probe p(a: Str max 8) -> Int { 1 }").unwrap_err(), "模块里只能有函数，这里却是一个探针");
     assert_eq!(module("fn g() -> Int { 1 } use text::{f};").unwrap_err(), "use 要写在文件的最前面");
-    assert!(module("fn g() -> Int { 1 } }").unwrap_err().contains("模块里只能有 use 和 fn"));
-    assert!(module("struct A {} fn g() -> Int { 1 }").unwrap_err().contains("现在还不支持 `struct`"));
+    assert!(module("fn g() -> Int { 1 } }").unwrap_err().contains("模块里只能有 use、fn、struct 和 enum"));
+    assert!(module("const A: Int = 1; fn g() -> Int { 1 }").unwrap_err().contains("现在还不支持 `const`"));
 
     // 不知道是哪一种的时候：有 check 的是程序，只有函数的是模块。
     assert!(matches!(parse_any("m", "fn g() -> Int { 1 }"), Ok(Parsed::Module(m)) if m.name == "m" && m.funcs.len() == 1));
@@ -354,6 +355,97 @@ fn uses_come_first_and_a_module_holds_only_functions() {
     assert_eq!(parse_any("m", "use a::{f};").unwrap_err().msg, "文件里没有 check");
     // 要的是程序，给的却只有函数：照旧报错。
     assert_eq!(parse("fn g() -> Int { 1 }").unwrap_err().msg, "文件里只有函数，没有 check");
+}
+
+/// 自己定义的类型：写在最外层，和函数一样先后随便；造一个值、取成员、拆开，各是什么样。
+#[test]
+fn types_are_defined_at_the_top_and_built_and_taken_apart() {
+    let check = "check c() -> Finding { x }";
+    let show = |text: &str| dump::file(&parse(text).unwrap()).compact();
+    let e = |text: &str| parse(text).unwrap_err();
+    assert_eq!(
+        show(&format!("struct Token {{ kind: Int, text: Str, }} enum Lex {{ Word(Token), Pair(Int, Int), End }} {check}")),
+        "(file (struct Token (kind Int) (text Str)) (enum Lex (Word Token) (Pair Int Int) End) (check c (-> Finding) (block (value x))))"
+    );
+    // 写在 check 后面、夹在函数中间都行；印出来类型在前。
+    assert_eq!(
+        show(&format!("fn f() -> Int {{ 1 }} {check} enum Kind {{ A, B }} fn g() -> Int {{ 2 }}")),
+        "(file (enum Kind A B) (fn f (params) (-> Int) (block (value 1))) (fn g (params) (-> Int) (block (value 2))) (check c (-> Finding) (block (value x))))"
+    );
+    // 造一个 struct 的值；成员的值是任意的式子，可以再套一个。
+    assert_eq!(expr("Token { kind: 1 + 2, text: line.trim() }"), "(record Token (kind: (+ 1 2)) (text: (.trim line)))");
+    assert_eq!(expr("Pair { a: Token { kind: 1, text: t, }, b: (1, 2) }"), "(record Pair (a: (record Token (kind: 1) (text: t))) (b: (tuple 1 2)))");
+    // 变体照旧是“类型名::变体名”，带值的像调用。取成员是点。
+    assert_eq!(expr("Lex::Word(t)"), "(call Lex::Word t)");
+    assert_eq!(expr("Lex::End"), "Lex::End");
+    assert_eq!(expr("t.kind + next(s).text.len()"), "(+ (field t kind) (.len (field (call next s) text)))");
+    // 条件后面的花括号还是一段代码：只有“大写名字 { 名字: ”“大写名字 { 名字, ”才是在造值。
+    assert_eq!(expr("if x == None { y } else { z }"), "(if (== x None) (block (value y)) (block (value z)))");
+    assert_eq!(expr("if t == Token { kind: 1, text: s } { 1 } else { 2 }"), "(if (== t (record Token (kind: 1) (text: s))) (block (value 1)) (block (value 2)))");
+    assert_eq!(expr("match Lex::End { _ => 1 }"), "(match Lex::End (arm _ 1))");
+    // 模式：struct 是花括号里每个成员一个子模式；变体照旧。
+    assert_eq!(expr("match t { Token { kind: 1 | 2, text: name } => name, Token { kind: _, text: _ } => s }"), "(match t (arm (record Token (kind: (| 1 2)) (text: name)) name) (arm (record Token (kind: _) (text: _)) s))");
+    assert_eq!(expr("match l { Lex::Word(Token { kind: k, text: _ }) => k, Lex::Pair(a, _) => a, Lex::End => 0 }"), "(match l (arm (Lex::Word (record Token (kind: k) (text: _))) k) (arm (Lex::Pair a _) a) (arm Lex::End 0))");
+    let text = "struct Pt { a: Int } check c() -> Finding { let Pt { a: n } = p; x }";
+    assert!(show(text).contains("(let (record Pt (a: n)) p)"));
+
+    // 写错了的：每一种都说得出该怎么写。
+    for (src, said) in [
+        ("struct token { a: Int }", "类型的名字 `token` 要用大写字母开头"),
+        ("struct T { a: Int }", "类型的名字 `T` 只有一个字母"),
+        ("enum E { A }", "类型的名字 `E` 只有一个字母"),
+        ("struct Pair<T> { a: T }", "自己定义的类型不带类型参数"),
+        ("enum Maybe<T> { Yes(T), No }", "自己定义的类型不带类型参数"),
+        ("struct Pair(Int, Int);", "struct 的成员要有名字"),
+        ("struct Pair;", "`Pair` 后面少了花括号里的定义"),
+        ("struct Pair { }", "struct 里一个成员都没有"),
+        ("struct Pair { A: Int }", "成员的名字 `A` 要用小写字母开头"),
+        ("struct Pair { a Int }", "成员 `a` 后面少了 `: 类型`"),
+        ("struct Pair { a: int }", "类型名 `int` 要用大写字母开头"),
+        ("struct Pair { a: Int };", "类型的定义后面不写分号"),
+        ("struct Pair { a: Int b: Int }", "`,` 或者 `}`"),
+        ("enum Kind { }", "enum 里一种情况都没有"),
+        ("enum Kind { a, B }", "变体的名字 `a` 要用大写字母开头"),
+        ("enum Kind { A { x: Int }, B }", "变体带的值没有名字"),
+        ("enum Kind { A = 1, B }", "变体不能指定数值"),
+        ("enum Kind { A(), B }", "括号里没有写带的是什么类型的值"),
+        ("enum Kind { A, B };", "类型的定义后面不写分号"),
+        ("enum Kind { A B }", "`,` 或者 `}`"),
+        ("enum struct { A }", "`struct` 是保留字"),
+    ] {
+        assert!(e(&format!("{src} {check}")).msg.contains(said), "{src}: {}", e(&format!("{src} {check}")).msg);
+    }
+    // 只能写在最外层；没有 impl。
+    assert!(err("struct P { a: Int }").msg.contains("类型只能定义在文件的最外层"));
+    assert!(err("enum K { A }").msg.contains("类型只能定义在文件的最外层"));
+    assert!(e(&format!("fn f() -> Int {{ enum K {{ A }} 1 }} {check}")).msg.contains("类型只能定义在文件的最外层"));
+    // 造值和模式里没有简写、没有 `..`。
+    assert!(err("let t = Token { kind, text: s };").msg.contains("成员 `kind` 后面少了 `: 值`"));
+    assert!(err("let t = Token { kind: 1, ..old };").msg.contains("这里不能用 `..`"));
+    assert!(err("let Token { kind, text: s } = t;").msg.contains("成员 `kind` 后面少了 `: 模式`"));
+    assert!(err("let Token { kind: k, .. } = t;").msg.contains("模式里不能用 `..` 略过成员"));
+    assert!(err("let t = Token { kind: 1 text: s };").msg.contains("`,` 或者 `}`"));
+    // 只有类型、没有 check 的文件。
+    assert_eq!(e("struct Pair { a: Int }").msg, "文件里只有类型，没有 check");
+
+    // 模块里能放类型；引入的时候大写开头的是类型。只有类型的文件也是模块。
+    let module = |text: &str| parse_module("m", text).map(|m| dump::module(&m).compact()).map_err(|d| d.msg);
+    assert_eq!(module("use lex::{Token, next}; enum Kind { A, B } fn g(t: Token) -> Kind { Kind::A }").unwrap(), "(module m (use lex Token next) (enum Kind A B) (fn g (params (t Token)) (-> Kind) (block (value Kind::A))))");
+    assert_eq!(module("struct Pair { a: Int, b: Int }").unwrap(), "(module m (struct Pair (a Int) (b Int)))");
+    assert!(matches!(parse_any("m", "struct Pair { a: Int }"), Ok(Parsed::Module(m)) if m.types.len() == 1 && m.funcs.is_empty()));
+    assert!(e("use lex::{T}; check c() -> Finding { x }").msg.contains("引入不了 `T`"));
+    assert!(e("use lex::{Token as Word}; check c() -> Finding { x }").msg.contains("引入的类型不能改名"));
+}
+
+/// 嵌套有上限：造值、拆开，一层套一层也不会把栈用光。
+#[test]
+fn records_nest_only_so_deep() {
+    let deep = |n: usize| format!("let x = {}1{};", "Pair { a: ".repeat(n), " }".repeat(n));
+    assert!(err(&deep(100)).msg.contains("这里太深了"));
+    let deep = |n: usize| format!("let {}_{} = x;", "Pair { a: ".repeat(n), " }".repeat(n));
+    assert!(err(&deep(100)).msg.contains("这里太深了"));
+    let deep = |n: usize| format!("struct Pair {{ a: {}Int{} }} check c() -> Finding {{ x }}", "Option<".repeat(n), ">".repeat(n));
+    assert!(parse(&deep(100)).unwrap_err().msg.contains("这里太深了"));
 }
 
 #[test]

@@ -1,0 +1,9 @@
+// 期望 7:8 这里可能算出超出 Int 范围的数
+struct Pair { left: Int, right: Int }
+check t() -> Finding reads "/etc/hosts" budget steps 100000, bytes 4K total {
+    let Ok(text) = fs::read("/etc/hosts", max: 4K) else { return Finding::skipped("x"); };
+    let Some(n) = text.parse_int() else { return Finding::skipped("y"); };
+    let p = Pair { left: n, right: 2 };
+    if p.left + p.right > 5 { }
+    Finding::pass()
+}

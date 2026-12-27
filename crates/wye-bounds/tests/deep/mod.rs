@@ -1,11 +1,19 @@
-//! 嵌套到上限的程序，30 种写法。前端和几丁、解释器的栈测试共用。
+//! 嵌套到上限的程序，33 种写法。前端和几丁、解释器的栈测试共用。
 
 const PASS: &str = "Finding::pass()";
 
 /// 带函数的那一种里，每个函数里面套几层。
 const INSIDE: usize = 5;
 
+/// 一串自己定义的类型，一个套着前一个：`W0` 带一个数，`Wk` 带着 `W(k-1)`（`wrapped` 时中间再隔一层 `Option`）。
+/// 写在 check 的后面。
+fn chain_of_types(n: usize, wrapped: bool) -> String {
+    let inner = |k: usize| if wrapped { format!("Option<W{}>", k - 1) } else { format!("W{}", k - 1) };
+    (0..n).map(|k| format!(" enum W{k} {{ End, More({}) }}", if k == 0 { "Int".to_string() } else { inner(k) })).collect()
+}
+
 pub fn shape(name: &str, n: usize) -> String {
+    let mut types = String::new();
     let body = match name {
         // n 个函数一个调用一个，每个里面都套着几层：语法上不深，把调用展开以后却一直深到程序包的上限。
         // 预算那一层、几丁、解释器都要顺着调用一路走进去。函数写在 check 的后面。
@@ -81,15 +89,34 @@ pub fn shape(name: &str, n: usize) -> String {
             let (open, close) = ("match 1 { _ => { if true { for _ in 0..1 { { ".repeat(n), " } } } } }".repeat(n));
             return format!("fix t() -> Outcome tightens \"/etc/a\" budget steps 100_000 total {{ let Ok(Some(c)) = fs::tighten(\"/etc/a\") else {{ return Outcome::nothing(\"n\"); }}; {open}return Outcome::done(c, \"d\");{close} Outcome::reverted(c, \"r\") }}");
         }
+        // 自己定义的类型：造一个值、里面再造一个、取成员、拆开，一层套一层。语法上一直深到上限。
+        "own" => {
+            types = " enum Kind { Nil, Num(Int) } struct Pair { left: Int, right: Int }".to_string();
+            format!("let a = {}1{}; if a > 0 {{ }} {PASS}", "match Kind::Num(Pair { left: 0, right: ".repeat(n), " }.right) { Kind::Num(v) => v, Kind::Nil => 0 }".repeat(n))
+        }
+        // n 个类型一个套一个，中间都隔着一层 Option：值是一行包一层造出来的（语法上不深），再用一个模式一路拆到底。
+        // 顺着类型表往里走的递归（多宽、占多少、穷尽检查）都在这里量。
+        "defs" => {
+            types = chain_of_types(n, true);
+            let lets: String = (1..n).map(|k| format!("let a{k} = W{k}::More(Some(a{})); ", k - 1)).collect();
+            let open: String = (1..n).rev().map(|k| format!("W{k}::More(Some(")).collect();
+            format!("let a0 = W0::More(1); {lets}match a{} {{ {open}W0::More(_){} => {PASS}, _ => {PASS} }}", n - 1, "))".repeat(n - 1))
+        }
+        // 同样一串类型（不隔 Option），match 漏了情况：穷尽检查要顺着自己定义的类型一层层钻进去，再把漏掉的那个值拼出来。
+        "owngap" => {
+            types = chain_of_types(n, false);
+            let open: String = (0..n).rev().map(|k| format!("W{k}::More(")).collect();
+            format!("let a = {open}1{}; match a {{ {open}1{} => {PASS} }}", ")".repeat(n), ")".repeat(n))
+        }
         other => panic!("{other}"),
     };
     let grants = if name == "call" { "stats \"/etc/shadow\" " } else { "" };
     // 用了数组的要写内存预算。
     let bytes = if matches!(name, "index" | "array") { ", bytes 2K" } else { "" };
-    format!("check t() -> Finding {grants}budget steps 100_000{bytes} total {{ {body} }}")
+    format!("check t() -> Finding {grants}budget steps 100_000{bytes} total {{ {body} }}{types}")
 }
 
-pub const SHAPES: [&str; 30] = ["fix", "receipt", "counter", "byte", "index", "array", "rel", "fn", "generic", "contract", "lets", "paren", "block", "not", "chain", "sum", "type", "some", "gap", "tuple", "if", "ifelse", "match", "for", "letelse", "mixed", "call", "lines", "cond", "narrow"];
+pub const SHAPES: [&str; 33] = ["own", "defs", "owngap", "fix", "receipt", "counter", "byte", "index", "array", "rel", "fn", "generic", "contract", "lets", "paren", "block", "not", "chain", "sum", "type", "some", "gap", "tuple", "if", "ifelse", "match", "for", "letelse", "mixed", "call", "lines", "cond", "narrow"];
 
 /// 这种形状最深能写到几层（再深就被“太深了”拒掉）。
 pub fn deepest(name: &str) -> usize {
@@ -97,6 +124,16 @@ pub fn deepest(name: &str) -> usize {
     if name == "lets" {
         assert!(wye_types::check_source(&shape(name, wye_core::ty::MAX_TY_DEPTH)).unwrap_err().msg.contains("类型太大了"));
         return wye_core::ty::MAX_TY_DEPTH - 1;
+    }
+    // 这两种是被“最多定义几个类型”拦住的；隔着 Option 的那一种还可能先碰到模式的嵌套上限，能写几个算几个。
+    if name == "defs" || name == "owngap" {
+        let most = wye_core::ty::MAX_TYPES;
+        let why = wye_types::check_source(&shape(name, most + 1)).unwrap_err().msg;
+        assert!(why.contains("最多定义") || (name == "defs" && why.contains("太深")), "{name}: {why}");
+        let fits = |n: usize| !matches!(wye_types::check_source(&shape(name, n)), Err(d) if d.msg.contains("太深") || d.msg.contains("太大"));
+        let deepest = (1..=most).rev().find(|&n| fits(n)).unwrap();
+        assert!(deepest >= 24, "{name}: 只能写 {deepest} 个");
+        return deepest;
     }
     // 这一种是被“展开以后套得太深”拦住的：最多能写几个函数。
     if name == "fn" || name == "contract" || name == "generic" {

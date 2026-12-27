@@ -1,0 +1,6 @@
+// 期望 4:20 成员 `left` 后面少了 `: 模式`
+struct Pair { left: Int, right: Int }
+check t() -> Finding total {
+    let Pair { left, right: _ } = p;
+    Finding::pass()
+}

@@ -21,8 +21,8 @@
 //! 参数和放结果的地方都在帧里，照 System V 的约定把两个地址交过去；回来以后，它交出来的值照契约一样一样看过才用。
 
 use wye_core::ir::{BinOp, Block, Expr, ExprKind, FnContract, Function, Iter, LocalId, Outside, Pat, Program, Stmt, UnOp};
-use wye_core::stdlib::{Func, Variant};
-use wye_core::ty::Ty;
+use wye_core::stdlib::{Field, Func, Variant};
+use wye_core::ty::{Ty, TypeDef};
 
 use crate::asm::{at, at2, Alu, Asm, Cc, Label, Mem, Reg, Reg::*};
 use crate::rt::{Rt, PIECE, WALK};
@@ -61,8 +61,26 @@ pub fn words(ty: &Ty) -> R<u64> {
         Ty::Tuple(items) => items.iter().try_fold(0u64, |sum, t| sum.checked_add(words(t)?).ok_or_else(big))?,
         Ty::Array(t, max) => words(t)?.checked_mul(u64::from(*max)).and_then(|n| n.checked_add(1)).ok_or_else(big)?,
         Ty::Seq(t) if **t == Ty::Str => SEQ,
+        // 自己定义的类型：只有一种情况的（struct）是成员一个挨一个；不止一种情况的，前面多一个字的标记（是第几种），
+        // 后面留出各种情况里最宽的那一个。
+        Ty::Def(def) => {
+            let mut widest = 0u64;
+            for k in 0..def.variants().len() {
+                let (_, fields) = laid(def, k as u32)?;
+                widest = widest.max(fields.iter().try_fold(0u64, |sum, t| sum.checked_add(words(t)?).ok_or_else(big))?);
+            }
+            widest.checked_add(u64::from(def.variants().len() > 1)).ok_or_else(big)?
+        }
         other => return Err(format!("直接出机器码的后端里没有 {other} 这种值")),
     })
+}
+
+/// 自己定义的类型的第 `k` 种情况怎么摆：成员从第几个字开始（有标记就是 1，没有是 0），各是什么类型。
+pub fn laid(def: &TypeDef, k: u32) -> R<(u64, &[Ty])> {
+    match def.variants().get(k as usize) {
+        Some(v) => Ok((u64::from(def.variants().len() > 1), &v.fields)),
+        None => odd(),
+    }
 }
 
 /// 帧里的一格：从第几个字节开始，有几个字。
@@ -565,6 +583,21 @@ impl Cx<'_> {
                     _ => return odd(),
                 }
             }
+            (Pat::Variant(Variant::Of(k), subs), Ty::Def(def)) => {
+                let (mut skip, fields) = laid(def, *k)?;
+                if subs.len() != fields.len() {
+                    return odd();
+                }
+                if skip == 1 {
+                    self.a.alui_m(Alu::Cmp, from.word(0)?, *k as i32);
+                    self.a.jcc(Cc::Ne, miss);
+                }
+                for (sub, t) in subs.iter().zip(fields) {
+                    let width = words(t)?;
+                    self.pat(sub, t, from.part(skip, width)?, miss)?;
+                    skip += width;
+                }
+            }
             (Pat::Tuple(subs), Ty::Unit) if subs.is_empty() => {}
             (Pat::Tuple(subs), Ty::Tuple(tys)) if subs.len() == tys.len() => {
                 let mut skip = 0;
@@ -617,6 +650,22 @@ impl Cx<'_> {
             }
             ExprKind::Call(f, args) => self.call(*f, args, &e.ty, to)?,
             ExprKind::Invoke(k, args) => self.invoke(*k as usize, args, to)?,
+            ExprKind::Make(Variant::Of(k), args) => {
+                let Ty::Def(def) = &e.ty else { return odd() };
+                let (mut skip, fields) = laid(def, *k)?;
+                if args.len() != fields.len() {
+                    return odd();
+                }
+                let tagged = skip == 1;
+                for (x, t) in args.iter().zip(fields) {
+                    let part = words(t)?;
+                    self.value(x, to.part(skip, part)?)?;
+                    skip += part;
+                }
+                if tagged {
+                    self.a.storei(to.word(0)?, *k as i32);
+                }
+            }
             ExprKind::Make(v, args) => {
                 let (tag, inner) = match (v, &e.ty) {
                     (Variant::None, Ty::Option(_)) => (0, None),
@@ -631,6 +680,28 @@ impl Cx<'_> {
                     _ => return odd(),
                 }
                 self.a.storei(to.word(0)?, tag);
+            }
+            // 取 struct 的一个成员：它在那一格里的哪一段是定好的，抄出来。
+            ExprKind::Field(inner, Field::Part(i)) => {
+                let Ty::Def(def) = &inner.ty else { return odd() };
+                let (mut skip, fields) = laid(def, 0)?;
+                if skip != 0 || *i as usize >= fields.len() {
+                    return odd();
+                }
+                for t in &fields[..*i as usize] {
+                    skip += words(t)?;
+                }
+                let mark = self.top;
+                let from = match &inner.kind {
+                    ExprKind::Local(id) => self.local(*id)?,
+                    _ => {
+                        let got = self.temp(words(&inner.ty)?)?;
+                        self.value(inner, got)?;
+                        got
+                    }
+                };
+                self.copy(from.part(skip, width)?, to, width)?;
+                self.top = mark;
             }
             ExprKind::Field(inner, _) => return Err(format!("直接出机器码的后端里没有 {} 这种值", inner.ty)),
             ExprKind::Array(items) => {

@@ -1,0 +1,6 @@
+// 期望 2:6 `Only` 只有一种情况，又不带值
+enum Only { One }
+check t() -> Finding budget steps 1000 total {
+    if 1 > 0 { }
+    Finding::pass()
+}

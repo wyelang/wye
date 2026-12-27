@@ -2,8 +2,8 @@
 
 use chitin::Admitted;
 use wye_core::ir::{BinOp, Block, Expr, ExprKind, Iter, LocalId, Pat, Program, Stmt, UnOp};
-use wye_core::stdlib::{Func, Variant};
-use wye_core::ty::Ty;
+use wye_core::stdlib::{Field, Func, Variant};
+use wye_core::ty::{Ty, TypeDef, VariantDef};
 
 type R<T> = Result<T, String>;
 
@@ -31,10 +31,73 @@ fn comment(text: &str) -> String {
     text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
 
-/// 这个探针在生成的文件里占了哪些函数名：它自己的，加上它定义的各个函数的。公理不占：它们在别处。
+/// 这个探针在生成的文件里占了哪些名字：它自己的，它定义的各个函数的，和它定义的各个类型的。公理不占：它们在别处。
 pub fn names(p: &Program) -> Vec<String> {
     let e = Emit { p, axioms: "" };
-    std::iter::once(p.name.clone()).chain((0..).zip(&p.funcs).filter(|(_, f)| f.outside.is_none()).map(|(k, _)| e.helper(k))).collect()
+    std::iter::once(p.name.clone()).chain((0..).zip(&p.funcs).filter(|(_, f)| f.outside.is_none()).map(|(k, _)| e.helper(k))).chain(p.types.iter().map(|def| type_name(&p.name, def))).collect()
+}
+
+/// 探针自己定义的类型在 Rust 里叫什么：“探针名__类型名”，从模块引入的是“探针名__模块名__类型名”。
+/// 名字写不成 Rust 的（程序包里读出来的没有名字），叫“探针名__T编号”。
+fn type_name(probe: &str, def: &TypeDef) -> String {
+    if def.name().split("::").all(plain) {
+        format!("{probe}__{}", def.name().replace("::", "__"))
+    } else {
+        format!("{probe}__T{}", def.id())
+    }
+}
+
+/// struct 的各个成员在 Rust 里叫什么：照源程序里的名字。有哪个名字写不成 Rust 的，就全都叫 `f0`、`f1`……
+fn members(v: &VariantDef) -> Vec<String> {
+    let fine = |name: &String| plain(name) && !name.starts_with(|c: char| c.is_ascii_digit()) && !matches!(name.as_str(), "self" | "super" | "crate" | "Self" | "_");
+    if v.names.len() == v.fields.len() && v.names.iter().all(fine) {
+        v.names.iter().map(|name| if KEYWORDS.contains(&name.as_str()) { format!("r#{name}") } else { name.clone() }).collect()
+    } else {
+        (0..v.fields.len()).map(|i| format!("f{i}")).collect()
+    }
+}
+
+/// enum 的各种情况在 Rust 里叫什么：照源程序里的名字。有哪个名字写不成 Rust 的，就全都叫 `V0`、`V1`……
+fn cases(def: &TypeDef) -> Vec<String> {
+    let fine = |name: &str| plain(name) && name.starts_with(|c: char| c.is_ascii_uppercase()) && name != "Self";
+    if def.variants().iter().all(|v| fine(&v.name)) {
+        def.variants().iter().map(|v| v.name.clone()).collect()
+    } else {
+        (0..def.variants().len()).map(|k| format!("V{k}")).collect()
+    }
+}
+
+/// 是不是写成 Rust 的 struct：源程序里写成 struct 的。别的（enum，哪怕只有一种情况）写成 Rust 的 enum。
+fn is_struct(def: &TypeDef) -> bool {
+    def.record() && def.only().is_some()
+}
+
+/// 探针自己定义的类型，各写成一个公开的 Rust 类型：探针的结果里可能有它们。
+/// 成员都是数据（数字、布尔、借来的文字，和由它们拼成的），所以都能照抄（`Copy`）。
+fn types(p: &Program) -> R<String> {
+    let mut out = String::new();
+    for def in &p.types {
+        let name = type_name(&p.name, def);
+        let life = if Ty::Def(def.clone()).has_text() { "<'a>" } else { "" };
+        out += &format!("\n/// 探针 {} 自己定义的类型 {}。\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\n", comment(&p.name), comment(def.name()));
+        match def.only().filter(|_| is_struct(def)) {
+            Some(v) => {
+                out += &format!("pub struct {name}{life} {{\n");
+                for (member, field) in members(v).iter().zip(&v.fields) {
+                    out += &format!("    pub {member}: {},\n", ty(field, &p.name)?);
+                }
+            }
+            None => {
+                out += &format!("pub enum {name}{life} {{\n");
+                for (case, v) in cases(def).iter().zip(def.variants()) {
+                    let fields = v.fields.iter().map(|f| ty(f, &p.name)).collect::<R<Vec<_>>>()?;
+                    out += &if fields.is_empty() { format!("    {case},\n") } else { format!("    {case}({}),\n", fields.join(", ")) };
+                }
+            }
+        }
+        out += "}\n";
+    }
+    Ok(out)
 }
 
 /// 这个探针用到的公理，在 Rust 里各该是什么样的函数：`pub fn in_net(addr: &str, net: &str) -> bool`。
@@ -53,13 +116,13 @@ pub fn axioms(p: &Program) -> R<Vec<String>> {
             let local = starts.get(k).and_then(|s| p.locals.get((s + i) as usize)).ok_or("公理的参数不在变量表里")?;
             let name = if plain(&local.name) && !KEYWORDS.contains(&local.name.as_str()) { local.name.clone() } else { format!("p{i}") };
             takes_text |= local.ty.has_text();
-            let written = ty(&local.ty)?;
+            let written = ty(&local.ty, &p.name)?;
             params.push(format!("{name}: {}", if hands_text { written } else { written.replace("&'a str", "&str") }));
         }
         let (generics, ret) = match (hands_text, takes_text) {
-            (true, true) => ("<'a>", ty(&f.ret)?),
-            (true, false) => ("", ty(&f.ret)?.replace("&'a str", "&'static str")),
-            (false, _) => ("", ty(&f.ret)?),
+            (true, true) => ("<'a>", ty(&f.ret, &p.name)?),
+            (true, false) => ("", ty(&f.ret, &p.name)?.replace("&'a str", "&'static str")),
+            (false, _) => ("", ty(&f.ret, &p.name)?),
         };
         out.push(format!("pub fn {}{generics}({}) -> {ret}", function(&f.name)?, params.join(", ")));
     }
@@ -99,7 +162,7 @@ fn within(t: &Ty, value: &str, max: u64, depth: usize) -> Option<String> {
 pub fn probe(file: &str, admitted: &Admitted, axioms: &str) -> R<String> {
     let p = admitted.program();
     let e = Emit { p, axioms };
-    let (name, ret) = (function(&p.name)?, ty(&p.ret)?);
+    let (name, ret) = (function(&p.name)?, ty(&p.ret, &p.name)?);
     let params: Vec<String> = (0..).take(p.params.len()).map(|i| format!("{}: &'a str", e.var(i))).collect();
     let mut out = format!("/// 来自 {}。最坏 {} 步（契约给了 {}）。\n", comment(file), admitted.steps(), p.contract.steps.map_or(0, |l| l.value));
     // 用了公理的探针：写明信了什么。它们的步数是照程序里写的数记的，结果每次都照契约再看一眼。
@@ -121,14 +184,17 @@ pub fn probe(file: &str, admitted: &Admitted, axioms: &str) -> R<String> {
         let mut params = Vec::new();
         for id in start..start.saturating_add(f.params) {
             let local = p.locals.get(id as usize).ok_or("函数的参数不在变量表里")?;
-            params.push(format!("{}: {}", e.var(id), ty(&local.ty)?));
+            params.push(format!("{}: {}", e.var(id), ty(&local.ty, &p.name)?));
         }
-        out += &format!("\nfn {}<'a>({}) -> Result<{}, Refused> {{\n    Ok({})\n}}\n", e.helper(k), params.join(", "), ty(&f.ret)?, e.block(&f.body, 1)?);
+        out += &format!("\nfn {}<'a>({}) -> Result<{}, Refused> {{\n    Ok({})\n}}\n", e.helper(k), params.join(", "), ty(&f.ret, &p.name)?, e.block(&f.body, 1)?);
     }
+    out += &types(p)?;
     Ok(out)
 }
 
-fn ty(t: &Ty) -> R<String> {
+/// `probe` 是探针的名字：自己定义的类型，名字前面带着它。
+fn ty(t: &Ty, probe: &str) -> R<String> {
+    let ty = |t: &Ty| ty(t, probe);
     Ok(match t {
         Ty::Int => "i64".into(),
         Ty::Bool => "bool".into(),
@@ -136,8 +202,9 @@ fn ty(t: &Ty) -> R<String> {
         Ty::Unit => "()".into(),
         Ty::Option(t) => format!("Option<{}>", ty(t)?),
         Ty::Result(t, e) => format!("Result<{}, {}>", ty(t)?, ty(e)?),
-        Ty::Tuple(items) => format!("({})", items.iter().map(ty).collect::<R<Vec<_>>>()?.join(", ")),
+        Ty::Tuple(items) => format!("({})", items.iter().map(&ty).collect::<R<Vec<_>>>()?.join(", ")),
         Ty::Array(item, _) => format!("Vec<{}>", ty(item)?),
+        Ty::Def(def) => format!("{}{}", type_name(probe, def), if t.has_text() { "<'a>" } else { "" }),
         // 探针里的一串值只可能是从文字里切出来的。
         Ty::Seq(item) if **item == Ty::Str => "rt::Pieces<'a>".into(),
         Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Seq(_) | Ty::Param(_) => return Err(format!("生成的 Rust 里没有 {t} 这种值")),
@@ -158,6 +225,22 @@ struct Emit<'a> {
 }
 
 impl Emit<'_> {
+    fn ty(&self, t: &Ty) -> R<String> {
+        ty(t, &self.p.name)
+    }
+
+    /// 自己定义的类型的一个值，或者对着它的一个模式（两样在 Rust 里写出来一样）：`parts` 是各个成员。
+    fn shaped(&self, def: &TypeDef, k: u32, parts: &[String]) -> R<String> {
+        let v = def.variants().get(k as usize).filter(|v| v.fields.len() == parts.len()).ok_or("自己定义的类型里没有这种情况")?;
+        let name = type_name(&self.p.name, def);
+        if is_struct(def) {
+            let fields: Vec<String> = members(v).iter().zip(parts).map(|(member, part)| format!("{member}: {part}")).collect();
+            return Ok(format!("{name} {{ {} }}", fields.join(", ")));
+        }
+        let case = cases(def).swap_remove(k as usize);
+        Ok(if parts.is_empty() { format!("{name}::{case}") } else { format!("{name}::{case}({})", parts.join(", ")) })
+    }
+
     /// 变量名后面都带着编号：不会重名，也不会撞上 Rust 的保留字。
     fn var(&self, id: LocalId) -> String {
         match self.p.locals.get(id as usize) {
@@ -218,8 +301,12 @@ impl Emit<'_> {
         Ok(out)
     }
 
-    fn pat(&self, p: &Pat) -> R<String> {
-        let all = |subs: &[Pat], sep: &str| Ok::<_, String>(subs.iter().map(|s| self.pat(s)).collect::<R<Vec<_>>>()?.join(sep));
+    /// `ty` 是这个模式对着的值的类型：自己定义的类型，模式里写的是第几种情况，叫什么要看定义。
+    fn pat(&self, p: &Pat, ty: &Ty) -> R<String> {
+        let each = |subs: &[Pat], tys: &[Ty]| match subs.len() == tys.len() {
+            true => subs.iter().zip(tys).map(|(s, t)| self.pat(s, t)).collect::<R<Vec<_>>>(),
+            false => Err("模式的成员个数和类型对不上".to_string()),
+        };
         Ok(match p {
             Pat::Wild => "_".into(),
             Pat::Bind(id) => match self.p.locals.get(*id as usize) {
@@ -229,10 +316,17 @@ impl Emit<'_> {
             Pat::Int(n) => int(*n),
             Pat::Str(s) => format!("{s:?}"),
             Pat::Bool(b) => b.to_string(),
+            Pat::Variant(Variant::Of(k), subs) => match ty {
+                Ty::Def(def) => self.shaped(def, *k, &each(subs, &Variant::Of(*k).fields(ty).unwrap_or_default())?)?,
+                other => return Err(format!("模式对着的 {other} 不是自己定义的类型")),
+            },
             Pat::Variant(v, subs) if subs.is_empty() => variant(*v)?.into(),
-            Pat::Variant(v, subs) => format!("{}({})", variant(*v)?, all(subs, ", ")?),
-            Pat::Tuple(subs) => format!("({})", all(subs, ", ")?),
-            Pat::Or(subs) => format!("({})", all(subs, " | ")?),
+            Pat::Variant(v, subs) => format!("{}({})", variant(*v)?, each(subs, &v.fields(ty).ok_or("模式和类型对不上")?)?.join(", ")),
+            Pat::Tuple(subs) => match ty {
+                Ty::Tuple(items) => format!("({})", each(subs, items)?.join(", ")),
+                _ => format!("({})", each(subs, &[])?.join(", ")),
+            },
+            Pat::Or(subs) => format!("({})", subs.iter().map(|s| self.pat(s, ty)).collect::<R<Vec<_>>>()?.join(" | ")),
         })
     }
 
@@ -252,8 +346,8 @@ impl Emit<'_> {
         Ok(match s {
             Stmt::Let { pat, init, else_ } => {
                 // 写明类型：`None` 这种值自己看不出类型。
-                let note = if init.ty == Ty::Never { String::new() } else { format!(": {}", ty(&init.ty)?) };
-                let head = format!("let {}{note} = {}", self.pat(pat)?, self.expr(init, depth)?);
+                let note = if init.ty == Ty::Never { String::new() } else { format!(": {}", self.ty(&init.ty)?) };
+                let head = format!("let {}{note} = {}", self.pat(pat, &init.ty)?, self.expr(init, depth)?);
                 match else_ {
                     Some(b) => format!("{head} else {}", self.block(b, depth)?),
                     None => head,
@@ -262,11 +356,14 @@ impl Emit<'_> {
             Stmt::Assign { local, value } => format!("{} = {}", self.var(*local), self.expr(value, depth)?),
             Stmt::Expr(e) => self.expr(e, depth)?,
             Stmt::For { pat, iter, body, .. } => {
-                let iter = match iter {
-                    Iter::Range(lo, hi) => format!("{}..{}", self.expr(lo, depth)?, self.expr(hi, depth)?),
-                    Iter::Each(e) => self.expr(e, depth)?,
+                let (iter, item) = match iter {
+                    Iter::Range(lo, hi) => (format!("{}..{}", self.expr(lo, depth)?, self.expr(hi, depth)?), &Ty::Int),
+                    Iter::Each(e) => match &e.ty {
+                        Ty::Seq(item) | Ty::Array(item, _) => (self.expr(e, depth)?, &**item),
+                        other => return Err(format!("生成的 Rust 里不能遍历 {other}")),
+                    },
                 };
-                format!("for {} in {iter} {}", self.pat(pat)?, self.block(body, depth)?)
+                format!("for {} in {iter} {}", self.pat(pat, item)?, self.block(body, depth)?)
             }
         })
     }
@@ -297,15 +394,32 @@ impl Emit<'_> {
                 Some(f) if f.outside.is_some() => self.outside(*k, f, &args.iter().map(sub).collect::<R<Vec<_>>>()?)?,
                 _ => format!("{}({})?", self.helper(*k), all(args)?),
             },
+            // 自己定义的类型。struct 的值外面套一层括号：Rust 在 if、match 后面不许直接写花括号的值。
+            ExprKind::Make(Variant::Of(k), args) => match &e.ty {
+                Ty::Def(def) => format!("({})", self.shaped(def, *k, &args.iter().map(sub).collect::<R<Vec<_>>>()?)?),
+                other => return Err(format!("生成的 Rust 里没有 {other} 这种值")),
+            },
             ExprKind::Make(v, args) => {
                 let types = match &e.ty {
-                    Ty::Option(t) => ty(t)?,
-                    Ty::Result(t, e) => format!("{}, {}", ty(t)?, ty(e)?),
+                    Ty::Option(t) => self.ty(t)?,
+                    Ty::Result(t, e) => format!("{}, {}", self.ty(t)?, self.ty(e)?),
                     other => return Err(format!("生成的 Rust 里没有 {other} 这种值")),
                 };
                 let args = if args.is_empty() { String::new() } else { format!("({})", all(args)?) };
                 format!("{}::<{types}>{args}", variant(*v)?)
             }
+            // struct 的成员照名字取。只有一种情况的 enum（源程序里写不出这样取，程序包里可以有）拆开来取。
+            ExprKind::Field(inner, Field::Part(i)) => match &inner.ty {
+                Ty::Def(def) => match def.only().filter(|v| (*i as usize) < v.fields.len()) {
+                    Some(v) if is_struct(def) => format!("{}.{}", sub(inner)?, members(v).swap_remove(*i as usize)),
+                    Some(v) => {
+                        let parts: Vec<String> = (0..v.fields.len()).map(|j| if j == *i as usize { "part".to_string() } else { "_".to_string() }).collect();
+                        format!("(match {{ {} }} {{ {} => part }})", sub(inner)?, self.shaped(def, 0, &parts)?)
+                    }
+                    None => return Err(format!("{} 的成员不能这样取", inner.ty)),
+                },
+                other => return Err(format!("生成的 Rust 里没有 {other} 这种值")),
+            },
             ExprKind::Field(inner, _) => return Err(format!("生成的 Rust 里没有 {} 这种值", inner.ty)),
             ExprKind::Unary(UnOp::Not, x) => format!("(!{})", sub(x)?),
             ExprKind::Unary(UnOp::Neg, x) => format!("rt::neg({})?", sub(x)?),
@@ -335,7 +449,7 @@ impl Emit<'_> {
                 let mut out = format!("(match {{ {} }} {{\n", sub(subject)?);
                 for arm in arms {
                     let guard = arm.guard.as_ref().map(|g| self.expr(g, depth + 1).map(|g| format!(" if {g}"))).transpose()?.unwrap_or_default();
-                    out += &format!("{pad}{}{guard} => {},\n", self.pat(&arm.pat)?, self.expr(&arm.body, depth + 1)?);
+                    out += &format!("{pad}{}{guard} => {},\n", self.pat(&arm.pat, &subject.ty)?, self.expr(&arm.body, depth + 1)?);
                 }
                 out + &"    ".repeat(depth) + "})"
             }
@@ -349,7 +463,7 @@ impl Emit<'_> {
 fn variant(v: Variant) -> R<&'static str> {
     match v {
         Variant::Some | Variant::None | Variant::Ok | Variant::Err => Ok(v.name()),
-        Variant::FsNotFound | Variant::FsDenied | Variant::FsTooBig | Variant::FsNotFile | Variant::FsOther => Err(format!("生成的 Rust 里没有 {}", v.name())),
+        Variant::FsNotFound | Variant::FsDenied | Variant::FsTooBig | Variant::FsNotFile | Variant::FsOther | Variant::Of(_) => Err(format!("生成的 Rust 里没有 {}", v.name())),
     }
 }
 

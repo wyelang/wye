@@ -1,0 +1,7 @@
+// 期望 5:13 除数可能是 0
+struct Pair { left: Int, right: Int }
+check t() -> Finding budget steps 1000 total {
+    let p = Pair { left: 6, right: 0 };
+    if 10 / p.right > p.left { }
+    Finding::pass()
+}

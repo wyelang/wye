@@ -1,0 +1,7 @@
+// 期望 4:13 `Kind::Nil` 不带值，后面不用括号
+enum Kind { Nil, Num(Int), Name(Str), Both(Str, Int) }
+check t() -> Finding budget steps 1000 total {
+    let k = Kind::Nil(1);
+    match k { Kind::Nil => {} _ => {} }
+    Finding::pass()
+}

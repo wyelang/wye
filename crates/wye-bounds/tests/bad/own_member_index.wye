@@ -1,0 +1,9 @@
+// 期望 7:13 下标可能超出文字 `text` 的长度
+struct Pair { left: Int, right: Int }
+check t() -> Finding reads "/etc/hosts" budget steps 100000, bytes 4K total {
+    let Ok(text) = fs::read("/etc/hosts", max: 4K) else { return Finding::skipped("x"); };
+    let p = Pair { left: 6, right: 0 };
+    if p.right > 5 { }
+    if text[p.left] > 5 { }
+    Finding::pass()
+}

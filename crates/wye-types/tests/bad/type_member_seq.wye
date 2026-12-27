@@ -1,0 +1,6 @@
+// 期望 2:28 一串值是边走边切出来的，存不下来
+enum Holder { Empty, Lines(Seq<Str>) }
+check t() -> Finding budget steps 1000 total {
+    if 1 > 0 { }
+    Finding::pass()
+}

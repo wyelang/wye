@@ -1,0 +1,8 @@
+// 期望 5:9 这个模式不一定对得上：值也可能是`Kind::Nil`
+enum Kind { Nil, Num(Int), Name(Str), Both(Str, Int) }
+check t() -> Finding budget steps 1000 total {
+    let k = Kind::Num(1);
+    let Kind::Num(n) = k;
+    if n > 0 { }
+    Finding::pass()
+}

@@ -62,13 +62,18 @@ pub const MAX_MODE: i64 = 0o7777;
 pub const MAX_PID: i64 = i32::MAX as i64;
 
 /// 数组里一个成员占多少字节。照编译成机器码时的占法算：数字、布尔、出错的种类一格 8 字节；
-/// 文字是“从哪里起、多长”两格（内容还在读进来的那段文字里，不另占）；`Option`、`Result` 多一格记是哪一种；元组是各成员加起来。
+/// 文字是“从哪里起、多长”两格（内容还在读进来的那段文字里，不另占）；`Option`、`Result` 多一格记是哪一种；元组是各成员加起来；
+/// 自己定义的类型是各成员加起来（不止一种情况的取最宽的一种），再多一格：不止一种情况的拿它记是哪一种；
+/// 只有一种情况的也加——机器码里用不着这一格，可是不加的话，三十二个只有一个成员的类型一个套一个，
+/// 账上还是 8 字节，解释器里却是三十二块内存。加了以后每套一层账上多 8 字节，账和解释器实际占的还是差一个固定的倍数。
 pub fn width(ty: &Ty) -> u64 {
     match ty {
         Ty::Str => 16,
         Ty::Option(t) => width(t).saturating_add(8),
         Ty::Result(t, e) => width(t).max(width(e)).saturating_add(8),
         Ty::Tuple(items) => items.iter().map(width).fold(0, u64::saturating_add),
+        // 自己定义的类型：各个成员加起来（不止一种情况的，取最宽的那种），再多一格。
+        Ty::Def(d) => d.variants().iter().map(|v| v.fields.iter().map(width).fold(0, u64::saturating_add)).max().unwrap_or(0).saturating_add(8),
         _ => 8,
     }
 }
@@ -112,5 +117,17 @@ mod tests {
         assert_eq!(held(&Ty::option(Ty::array(Ty::Int, 3))), 24);
         assert_eq!(held(&Ty::Tuple(vec![Ty::array(Ty::Int, 3), Ty::Str, Ty::array(Ty::Str, 2)])), 56);
         assert_eq!(held(&Ty::option(Ty::Str)), 0);
+        use crate::ty::{TypeDef, VariantDef};
+        let v = |fields: Vec<Ty>| VariantDef { name: String::new(), fields, names: Vec::new() };
+        let token = Ty::def(TypeDef::new(0, "", true, vec![v(vec![Ty::Int, Ty::Str])]).unwrap());
+        let lex = Ty::def(TypeDef::new(1, "", false, vec![v(vec![token.clone()]), v(vec![Ty::Int]), v(Vec::new())]).unwrap());
+        assert_eq!((width(&token), width(&lex), width(&Ty::option(lex.clone())), held(&lex)), (32, 40, 48, 0));
+        assert_eq!(held(&Ty::array(lex, 4)), 160);
+        // 只有一个成员的类型一个套一个：每套一层多一格，不会套了多少层账上还是那么多。
+        let mut chain = Ty::def(TypeDef::new(0, "", true, vec![v(vec![Ty::Int])]).unwrap());
+        for id in 1..32 {
+            chain = Ty::def(TypeDef::new(id, "", true, vec![v(vec![chain])]).unwrap());
+        }
+        assert_eq!(width(&chain), 8 + 32 * 8);
     }
 }

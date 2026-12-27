@@ -32,7 +32,7 @@ use wye_core::ir::Program;
 use wye_core::ty::Ty;
 
 pub use elf::{executable, object};
-pub use lower::{words, BROKEN, MAX_FRAME, OK, TOO_LONG};
+pub use lower::{laid, words, BROKEN, MAX_FRAME, OK, TOO_LONG};
 
 /// 探针用到的一个外面的函数：一条公理。照 System V 的调用约定，它是
 ///
@@ -72,7 +72,9 @@ pub struct Called {
 /// 地址指着给进来的文字里的一截，或者机器码后面写在程序里的文字；
 /// `Option<T>` 是一个字的标记（0 是 `None`，1 是 `Some`）后面跟着 `T`；
 /// `Result<T, E>` 是一个字的标记（0 是 `Ok`，1 是 `Err`）后面留出两者里宽的那个；元组是成员一个挨一个。
-/// 标记说“没有”的时候，后面的字里是什么不一定。
+/// 程序自己定义的类型：struct 是成员一个挨一个；enum 是一个字的标记（是第几种情况，从 0 数，照定义里写的先后）
+/// 后面留出各种情况里最宽的那一个，只有一种情况的 enum 没有标记。
+/// 标记说“没有”的时候，后面的字里是什么不一定；比这一种情况用到的更靠后的字也一样。
 #[derive(Clone, Debug)]
 pub struct Native {
     /// 探针的名字。
@@ -149,6 +151,27 @@ fn lay(ty: &Ty, at: &mut u64, what: &str, out: &mut String) -> Result<(), String
             for (i, item) in items.iter().enumerate() {
                 lay(item, at, &format!("{what}的第 {i} 个成员"), out)?;
             }
+        }
+        Ty::Def(def) => {
+            let tagged = def.variants().len() > 1;
+            if tagged {
+                let kinds: Vec<String> = def.variants().iter().enumerate().map(|(k, v)| format!("{k} 是 {}", v.name)).collect();
+                line(at, format!("{what}是哪一种（{}）", kinds.join("，")));
+            }
+            let (start, mut end) = (*at, *at);
+            for v in def.variants() {
+                *at = start;
+                for (i, field) in v.fields.iter().enumerate() {
+                    let label = match v.names.get(i) {
+                        Some(name) if def.record() => format!("{what}的 {name} 成员"),
+                        _ if tagged => format!("{what}是 {} 时的第 {i} 个值", v.name),
+                        _ => format!("{what}的第 {i} 个值"),
+                    };
+                    lay(field, at, &label, out)?;
+                }
+                end = end.max(*at);
+            }
+            *at = end;
         }
         other => return Err(format!("直接出机器码的后端里没有 {other} 这种值")),
     }

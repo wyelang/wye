@@ -1,0 +1,7 @@
+// 期望 4:13 `Nil` 前面要带上类型的名字
+enum Kind { Nil, Num(Int), Name(Str), Both(Str, Int) }
+check t() -> Finding budget steps 1000 total {
+    let k = Nil;
+    match k { Kind::Nil => {} _ => {} }
+    Finding::pass()
+}

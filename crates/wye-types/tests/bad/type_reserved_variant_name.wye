@@ -1,0 +1,6 @@
+// 期望 2:6 `Some` 是 Wye 自带的名字
+enum Some { Left, Right }
+check t() -> Finding budget steps 1000 total {
+    if 1 > 0 { }
+    Finding::pass()
+}

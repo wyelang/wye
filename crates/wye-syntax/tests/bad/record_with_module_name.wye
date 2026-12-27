@@ -1,0 +1,5 @@
+// 期望 3:13 类型的名字前面不带 `shapes::`
+check t() -> Finding total {
+    let p = shapes::Pair { left: 1, right: 2 };
+    Finding::pass()
+}

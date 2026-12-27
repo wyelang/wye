@@ -1,0 +1,8 @@
+// 期望 3:13 不认识的类型 `Side`
+use shapes::{sum, Pair};
+fn twice(s: Side) -> Int { match s { _ => 2 } }
+check t() -> Finding budget steps 1000 total {
+    if sum(Pair { left: 1, right: 2 }) > 0 { }
+    if twice(1) > 0 { }
+    Finding::pass()
+}

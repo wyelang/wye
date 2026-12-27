@@ -1,0 +1,6 @@
+// 期望 2:20 引入了 `Side`，却没有用到
+use shapes::{Pair, Side, sum};
+check t() -> Finding budget steps 1000 total {
+    if sum(Pair { left: 1, right: 2 }) > 0 { }
+    Finding::pass()
+}

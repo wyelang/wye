@@ -214,7 +214,7 @@ impl Parser {
     // ── 文件和 check ────────────────────────────────────────
 
     fn file(&mut self, want: Want) -> R<Parsed> {
-        const NO_FUNCS: &str = "模块是只放函数的文件：fn 名字(a: Str, n: Int) -> 类型 { … }，给别的文件用 use 引入";
+        const NO_FUNCS: &str = "模块是只放函数和类型的文件：fn 名字(a: Str, n: Int) -> 类型 { … }，给别的文件用 use 引入";
         if self.at(&Tok::Eof) {
             return Err(match want {
                 Want::Module => Diag::new(self.span(), "模块里没有函数").hint(NO_FUNCS),
@@ -225,20 +225,19 @@ impl Parser {
         while self.at_use() {
             uses.push(self.use_()?);
         }
-        let mut funcs = Vec::new();
-        while self.at_fn() {
-            funcs.push(self.func()?);
-        }
+        let (mut funcs, mut types) = (Vec::new(), Vec::new());
+        self.items(&mut funcs, &mut types)?;
         if self.at(&Tok::Eof) {
             // 公理是程序外面的代码，得和用它的探针写在同一个文件里，让看这个文件的人一眼看全。
             if let Some(f) = funcs.iter().find(|f| f.axiom.is_some()) {
                 return Err(Diag::new(f.name.span, "公理不能写在模块里").hint("公理是对程序外面的代码的假设，没有谁核对。它要和用它的探针写在同一个文件里：看这个文件的人要能一眼看全信了什么"));
             }
             return match want {
-                _ if funcs.is_empty() && want != Want::Module => Err(Diag::new(self.prev_end(), "文件里没有 check").hint("use 只是把函数引进来。再写一项检查：check 名字() -> Finding … { … }")),
-                _ if funcs.is_empty() => Err(Diag::new(self.prev_end(), "模块里没有函数").hint(NO_FUNCS)),
+                _ if funcs.is_empty() && types.is_empty() && want != Want::Module => Err(Diag::new(self.prev_end(), "文件里没有 check").hint("use 只是把函数引进来。再写一项检查：check 名字() -> Finding … { … }")),
+                _ if funcs.is_empty() && types.is_empty() => Err(Diag::new(self.prev_end(), "模块里没有函数").hint(NO_FUNCS)),
+                Want::Program if funcs.is_empty() => Err(Diag::new(self.prev_end(), "文件里只有类型，没有 check").hint("类型是给检查用的：再写一项 check 名字() -> Finding … { … }，在里面用它们")),
                 Want::Program => Err(Diag::new(self.prev_end(), "文件里只有函数，没有 check").hint("函数是给检查用的：再写一项 check 名字() -> Finding … { … }，在里面调用它们")),
-                _ => Ok(Parsed::Module(Module { name: String::new(), uses, funcs })),
+                _ => Ok(Parsed::Module(Module { name: String::new(), uses, types, funcs })),
             };
         }
         // `probe` 不是保留字，只在文件的最外层有这个意思。
@@ -248,16 +247,16 @@ impl Parser {
         if want == Want::Module {
             return Err(match self.peek() {
                 _ if self.at_use() => self.late_use(),
-                _ if probe || fix || self.at(&Tok::Check) => Diag::new(self.span(), format!("模块里只能有函数，这里却是一{}", if probe { "个探针" } else if fix { "项修复" } else { "项 check" })).hint("被别的文件 use 的文件是模块，只放函数（fn）。check 写在另一个文件里，把要用的函数 use 进去"),
+                _ if probe || fix || self.at(&Tok::Check) => Diag::new(self.span(), format!("模块里只能有函数，这里却是一{}", if probe { "个探针" } else if fix { "项修复" } else { "项 check" })).hint("被别的文件 use 的文件是模块，只放函数（fn）和类型（struct、enum）。check 写在另一个文件里，把要用的函数 use 进去"),
                 Tok::Reserved(word) => reserved(word, self.span()),
-                _ => Diag::new(self.span(), format!("模块里只能有 use 和 fn，却是{}", self.got())).hint("检查一下花括号是不是多了一个 `}`"),
+                _ => Diag::new(self.span(), format!("模块里只能有 use、fn、struct 和 enum，却是{}", self.got())).hint("检查一下花括号是不是多了一个 `}`"),
             });
         }
         if !probe && !fix && !self.at(&Tok::Check) {
             return Err(match self.peek() {
                 _ if self.at_use() => self.late_use(),
                 Tok::Reserved(word) => reserved(word, self.span()),
-                _ => Diag::new(self.span(), format!("文件要以 check 或 fn 开头，却是{}", self.got())).hint("一个文件里只有一项 check，加上它用到的函数（fn），不能有别的定义"),
+                _ => Diag::new(self.span(), format!("文件要以 check 或 fn 开头，却是{}", self.got())).hint("一个文件里只有一项 check，加上它用到的函数（fn）和类型（struct、enum），不能有别的定义"),
             });
         }
         let check = if probe {
@@ -267,15 +266,13 @@ impl Parser {
         } else {
             self.check()?
         };
-        while self.at_fn() {
-            funcs.push(self.func()?);
-        }
+        self.items(&mut funcs, &mut types)?;
         // 公理只给探针用：检查和修复是下发到节点上执行的，节点上没有外面的代码。
         if let Some(f) = funcs.iter().find(|f| f.axiom.is_some() && !probe) {
             return Err(Diag::new(f.name.span, format!("公理只能给探针用，这个文件里是一项{}", if fix { "修复" } else { "检查" })).hint("检查和修复是发到节点上执行的，节点只有标准库，没有外面的代码。探针是编进别的程序里的，只有它用得上公理"));
         }
         match self.peek() {
-            Tok::Eof => Ok(Parsed::Program(File { uses, funcs, check })),
+            Tok::Eof => Ok(Parsed::Program(File { uses, types, funcs, check })),
             Tok::Check if !probe && !fix => Err(Diag::new(self.span(), "一个文件只能有一项 check").hint("一件工具只做一项检查；另一项放到另一个文件里")),
             _ if self.at_use() => Err(self.late_use()),
             Tok::Reserved(word) => Err(reserved(word, self.span())),
@@ -344,15 +341,114 @@ impl Parser {
         matches!(self.peek(), Tok::Reserved("fn" | "axiom"))
     }
 
+    /// 最外层的一个类型：`struct …` 或者 `enum …`。
+    fn at_type(&self) -> bool {
+        matches!(self.peek(), Tok::Reserved("struct" | "enum"))
+    }
+
+    /// 最外层的函数和类型，一个接一个，先写哪个都行。
+    fn items(&mut self, funcs: &mut Vec<FnDef>, types: &mut Vec<TypeDef>) -> R<()> {
+        loop {
+            if self.at_fn() {
+                funcs.push(self.func()?);
+            } else if self.at_type() {
+                types.push(self.type_def()?);
+            } else {
+                return Ok(());
+            }
+        }
+    }
+
+    /// 自己定义的类型的名字：大写开头，不止一个字母（一个大写字母是类型参数）。
+    fn type_name(&self, name: &Ident) -> R<()> {
+        if !starts_upper(&name.name) {
+            return Err(Diag::new(name.span, format!("类型的名字 `{}` 要用大写字母开头", name.name)).hint("小写开头的是变量和函数。比如 Token、LexError"));
+        }
+        if name.name.len() == 1 {
+            return Err(Diag::new(name.span, format!("类型的名字 `{}` 只有一个字母", name.name)).hint("一个大写字母是留给类型参数的（fn 名字<T>(…)）。起一个长一点的名字，比如 Token"));
+        }
+        Ok(())
+    }
+
+    /// `struct 名字 { 成员: 类型, … }` 或者 `enum 名字 { 变体, 变体(类型, …) }`。
+    /// `struct`、`enum` 只在文件的最外层有这个意思，别处还是保留字。
+    fn type_def(&mut self) -> R<TypeDef> {
+        const STRUCT: &str = "写成 struct 名字 { 成员: 类型, 成员: 类型 }";
+        const ENUM: &str = "写成 enum 名字 { 变体, 变体(类型, 类型) }";
+        let word = self.bump();
+        let record = word.tok == Tok::Reserved("struct");
+        let shape = if record { STRUCT } else { ENUM };
+        let name = self.ident("类型的名字")?;
+        self.type_name(&name)?;
+        if self.at(&Tok::Lt) {
+            return Err(Diag::new(self.span(), "自己定义的类型不带类型参数").hint("去掉 `<…>`，成员是什么类型就直接写什么类型。只有函数能带类型参数"));
+        }
+        if record && self.at(&Tok::LParen) {
+            return Err(Diag::new(self.span(), "struct 的成员要有名字").hint(STRUCT));
+        }
+        if !self.at(&Tok::LBrace) {
+            return Err(Diag::new(self.prev_end(), format!("`{}` 后面少了花括号里的定义", name.name)).hint(shape));
+        }
+        let open = self.bump().span;
+        let kind = if record {
+            let fields = self.list(Tok::RBrace, " `}`", |p| {
+                let name = p.ident("成员的名字")?;
+                if starts_upper(&name.name) {
+                    return Err(Diag::new(name.span, format!("成员的名字 `{}` 要用小写字母开头", name.name)).hint(STRUCT));
+                }
+                if !p.at(&Tok::Colon) {
+                    return Err(Diag::new(p.prev_end(), format!("成员 `{}` 后面少了 `: 类型`", name.name)).hint(STRUCT));
+                }
+                p.bump();
+                Ok(FieldDef { name, ty: p.ty()? })
+            })?;
+            if fields.is_empty() {
+                return Err(Diag::new(open.to(self.prev_end()), "struct 里一个成员都没有").hint(STRUCT));
+            }
+            TypeDefKind::Struct(fields)
+        } else {
+            let variants = self.list(Tok::RBrace, " `}`", |p| {
+                let name = p.ident("变体的名字")?;
+                if !starts_upper(&name.name) {
+                    return Err(Diag::new(name.span, format!("变体的名字 `{}` 要用大写字母开头", name.name)).hint(ENUM));
+                }
+                match p.peek() {
+                    Tok::LBrace => return Err(Diag::new(p.span(), "变体带的值没有名字").hint(format!("按位置写在括号里：{}(类型, 类型)。要有名字的话，另外定义一个 struct，把它放进来", name.name))),
+                    Tok::Eq => return Err(Diag::new(p.span(), "变体不能指定数值").hint("去掉 `= …`。变体只有名字，不对应数字")),
+                    _ => {}
+                }
+                let fields = if p.at(&Tok::LParen) {
+                    let open = p.bump().span;
+                    let fields = p.list(Tok::RParen, " `)`", Self::ty)?;
+                    if fields.is_empty() {
+                        return Err(Diag::new(open.to(p.prev_end()), "括号里没有写带的是什么类型的值").hint("不带值的变体不写括号"));
+                    }
+                    fields
+                } else {
+                    Vec::new()
+                };
+                Ok(VariantDef { name, fields })
+            })?;
+            if variants.is_empty() {
+                return Err(Diag::new(open.to(self.prev_end()), "enum 里一种情况都没有").hint(ENUM));
+            }
+            TypeDefKind::Enum(variants)
+        };
+        if self.at(&Tok::Semi) {
+            return Err(Diag::new(self.span(), "类型的定义后面不写分号").hint("去掉这个 `;`"));
+        }
+        Ok(TypeDef { span: word.span.to(self.prev_end()), name, kind })
+    }
+
     fn at_use(&self) -> bool {
         matches!(self.peek(), Tok::Reserved("use"))
     }
 
     fn late_use(&self) -> Diag {
-        Diag::new(self.span(), "use 要写在文件的最前面").hint("把它挪到第一个 fn 和 check 的前面：读程序的人先看到用了别的文件里的哪些函数")
+        Diag::new(self.span(), "use 要写在文件的最前面").hint("把它挪到第一个 fn、struct、enum 和 check 的前面：读程序的人先看到用了别的文件里的哪些函数")
     }
 
-    /// `use 模块名::{函数名, 函数名};` 或者 `use 模块名::函数名;`。`use` 只在文件的最前面有这个意思，别处还是保留字。
+    /// `use 模块名::{函数名, 类型名};` 或者 `use 模块名::函数名;`。大写开头的是类型。`use` 只在文件的最前面有这个意思，别处还是保留字。
     fn use_(&mut self) -> R<Use> {
         const SHAPE: &str = "写成 use 模块名::{函数名, 函数名};";
         let start = self.bump().span;
@@ -391,12 +487,13 @@ impl Parser {
     }
 
     fn use_name(&mut self) -> R<Ident> {
-        let name = self.ident("要引入的函数的名字")?;
-        if starts_upper(&name.name) {
-            return Err(Diag::new(name.span, format!("能引入的只有函数，`{}` 是大写开头的", name.name)).hint("类型和变体（Option、Some、Finding 这些）是语言自带的，不用引入"));
+        let name = self.ident("要引入的函数或者类型的名字")?;
+        // 大写开头的是那个模块里定义的类型。一个大写字母是类型参数，哪个模块里都没有这样的类型。
+        if starts_upper(&name.name) && name.name.len() == 1 {
+            return Err(Diag::new(name.span, format!("引入不了 `{}`：一个大写字母是类型参数的名字", name.name)).hint("能引入的是模块里定义的函数（小写开头）和类型（大写开头、不止一个字母）"));
         }
         if matches!(self.peek(), Tok::Reserved("as")) {
-            return Err(Diag::new(self.span(), "引入的函数不能改名").hint("去掉 as 和后面的名字。两个模块里有同名的函数时，只能引入其中一个"));
+            return Err(Diag::new(self.span(), if starts_upper(&name.name) { "引入的类型不能改名" } else { "引入的函数不能改名" }).hint("去掉 as 和后面的名字。两个模块里有同名的函数时，只能引入其中一个"));
         }
         Ok(name)
     }
@@ -1039,7 +1136,12 @@ impl Parser {
                 ExprKind::Str(s)
             }
             Tok::True | Tok::False => ExprKind::Bool(self.bump().tok == Tok::True),
-            Tok::Ident(_) => ExprKind::Path(self.path()?),
+            Tok::Ident(name) if starts_upper(&name) && self.record_ahead() => self.record()?,
+            Tok::Ident(_) => {
+                let path = self.path()?;
+                self.no_braces(&path, start.to(self.prev_end()))?;
+                ExprKind::Path(path)
+            }
             Tok::LParen => {
                 self.bump();
                 let mut items = Vec::new();
@@ -1088,6 +1190,50 @@ impl Parser {
             _ => return Err(self.unexpected("一个表达式")),
         };
         Ok(Expr { span: start.to(self.prev_end()), kind })
+    }
+
+    /// 现在是一个大写开头的名字。它后面是不是 `{ 名字:` 或者 `{ 名字,`——那就是在造一个 struct 的值。
+    /// 花括号里以“名字加冒号”“名字加逗号”开头的，不会是一段代码，所以 `if x == None { … }` 不会认错。
+    fn record_ahead(&self) -> bool {
+        let at = |k: usize| &self.toks[(self.i + k).min(self.toks.len() - 1)].tok;
+        *at(1) == Tok::LBrace && matches!(at(2), Tok::Ident(_)) && matches!(at(3), Tok::Colon | Tok::Comma)
+    }
+
+    /// `Kind::Name { text: x }`、`lex::Token { text: x }`：带着别的名字的，后面不能跟花括号里的成员。
+    /// 前一种是把变体带的值起了名字，后一种是在类型前面写了模块名；两种都说清楚该怎么写，不让它落到“少了分号”上。
+    fn no_braces(&self, path: &[Ident], at: Span) -> R<()> {
+        let ahead = |k: usize| &self.toks[(self.i + k).min(self.toks.len() - 1)].tok;
+        let named = *ahead(0) == Tok::LBrace && matches!(ahead(1), Tok::Ident(_)) && matches!(ahead(2), Tok::Colon | Tok::Comma);
+        let [first, .., last] = path else { return Ok(()) };
+        if !named || !starts_upper(&last.name) {
+            return Ok(());
+        }
+        Err(if starts_upper(&first.name) {
+            let whole: Vec<&str> = path.iter().map(|s| s.name.as_str()).collect();
+            Diag::new(self.span(), "变体带的值没有名字").hint(format!("按位置写在括号里：{}(值, 值)。要有名字的话，另外定义一个 struct，让变体带上它", whole.join("::")))
+        } else {
+            Diag::new(at, format!("类型的名字前面不带 `{}::`", first.name)).hint(format!("别的文件里定义的类型要先引入：在文件的最前面写 use {0}::{{{1}}}; 用的地方直接写 {1} {{ 成员: 值 }}", first.name, last.name))
+        })
+    }
+
+    /// `Token { kind: 1, text: word }`
+    fn record(&mut self) -> R<ExprKind> {
+        self.enter()?;
+        let name = self.ident("类型的名字")?;
+        self.bump();
+        let fields = self.list(Tok::RBrace, " `}`", |p| {
+            if p.at(&Tok::DotDot) {
+                return Err(Diag::new(p.span(), "这里不能用 `..`").hint("造一个 struct 的值，每个成员都要写出来：名字: 值"));
+            }
+            let name = p.ident("成员的名字")?;
+            if !p.at(&Tok::Colon) {
+                return Err(Diag::new(p.prev_end(), format!("成员 `{}` 后面少了 `: 值`", name.name)).hint(format!("每个成员都写成 名字: 值，没有简写。变量也叫这个名字的话，写成 {0}: {0}", name.name)));
+            }
+            p.bump();
+            Ok(FieldInit { name, value: p.expr()? })
+        })?;
+        self.depth -= 1;
+        Ok(ExprKind::Record { name, fields })
     }
 
     fn path(&mut self) -> R<Vec<Ident>> {
@@ -1219,14 +1365,33 @@ impl Parser {
             }
             Tok::Ident(name) => {
                 if starts_upper(&name) {
-                    // 大写开头：变体，后面可以带括号里的子模式。
-                    let path = self.path()?;
+                    // 大写开头：变体，后面可以带括号里的子模式；或者一个 struct，后面是花括号里每个成员的子模式。
+                    let mut path = self.path()?;
+                    if path.len() == 1 && self.at(&Tok::LBrace) {
+                        self.bump();
+                        let fields = self.list(Tok::RBrace, " `}`", |p| {
+                            if p.at(&Tok::DotDot) {
+                                return Err(Diag::new(p.span(), "模式里不能用 `..` 略过成员").hint("每个成员都写上；用不到的写成 名字: _"));
+                            }
+                            let name = p.ident("成员的名字")?;
+                            if !p.at(&Tok::Colon) {
+                                return Err(Diag::new(p.prev_end(), format!("成员 `{}` 后面少了 `: 模式`", name.name)).hint(format!("每个成员都写成 名字: 模式，没有简写。要取出来就写 {0}: {0}，用不到就写 {0}: _", name.name)));
+                            }
+                            p.bump();
+                            Ok(FieldPat { name, pat: p.pattern()? })
+                        })?;
+                        return Ok(Pat { span: start.to(self.prev_end()), kind: PatKind::Record { name: path.remove(0), fields } });
+                    }
+                    self.no_braces(&path, start.to(self.prev_end()))?;
                     let args = if self.eat(&Tok::LParen) { self.list(Tok::RParen, " `)`", Self::pattern)? } else { Vec::new() };
                     PatKind::Variant { path, args }
                 } else {
                     let id = self.ident("一个名字")?;
                     match self.peek() {
-                        Tok::LParen | Tok::ColonColon => {
+                        Tok::ColonColon => {
+                            return Err(Diag::new(id.span, format!("模式里的名字前面不带 `{}::`", id.name)).hint(format!("别的文件里定义的类型要先引入：在文件的最前面写 use {}::{{类型名}}; 模式里写成 类型名::变体名(…) 或者 类型名 {{ 成员: 模式 }}。自带的变体直接写：Ok(x)、Some(x)、None", id.name)));
+                        }
+                        Tok::LParen => {
                             return Err(Diag::new(id.span, format!("模式里的 `{}` 是小写开头，会被当成变量名", id.name)).hint("变体要大写开头，比如 Ok(x)、Some(x)、None"));
                         }
                         _ => PatKind::Bind(id),
@@ -1275,7 +1440,9 @@ fn reserved(word: &str, span: Span) -> Diag {
         "use" => ("use 只能写在文件的最前面".to_string(), "引入别的文件里的函数：use 模块名::{函数名}; 写在第一个 fn 和 check 的前面"),
         "mod" => ("Wye 里不用 `mod`".to_string(), "只放函数的文件就是模块，文件名去掉 .wye 就是它的名字；要用它的函数，在文件的最前面写 use 模块名::{函数名};"),
         "pub" => ("Wye 里不用 `pub`".to_string(), "模块里的函数都能被别的文件引入，不用标出来。去掉 pub"),
-        "struct" | "enum" | "impl" | "trait" | "type" | "const" | "static" => (format!("现在还不支持 `{word}`"), "一个文件里只有一项 check 和它用到的函数（fn）；这个词留给以后的版本"),
+        "struct" | "enum" => ("类型只能定义在文件的最外层".to_string(), "把这个定义挪到 check 和函数的外面，写在前面或者后面"),
+        "impl" => ("Wye 的类型不带方法".to_string(), "自己定义的类型只是数据。要对它做什么，写成普通的函数：fn 名字(t: 类型, …) -> 类型 { … }"),
+        "trait" | "type" | "const" | "static" => (format!("现在还不支持 `{word}`"), "一个文件里只有一项 check 和它用到的函数（fn）、类型（struct、enum）；这个词留给以后的版本"),
         "as" => ("阶段一没有 `as` 类型转换".to_string(), "数字只有一种整数类型，不需要转换"),
         _ => (format!("`{word}` 是保留字，不能用"), "这个词留给以后的版本；如果是想当变量名，换一个名字"),
     };

@@ -65,7 +65,7 @@ fn go(rows: Vec<Vec<&Pat>>, mut tys: Vec<Ty>, fuel: &mut u64, depth: usize) -> R
         Ty::Bool => vec![(Some(Pat::Bool(false)), Vec::new()), (Some(Pat::Bool(true)), Vec::new())],
         Ty::Unit => vec![(Some(Pat::Tuple(Vec::new())), Vec::new())],
         Ty::Tuple(items) => vec![(Some(Pat::Tuple(Vec::new())), items.clone())],
-        Ty::Option(_) | Ty::Result(..) | Ty::FsError => Variant::of(&ty).into_iter().filter_map(|v| Some((Some(Pat::Variant(v, Vec::new())), v.fields(&ty)?))).collect(),
+        Ty::Option(_) | Ty::Result(..) | Ty::FsError | Ty::Def(_) => Variant::of(&ty).into_iter().filter_map(|v| Some((Some(Pat::Variant(v, Vec::new())), v.fields(&ty)?))).collect(),
         // 列举不完：只有兜底的行算数。
         Ty::Int | Ty::Str | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::Listener | Ty::Proc | Ty::Seq(_) | Ty::Array(..) | Ty::Param(_) => vec![(None, Vec::new())],
     };

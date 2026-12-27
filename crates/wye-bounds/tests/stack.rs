@@ -42,9 +42,9 @@ fn the_deepest_programs_fit_in_a_quarter_of_the_stack() {
         assert_eq!(outcome.as_ref().map_err(|d| d.msg.clone()), again.as_ref().map_err(|d| d.msg.clone()), "{name}");
         report.push(format!("{name}:{deepest}:{}", if outcome.is_ok() { "ok" } else { "err" }));
     }
-    // 这些形状里只有一个是故意写错的（漏了情况的 match）；其余都要通过，否则量的就不是最深的那条路。
+    // 这些形状里只有两个是故意写错的（漏了情况的 match：自带的类型一个，自己定义的类型一个）；其余都要通过，否则量的就不是最深的那条路。
     let rejected: Vec<_> = report.iter().filter(|r| r.ends_with(":err")).map(|r| r.split(':').next().unwrap()).collect();
-    assert_eq!(rejected, ["gap"], "{report:?}");
+    assert_eq!(rejected, ["owngap", "gap"], "{report:?}");
 }
 
 #[test]
@@ -63,5 +63,5 @@ fn callers_with_a_small_stack_are_fine() {
         passed
     });
     let passed = small.unwrap().join().expect("在小栈上崩了");
-    assert_eq!(passed, SHAPES.len() - 1);
+    assert_eq!(passed, SHAPES.len() - 2);
 }

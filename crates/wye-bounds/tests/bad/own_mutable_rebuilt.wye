@@ -1,0 +1,8 @@
+// 期望 5:39 这里可能算出超出 Int 范围的数
+struct Pair { left: Int, right: Int }
+check t() -> Finding budget steps 1000 total {
+    let mut p = Pair { left: 6, right: 0 };
+    for i in 0..10 { p = Pair { left: p.left + 1, right: i }; }
+    if p.left > p.right { }
+    Finding::pass()
+}

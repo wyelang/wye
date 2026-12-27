@@ -1,0 +1,7 @@
+// 期望 4:13 `Kind` 是 enum，不能用花括号造
+enum Kind { Nil, Num(Int), Name(Str), Both(Str, Int) }
+check t() -> Finding budget steps 1000 total {
+    let k = Kind { name: "a" };
+    match k { Kind::Nil => {} _ => {} }
+    Finding::pass()
+}

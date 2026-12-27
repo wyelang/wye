@@ -1,0 +1,7 @@
+// 期望 4:26 `Pair` 的成员 `left` 要的是 Int，这里是 Str
+struct Pair { left: Int, right: Int }
+check t() -> Finding budget steps 1000 total {
+    let p = Pair { left: "x", right: 2 };
+    if p.left > 0 { }
+    Finding::pass()
+}

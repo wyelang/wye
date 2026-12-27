@@ -1,0 +1,7 @@
+// 期望 5:10 Kind 是 enum，里面的值不能用点取
+enum Kind { Nil, Num(Int), Name(Str), Both(Str, Int) }
+check t() -> Finding budget steps 1000 total {
+    let k = Kind::Name("a");
+    if k.text == "a" { }
+    Finding::pass()
+}

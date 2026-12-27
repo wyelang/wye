@@ -16,8 +16,8 @@ fn the_deepest_programs_are_checked_and_run_in_a_quarter_of_the_stack() {
     for name in SHAPES {
         let text = shape(name, deepest(name));
         let Ok(mut program) = wye_types::check_source(&text) else {
-            // 只有这一个是故意写错的（漏了情况的 match）。
-            assert_eq!(name, "gap");
+            // 只有这两个是故意写错的（漏了情况的 match）。
+            assert!(name == "gap" || name == "owngap", "{name}");
             continue;
         };
         // 要靠变量之间的关系的那一种：理由是前端找的，跟着程序进包。
@@ -44,7 +44,7 @@ fn the_deepest_programs_are_checked_and_run_in_a_quarter_of_the_stack() {
         assert!(steps.as_ref().is_ok_and(|n| *n > 0), "{name}: {steps:?}");
         ran += 1;
     }
-    assert_eq!(ran, SHAPES.len() - 1);
+    assert_eq!(ran, SHAPES.len() - 2);
 }
 
 /// 没有经过前端、直接拼出来的程序包，可以比前端允许的深得多：解包的深度上限要先拦住它。

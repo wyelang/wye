@@ -140,11 +140,19 @@ fn inspect(mode: Mode, sources: &mut Sources, options: &Options) -> Outcome {
             Parsed::Module(module) => {
                 let name = module.name.clone();
                 if !modules::is_name(&name) {
-                    let d = Diag::new(module.funcs[0].span, format!("这个文件只有函数，是一个模块；可是 `{name}` 不能当模块的名字")).hint("模块的名字就是文件名去掉 .wye：小写字母开头，只用小写字母、数字和下划线。改一下文件名；要是本来想写一项检查，加上 check");
+                    // 模块里至少有一个函数或者一个类型：指着最前面的那一个。
+                    let first = module.funcs.iter().map(|f| f.span).chain(module.types.iter().map(|t| t.span)).min_by_key(|s| s.start).unwrap_or_default();
+                    let what = if module.funcs.is_empty() { "类型" } else { "函数" };
+                    let d = Diag::new(first, format!("这个文件只有{what}，是一个模块；可是 `{name}` 不能当模块的名字")).hint("模块的名字就是文件名去掉 .wye：小写字母开头，只用小写字母、数字和下划线。改一下文件名；要是本来想写一项检查，加上 check");
                     return Err(("syntax", d));
                 }
                 let names: Vec<&str> = module.funcs.iter().map(|f| f.name.name.as_str()).collect();
-                let listed = format!("{} 个函数：{}", names.len(), names.join("、"));
+                let types: Vec<&str> = module.types.iter().map(|t| t.name.name.as_str()).collect();
+                let listed = match (types.len(), names.len()) {
+                    (0, n) => format!("{n} 个函数：{}", names.join("、")),
+                    (t, 0) => format!("{t} 个类型：{}", types.join("、")),
+                    (t, n) => format!("{t} 个类型：{}；{n} 个函数：{}", types.join("、"), names.join("、")),
+                };
                 if mode == Mode::Parse {
                     return Ok(Passed { kind: "module", check: name, line: listed, card: None, trust: None, worst: None, proofs: 0, invariants: 0, tree: options.tree.then(|| dump::module(&module).pretty(100)) });
                 }
@@ -159,6 +167,7 @@ fn inspect(mode: Mode, sources: &mut Sources, options: &Options) -> Outcome {
                     .filter_map(|(func, steps)| func.strip_prefix(&own).map(|func| format!("{func} 调用一次最多 {} 步", wye_perms::card::thousands(*steps))))
                     .collect();
                 let line = match alone.len() {
+                    _ if names.is_empty() => listed,
                     0 => format!("{listed}（花多少步，在用到它们的程序里算）"),
                     n if n == names.len() => format!("{listed}（都带契约，已单独核对：{}）", alone.join("，")),
                     _ => format!("{listed}（带契约的已单独核对：{}；其余的花多少步，在用到它们的程序里算）", alone.join("，")),

@@ -11,6 +11,7 @@ use std::process::{Command, Stdio};
 use chitin::Admitted;
 use chitin_run::{call_with_on_this_stack, Datum, Stop};
 use wye_core::ir::Limit;
+use wye_core::ty::Ty;
 use wye_rust::{generate, generate_with, Source};
 
 #[path = "../../chitin-run/tests/gen/mod.rs"]
@@ -79,6 +80,15 @@ const WRITTEN: &[&str] = &[
     r#"probe bytes(p: Str max 40) -> ((Int, Int, Int), (Option<Str>, Option<Str>, Option<Str>, Option<Str>)) budget steps 1 total { let n = p.len(); let first = if n > 0 { p[0] } else { -1 }; let mut odd = 0; for i in 0..p.len() { if p[i] == b'.' || p[i] >= 0x80 || p[i] < b' ' { odd += 1; } } ((n, first, odd + b'\n' + b'\'' + b'\\' + b'\0'), (p.substr(1, 2), p.substr(n, 0), p.substr(-1, 1), p.substr(2, n))) }"#,
     // 一边走一边记下位置，出了循环拿这个位置去切；去掉两头空白以后的那一段也能按字节看。
     r#"probe cursor(p: Str max 40) -> (Int, Option<Str>, Option<Str>) budget steps 1 total { let t = p.trim(); let mut at = 0; for i in 0..t.len() { if t[i] == b'=' { at = i; break; } } let last = if t.len() > 0 { t[t.len() - 1] } else { 0 }; (at + last, t.substr(at, t.len() - at), t.substr(0, at)) }"#,
+    // 自己定义的类型：struct 里放着 enum，装在 Result 里交出去；模式里拆 struct、对 enum 的每一种情况、多选一。
+    r#"struct Token { kind: Kind, text: Str } enum Kind { Name, Number, Equals } enum LexError { Empty, BadChar(Int, Int) }
+       fn classify(word: Str) -> Result<Token, LexError> { if word.len() < 1 { return Err(LexError::Empty); } if word == "=" { return Ok(Token { kind: Kind::Equals, text: word }); } match word.parse_int() { Some(_) => Ok(Token { kind: Kind::Number, text: word }), None => { let first = word[0]; if first < b'a' || first > b'z' { return Err(LexError::BadChar(0, first)); } Ok(Token { kind: Kind::Name, text: word }) } } }
+       probe tokens(p: Str max 60) -> (Result<Token, LexError>, Int) budget steps 1 total { let r = classify(p.trim()); let n = match r { Ok(Token { kind: Kind::Name, text: t }) => t.len(), Ok(Token { kind: Kind::Number | Kind::Equals, text: _ }) => -1, Err(LexError::Empty) => -2, Err(LexError::BadChar(at, byte)) => at + byte }; (r, n) }"#,
+    // struct 套 struct，一层层取成员；各种情况宽窄不一样的 enum 放在可变的变量里；只有一种情况的 enum；
+    // 自己定义的类型放进数组、交给泛型函数、装在 Option 里。
+    r#"struct Pair { left: Str, right: Str } struct Line { key: Pair, n: Int, flag: Bool } enum Shape { Dot, Wide(Str, Int, Str), Thin(Bool) } enum Wrap { Only(Int, Str) }
+       fn pick<T>(first: Bool, a: T, b: T) -> T { if first { a } else { b } }
+       probe records(p: Str max 60) -> (Shape, Wrap, Line, Option<Pair>) budget steps 1 total { let pair = match p.split_once("=") { Some((l, r)) => Pair { left: l, right: r }, None => Pair { left: p, right: "" } }; let line = Line { key: pair, n: pair.left.len(), flag: pair.right.is_empty() }; let mut shape = Shape::Dot; if line.flag { shape = Shape::Thin(line.n > 3); } else if line.n > 0 { shape = Shape::Wide(line.key.left, line.n, line.key.right); } let Wrap::Only(n, t) = Wrap::Only(line.n, line.key.right); let all = [pair, Pair { left: t, right: pair.left }]; let chosen = pick(line.flag, all[0], all[1]); (shape, Wrap::Only(n + 1, chosen.left), Line { key: chosen, n: -n, flag: !line.flag }, if n > 2 { Some(all[1]) } else { None }) }"#,
 ];
 
 /// 用了公理的探针。外面的那几个函数两边各有一份：解释器这边是 [`gen::outside`]，生成的 Rust 那边是 [`gen::OUTSIDE_RUST`]。
@@ -126,16 +136,32 @@ probe imports(p: Str max 60) -> (Option<Str>, Option<Str>, Int) budget steps 1 t
 fn own(n: Int) -> Int { n + 1 }"#;
 
 /// 印成一行。两边各写一份，写法必须一样。
-fn show(d: &Datum) -> String {
-    match d {
-        Datum::Int(n) => n.to_string(),
-        Datum::Bool(b) => b.to_string(),
-        Datum::Str(s) => format!("{s:?}"),
-        Datum::None => "None".into(),
-        Datum::Some(x) => format!("Some({})", show(x)),
-        Datum::Ok(x) => format!("Ok({})", show(x)),
-        Datum::Err(x) => format!("Err({})", show(x)),
-        Datum::Tuple(items) => format!("({})", items.iter().map(show).collect::<Vec<_>>().join(", ")),
+///
+/// 自己定义的类型，生成的 Rust 那边印的是 `{:?}`（struct 带着类型的名字和成员的名字，enum 只有这种情况的名字），
+/// 这边照着类型的定义印成同一个样子。`probe` 是探针的名字：Rust 里类型的名字前面带着它。
+fn show(d: &Datum, ty: &Ty, probe: &str) -> String {
+    match (d, ty) {
+        (Datum::Int(n), Ty::Int) => n.to_string(),
+        (Datum::Bool(b), Ty::Bool) => b.to_string(),
+        (Datum::Str(s), Ty::Str) => format!("{s:?}"),
+        (Datum::None, Ty::Option(_)) => "None".into(),
+        (Datum::Some(x), Ty::Option(t)) => format!("Some({})", show(x, t, probe)),
+        (Datum::Ok(x), Ty::Result(t, _)) => format!("Ok({})", show(x, t, probe)),
+        (Datum::Err(x), Ty::Result(_, e)) => format!("Err({})", show(x, e, probe)),
+        (Datum::Tuple(items), Ty::Tuple(tys)) if items.len() == tys.len() => format!("({})", items.iter().zip(tys).map(|(d, t)| show(d, t, probe)).collect::<Vec<_>>().join(", ")),
+        (Datum::Form(k, items), Ty::Def(def)) if def.variants().get(*k as usize).is_some_and(|v| v.fields.len() == items.len()) => {
+            let v = &def.variants()[*k as usize];
+            let parts: Vec<String> = items.iter().zip(&v.fields).map(|(d, t)| show(d, t, probe)).collect();
+            if def.record() {
+                let members: Vec<String> = v.names.iter().zip(&parts).map(|(name, part)| format!("{name}: {part}")).collect();
+                format!("{probe}__{} {{ {} }}", def.name().replace("::", "__"), members.join(", "))
+            } else if parts.is_empty() {
+                v.name.clone()
+            } else {
+                format!("{}({})", v.name, parts.join(", "))
+            }
+        }
+        _ => panic!("值和类型对不上：{d:?} 不是 {ty}"),
     }
 }
 
@@ -235,6 +261,13 @@ fn compare() {
         writeln!(main, "        {i} => say(made::r#{}({})),", a.program().name, args.join(", ")).unwrap();
     }
     main += "        _ => panic!(),\n    }\n}\n";
+    // 探针自己定义的类型：生成的 Rust 里带着 `Debug`，照它印。
+    for (_, a) in &probes {
+        for def in &a.program().types {
+            let life = if Ty::Def(def.clone()).has_text() { "<'_>" } else { "" };
+            writeln!(main, "impl Show for made::{}__{}{life} {{ fn show(&self) -> String {{ format!(\"{{self:?}}\") }} }}", a.program().name, def.name().replace("::", "__")).unwrap();
+        }
+    }
     main += gen::OUTSIDE_RUST;
     main += HARNESS;
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("same");
@@ -257,7 +290,7 @@ fn compare() {
             let (outcome, steps) = call_with_on_this_stack(a, &refs, &gen::outside);
             assert!(steps <= a.steps(), "{source}");
             let said = match outcome {
-                Ok(d) => show(&d),
+                Ok(d) => show(&d, &a.program().ret, &a.program().name),
                 Err(Stop::InputTooLong) => "TooLong".into(),
                 // 公理交出来的值不守它的保证：生成的 Rust 那边也是没有结果。
                 Err(Stop::Unavailable(why)) if why.contains("不守它的保证") => {

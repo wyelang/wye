@@ -1,0 +1,8 @@
+// 期望 6:13 `same` 的类型参数 T 写着 Eq，要的是能用 == 比的值，这里给的是 Pair
+struct Pair { left: Int, right: Int }
+fn same<T: Eq>(a: T, b: T) -> Bool { a == b }
+check t() -> Finding budget steps 1000 total {
+    let p = Pair { left: 1, right: 2 };
+    if same(p, p) { }
+    Finding::pass()
+}
