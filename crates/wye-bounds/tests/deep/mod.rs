@@ -1,4 +1,4 @@
-//! 嵌套到上限的程序，33 种写法。前端和几丁、解释器的栈测试共用。
+//! 嵌套到上限的程序，34 种写法。前端和几丁、解释器的栈测试共用。
 
 const PASS: &str = "Finding::pass()";
 
@@ -89,6 +89,13 @@ pub fn shape(name: &str, n: usize) -> String {
             let (open, close) = ("match 1 { _ => { if true { for _ in 0..1 { { ".repeat(n), " } } } } }".repeat(n));
             return format!("fix t() -> Outcome tightens \"/etc/a\" budget steps 100_000 total {{ let Ok(Some(c)) = fs::tighten(\"/etc/a\") else {{ return Outcome::nothing(\"n\"); }}; {open}return Outcome::done(c, \"d\");{close} Outcome::reverted(c, \"r\") }}");
         }
+        // 一个探针，手里一个缓冲区，先放进去一个；然后一层套一层：没满就再加一个、进一层循环。最里面取第 0 个。
+        // 每一层循环里都有往里加的，进循环之前知道的“里面至少有一个”到循环里就不算数了——每一层都得有自己的不变式，
+        // 每一句 push 都要带着“外面每一层的不变式过了这一句还成立”。分岔的地方还要把跟着缓冲区挪过的关系一层层对回来。
+        "buffer" => {
+            let (open, close) = ("if xs.len() < 64 { xs.push(1); for _ in 0..1 { ".repeat(n), "} } ".repeat(n));
+            return format!("probe t(line: Str max 1) -> Int budget steps 100_000, bytes 2K total {{ let mut xs: [Int; max 64] = []; xs.push(line.len()); {open}if xs[0] > 0 {{ return 1; }} {close}xs.len() }}");
+        }
         // 自己定义的类型：造一个值、里面再造一个、取成员、拆开，一层套一层。语法上一直深到上限。
         "own" => {
             types = " enum Kind { Nil, Num(Int) } struct Pair { left: Int, right: Int }".to_string();
@@ -116,7 +123,7 @@ pub fn shape(name: &str, n: usize) -> String {
     format!("check t() -> Finding {grants}budget steps 100_000{bytes} total {{ {body} }}{types}")
 }
 
-pub const SHAPES: [&str; 33] = ["own", "defs", "owngap", "fix", "receipt", "counter", "byte", "index", "array", "rel", "fn", "generic", "contract", "lets", "paren", "block", "not", "chain", "sum", "type", "some", "gap", "tuple", "if", "ifelse", "match", "for", "letelse", "mixed", "call", "lines", "cond", "narrow"];
+pub const SHAPES: [&str; 34] = ["buffer", "own", "defs", "owngap", "fix", "receipt", "counter", "byte", "index", "array", "rel", "fn", "generic", "contract", "lets", "paren", "block", "not", "chain", "sum", "type", "some", "gap", "tuple", "if", "ifelse", "match", "for", "letelse", "mixed", "call", "lines", "cond", "narrow"];
 
 /// 这种形状最深能写到几层（再深就被“太深了”拒掉）。
 pub fn deepest(name: &str) -> usize {

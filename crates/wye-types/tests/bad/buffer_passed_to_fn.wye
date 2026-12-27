@@ -1,0 +1,9 @@
+// 期望 8:11 缓冲区 `xs` 不能整个拿来用
+fn first(n: Int) -> Int {
+    n
+}
+
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 64 total {
+    let mut xs: [Int; max 4] = [];
+    first(xs)
+}

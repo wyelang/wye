@@ -6,7 +6,7 @@
 mod deep;
 
 use chitin::stack::{with_stack, STACK};
-use chitin_run::{fix_on_this_stack, run_on_this_stack, Finding, Outcome, Sandbox};
+use chitin_run::{call_on_this_stack, fix_on_this_stack, run_on_this_stack, Datum, Finding, Outcome, Sandbox};
 use deep::{deepest, shape, SHAPES};
 use wye_core::pack;
 
@@ -23,6 +23,14 @@ fn the_deepest_programs_are_checked_and_run_in_a_quarter_of_the_stack() {
         // 要靠变量之间的关系的那一种：理由是前端找的，跟着程序进包。
         wye_bounds::prove(&mut program).unwrap();
         let steps = with_stack(STACK / 4, move || -> Result<u64, String> {
+            // 探针装不进程序包：直接交给几丁，再照探针的办法调用。给它一个字节，缓冲区里第 0 个就是 1。
+            if program.is_probe() {
+                let admitted = chitin::check_on_this_stack(program).map_err(|e| format!("{e}"))?;
+                let (said, steps) = call_on_this_stack(&admitted, &["x"]);
+                assert_eq!(said, Ok(Datum::Int(1)));
+                assert!(steps <= admitted.steps());
+                return Ok(steps);
+            }
             let package = pack::encode(&program).ok_or("装不进程序包")?;
             drop(program);
             let admitted = chitin::admit_on_this_stack(&package).map_err(|e| format!("{e}"))?;

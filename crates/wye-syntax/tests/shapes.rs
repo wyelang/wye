@@ -161,7 +161,15 @@ fn arrays_and_indexing() {
     assert_eq!(body("let parts: [Str; max 8] = x;"), "(let parts (: (array Str 8)) x)");
     assert_eq!(body("let p: Option<[(Str, Int); max 2]> = None;"), "(let p (: (Option (array (tuple Str Int) 2))) None)");
     assert_eq!(body("for p in [a, b] { }"), "(for p (array a b) (block))");
-    assert!(err("[]").msg.contains("至少要有一个成员"));
+    // 空的 `[]` 读得进来：它只用来声明缓冲区，别处能不能用是类型检查的事。
+    assert_eq!(expr("[]"), "(array)");
+    assert_eq!(body("let mut xs: [Int; max 64] = [];"), "(let-mut xs (: (array Int 64)) (array))");
+    // 改缓冲区里的一个成员是一句话；往里加一个，语法上就是一句方法调用。
+    assert_eq!(body("xs[i + 1] = a[0];"), "(put xs (+ i 1) (index a 0))");
+    assert_eq!(body("xs.push(1);"), "(.push xs 1)");
+    assert!(err("xs[0] += 1;").msg.contains("改缓冲区里的成员只能用 `=`"));
+    assert!(err("f(x)[0] = 1;").msg.contains("要改成员的只能是一个变量"));
+    assert!(err("a[0][1] = 1;").msg.contains("要改成员的只能是一个变量"));
     assert!(err("a[]").msg.contains("下标里要写取第几个"));
     assert!(err("a[1, 2]").msg.contains("`]`"));
     assert!(err("[1, 2").msg.contains("文件到这里就结束了") || err("[1, 2").msg.contains("`]`"));

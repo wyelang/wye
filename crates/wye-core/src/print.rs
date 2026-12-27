@@ -71,6 +71,8 @@ pub fn program(p: &Program) -> S {
                     What::Requires(k) => format!("requires-{k}"),
                     What::Ensures(k) => format!("ensures-{k}"),
                     What::Index => "index".to_string(),
+                    What::Room => "room".to_string(),
+                    What::Place => "place".to_string(),
                     What::Kept(k) => format!("kept-{k}"),
                 };
                 S::list(&format!("@{}", proof.node), [S::atom(what), S::atom(proof.mu.to_string())].into_iter().chain(proof.terms.iter().map(cited)))
@@ -165,6 +167,8 @@ fn stmt(s: &Stmt) -> S {
             S::list("for", [pat(p), it, block(body)])
         }
         Stmt::Assign { local: id, value } => S::list("set", [local(*id), expr(value)]),
+        Stmt::Push { local: id, value } => S::list("push", [local(*id), expr(value)]),
+        Stmt::Put { local: id, index, value } => S::list("put", [local(*id), expr(index), expr(value)]),
         Stmt::Expr(e) => expr(e),
     }
 }

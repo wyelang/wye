@@ -1,0 +1,5 @@
+// 期望 3:18 缓冲区里放不了 [Int; max 2]
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 64 total {
+    let mut xs: [[Int; max 2]; max 4] = [];
+    0
+}

@@ -1,0 +1,5 @@
+// 期望 3:40 else 永远用不到
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 64 total {
+    let mut xs: [Int; max 4] = [] else { return 0; };
+    xs.len()
+}

@@ -1,0 +1,8 @@
+// 期望 5:17 往缓冲区 `xs` 里加的时候，看不出它还没满：它最多放 4 个
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 64 total {
+    let mut xs: [Int; max 4] = [];
+    for word in line.split(" ") {
+        xs.push(word.len());
+    }
+    xs.len()
+}

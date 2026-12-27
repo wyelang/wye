@@ -1,0 +1,5 @@
+// 期望 4:12 `.len()` 用不着这个参数
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 64 total {
+    let mut xs: [Int; max 4] = [];
+    xs.len(1)
+}

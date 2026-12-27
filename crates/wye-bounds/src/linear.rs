@@ -10,6 +10,9 @@
 //! 可变的整数变量本来不进关系。只看范围和不可变变量过不了的程序，再试一次“算上可变的变量”（`Program::moving`）：
 //! 提到它的关系到它下一次被赋值为止。要把一条关系带进循环，得有不变式（[`wye_core::ir::Invariant`]）——
 //! 也是这里找（`bounds.rs` 的 `propose`）、两边核对：进循环时成立，转一圈以后还成立。
+//!
+//! 缓冲区（S24，放在可变变量里的数组）：在式子里它代表“现在有几个成员”，是一个只会变大的数。用了缓冲区的程序
+//! 总是算上可变的变量。
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -21,7 +24,7 @@ use wye_core::ty::Ty;
 use wye_core::walk;
 
 /// 一次式子：几个变量各乘上系数，加上一个常数。变量只能是 `Int` 变量（可变的只在 `Program::moving` 的程序里算），
-/// 或者放着数组的变量——那说的是数组的长度。
+/// 或者放着数组的变量——那说的是数组的长度（缓冲区的话，是它现在的长度），或者放着文字的不可变变量——那说的是它有多少字节。
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Lin {
     /// 按变量编号从小到大排，系数不是 0。
@@ -89,8 +92,9 @@ pub(crate) fn lin(program: &Program, e: &Expr) -> Option<Lin> {
         ExprKind::Int(v) => Some(Lin::constant(i128::from(*v))),
         ExprKind::Local(id) => program.locals.get(*id as usize).filter(|l| l.ty == Ty::Int && (!l.mutable || program.moving)).map(|_| Lin::var(*id)),
         // 数组造出来就不变，放它的变量也不可变：它的长度和一个不可变的整数一样，走到哪里都是同一个数。
+        // 缓冲区（可变的变量里的数组）的长度会变：和可变的整数一样，只在算上可变变量的程序里认。
         ExprKind::Call(Func::ArrayLen, args) => match args.as_slice() {
-            [Expr { kind: ExprKind::Local(id), .. }] => program.locals.get(*id as usize).filter(|l| !l.mutable && matches!(l.ty, Ty::Array(..))).map(|_| Lin::var(*id)),
+            [Expr { kind: ExprKind::Local(id), .. }] => program.locals.get(*id as usize).filter(|l| matches!(l.ty, Ty::Array(..)) && (!l.mutable || program.moving)).map(|_| Lin::var(*id)),
             _ => None,
         },
         // 文字也一样：不可变的变量里的那段文字，有多少字节走到哪里都是同一个数。可变的变量不算。
@@ -375,8 +379,13 @@ impl Notes {
         if !program.moving && !program.invariants.is_empty() {
             return Err("关系里不算可变变量的程序，不能带不变式");
         }
+        // 缓冲区的长度是个会变的数：用了它的程序只有算上可变变量的那一种写法。
+        let buffers = program.uses_buffers();
+        if buffers && !program.moving {
+            return Err("用了缓冲区的程序，关系里要算上可变的变量");
+        }
         // 不带理由的话，算不算可变变量没有两样：那样的程序只有不算的那一种写法。（正在找的时候还没有，不算错。）
-        if program.moving && program.proofs.is_empty() && !seek {
+        if program.moving && program.proofs.is_empty() && !seek && !buffers {
             return Err("关系里算上了可变的变量，却一条理由也没有带");
         }
         if program.invariants.len() > MAX_INVARIANTS {
@@ -389,9 +398,9 @@ impl Notes {
             if inv.node as usize >= ids.len() {
                 return Err("有一条不变式挂的地方不在程序里");
             }
-            // 各项按变量排、不重复、系数不是 0；说的只能是整数变量，或者放数组、放文字的不可变变量（它的长度）。
+            // 各项按变量排、不重复、系数不是 0；说的只能是整数变量，放数组的变量（它的长度；可变的就是缓冲区），或者放文字的不可变变量（它的字节数）。
             let sorted = inv.terms.windows(2).all(|w| w[0].0 < w[1].0);
-            let numbers = inv.terms.iter().all(|(id, c)| *c != 0 && program.locals.get(*id as usize).is_some_and(|l| l.ty == Ty::Int || (!l.mutable && matches!(l.ty, Ty::Array(..) | Ty::Str))));
+            let numbers = inv.terms.iter().all(|(id, c)| *c != 0 && program.locals.get(*id as usize).is_some_and(|l| l.ty == Ty::Int || matches!(l.ty, Ty::Array(..)) || (!l.mutable && l.ty == Ty::Str)));
             if inv.terms.is_empty() || inv.terms.len() > MAX_TERMS || !sorted || !numbers {
                 return Err("有一条不变式写得不成样子");
             }

@@ -245,7 +245,11 @@ impl Cx<'_> {
                 self.held = entry;
                 Ok(())
             }
-            Stmt::Assign { value, .. } => self.expr(value),
+            Stmt::Assign { value, .. } | Stmt::Push { value, .. } => self.expr(value),
+            Stmt::Put { index, value, .. } => {
+                self.expr(index)?;
+                self.expr(value)
+            }
             Stmt::Expr(e) => self.expr(e),
         }
     }

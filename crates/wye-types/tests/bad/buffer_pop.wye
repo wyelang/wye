@@ -1,0 +1,7 @@
+// 期望 5:19 缓冲区没有 `pop`
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 64 total {
+    let mut xs: [Int; max 4] = [];
+    xs.push(1);
+    let last = xs.pop();
+    xs.len()
+}

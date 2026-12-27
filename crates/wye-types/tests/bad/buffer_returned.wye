@@ -1,0 +1,6 @@
+// 期望 5:5 缓冲区 `xs` 不能整个拿来用
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 64 total {
+    let mut xs: [Int; max 4] = [];
+    xs.push(1);
+    xs
+}

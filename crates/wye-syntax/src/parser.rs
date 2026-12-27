@@ -956,15 +956,27 @@ impl Parser {
                         _ => None,
                     };
                     if let Some(op) = op {
-                        let target = match expr.kind {
-                            ExprKind::Path(mut segs) if segs.len() == 1 && !starts_upper(&segs[0].name) => segs.remove(0),
-                            ExprKind::Index { .. } => return Err(Diag::new(expr.span, "数组的成员不能改").hint("数组造出来就不变。要一组不一样的值，另写一个数组")),
+                        // `xs[i] = 值;`：改缓冲区里的一个成员。左边只能是「变量[下标]」。
+                        let (target, index) = match expr.kind {
+                            ExprKind::Path(mut segs) if segs.len() == 1 && !starts_upper(&segs[0].name) => (segs.remove(0), None),
+                            ExprKind::Index { recv, index } => match recv.kind {
+                                ExprKind::Path(mut segs) if segs.len() == 1 && !starts_upper(&segs[0].name) => (segs.remove(0), Some(*index)),
+                                _ => return Err(Diag::new(recv.span, "要改成员的只能是一个变量").hint("写成 变量[下标] = 值;，变量是一个缓冲区：let mut xs: [Int; max 64] = [];")),
+                            },
                             _ => return Err(Diag::new(expr.span, "赋值的左边只能是一个变量").hint("先用 let mut 声明变量，再给它赋值")),
                         };
+                        if index.is_some() && op != AssignOp::Set {
+                            let name = &target.name;
+                            return Err(Diag::new(self.span(), "改缓冲区里的成员只能用 `=`").hint(format!("把新的值整个写出来：{name}[i] = {name}[i] + 1;")));
+                        }
                         self.bump();
                         let value = self.expr()?;
                         self.semi()?;
-                        stmts.push(Stmt { span: start.to(self.prev_end()), kind: StmtKind::Assign { target, op, value } });
+                        let kind = match index {
+                            Some(index) => StmtKind::Put { target, index, value },
+                            None => StmtKind::Assign { target, op, value },
+                        };
+                        stmts.push(Stmt { span: start.to(self.prev_end()), kind });
                     } else if self.at(&Tok::RBrace) {
                         tail = Some(Box::new(expr));
                     } else {
@@ -1163,9 +1175,7 @@ impl Parser {
             }
             Tok::LBracket => {
                 self.bump();
-                if self.at(&Tok::RBracket) {
-                    return Err(Diag::new(start.to(self.span()), "数组里至少要有一个成员").hint("空的数组看不出成员是什么类型，也没有用处"));
-                }
+                // `[]` 读得进来：它只用来声明缓冲区（`let mut xs: [Int; max 64] = [];`），别处能不能用由类型那一层说。
                 ExprKind::Array(self.list(Tok::RBracket, " `]`", Self::expr)?)
             }
             Tok::LBrace => ExprKind::Block(self.block()?),

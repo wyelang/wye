@@ -1,0 +1,10 @@
+// 里面的函数用了缓冲区：探针引入得了，检查引入不了。
+fn count_words(line: Str) -> Int {
+    let mut words: [Str; max 8] = [];
+    for word in line.split(" ") {
+        if words.len() < 8 {
+            words.push(word);
+        }
+    }
+    words.len()
+}

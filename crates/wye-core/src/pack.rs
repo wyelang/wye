@@ -75,6 +75,10 @@ pub fn encode(p: &Program) -> Option<Vec<u8>> {
     if p.funcs.iter().any(|f| f.contract.as_ref().is_some_and(|c| c.needs.len() as u64 != u64::from(f.params))) {
         return None;
     }
+    // 缓冲区只有探针能用：格式里没有地方写它。
+    if p.uses_buffers() {
+        return None;
+    }
     // 公理是程序外面的代码，节点上没有：格式里没有地方写它。
     if p.funcs.iter().any(|f| f.outside.is_some()) {
         return None;
@@ -301,6 +305,8 @@ impl Writer {
                 self.num(u64::from(k));
             }
             What::Index => self.byte(5),
+            // 说缓冲区的理由写不进程序包（带缓冲区的程序走不到这里）：用一个没有人收的标签。
+            What::Room | What::Place => self.byte(0xff),
             What::Kept(k) => {
                 self.byte(6);
                 self.num(u64::from(k));
@@ -370,6 +376,8 @@ impl Writer {
                 self.byte(5);
                 self.expr(e);
             }
+            // 缓冲区的两种语句写不进程序包（带缓冲区的程序走不到这里）：用一个没有人收的标签。
+            Stmt::Push { .. } | Stmt::Put { .. } => self.byte(0xff),
         }
     }
 

@@ -50,7 +50,8 @@ pub fn exprs_and_loops<'a>(body: &'a Block, f: &mut dyn FnMut(&'a Expr, bool)) {
     block(body, false, f, &mut |_| {});
 }
 
-/// 这一段代码里的每个赋值语句（`x = …`，`x += …` 也是）：给哪个变量赋值，各调用一次 `f`。
+/// 这一段代码里的每个赋值语句（`x = …`，`x += …` 也是；往缓冲区里加一个也算——它的长度变了）：给哪个变量赋值，各调用一次 `f`。
+/// 改缓冲区里的一个成员不算：长度没变，关系里说的只有长度。
 /// 调用到的函数不跟进去——函数改不了别人的变量。
 pub fn assigned_in(body: &Block, f: &mut dyn FnMut(LocalId)) {
     block(body, false, &mut |_, _| {}, &mut |b| assigned_here(b, f));
@@ -63,7 +64,7 @@ pub fn assigned(e: &Expr, f: &mut dyn FnMut(LocalId)) {
 
 fn assigned_here(b: &Block, f: &mut dyn FnMut(LocalId)) {
     for s in &b.stmts {
-        if let Stmt::Assign { local, .. } = s {
+        if let Stmt::Assign { local, .. } | Stmt::Push { local, .. } = s {
             f(*local);
         }
     }
@@ -90,7 +91,11 @@ fn block<'a>(b: &'a Block, inside: bool, f: &mut dyn FnMut(&'a Expr, bool), g: &
                 }
                 block(body, true, f, g);
             }
-            Stmt::Assign { value, .. } => expr(value, inside, f, g),
+            Stmt::Assign { value, .. } | Stmt::Push { value, .. } => expr(value, inside, f, g),
+            Stmt::Put { index, value, .. } => {
+                expr(index, inside, f, g);
+                expr(value, inside, f, g);
+            }
             Stmt::Expr(e) => expr(e, inside, f, g),
         }
     }

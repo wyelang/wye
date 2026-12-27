@@ -1,0 +1,5 @@
+// 期望 3:5 要改成员的只能是一个变量
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 64 total {
+    line.trim()[0] = 1;
+    0
+}

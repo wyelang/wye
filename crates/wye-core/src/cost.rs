@@ -92,11 +92,13 @@ pub fn held(ty: &Ty) -> u64 {
 /// 程序里的数组一共最多占多少字节：每个变量一份，每个表达式一份（读变量的那种不算——它手里的就是变量里放着的那一份）。
 ///
 /// 为什么这就够了：任何时刻还活着的数组，要么放在某个变量里，要么是某个表达式刚算出来、还没交给上一层的值。
-/// 没有递归，同一个变量、同一个表达式同一时刻只有一个值；放数组的变量都不可变，读出来的值活不过变量自己。
+/// 没有递归，同一个变量、同一个表达式同一时刻只有一个值；放数组的变量不可变的，读出来的值活不过变量自己；
+/// 可变的（缓冲区）不能整个读出来，只能一个一个取，地方就是变量自己的那一份：上限乘一个成员的宽度。
 pub fn array_bytes(p: &Program) -> u64 {
     let mut total = p.locals.iter().map(|l| held(&l.ty)).fold(0, u64::saturating_add);
     crate::walk::exprs(p, &mut |e| {
-        if !matches!(e.kind, ExprKind::Local(_)) {
+        // 缓冲区开头的那个空数组里什么都没有：地方算在放它的变量名下。
+        if !matches!(&e.kind, ExprKind::Local(_)) && !matches!(&e.kind, ExprKind::Array(items) if items.is_empty()) {
             total = total.saturating_add(held(&e.ty));
         }
     });

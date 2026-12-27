@@ -1,0 +1,6 @@
+// 期望 4:13 `push` 的参数直接写值，不写名字
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 64 total {
+    let mut xs: [Int; max 4] = [];
+    xs.push(value: 1);
+    xs.len()
+}

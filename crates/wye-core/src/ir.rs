@@ -208,6 +208,10 @@ pub enum What {
     Ensures(u32),
     /// 这个表达式是下标：它比那个数组的长度小（`下标 - 长度 + 1 ≤ 0`）。
     Index,
+    /// 这个表达式是 `push` 进缓冲区的那个值：这时候缓冲区还没满（`长度 - 上限 + 1 ≤ 0`）。
+    Room,
+    /// 这个表达式是 `xs[i] = 值` 的那个值：下标比缓冲区现在的长度小（`下标 - 长度 + 1 ≤ 0`）。
+    Place,
     /// 这个表达式是一句赋值的右边：不变式表里的第几条，过了这一句还成立（把里面被赋值的变量换成新的值，还是 ≤ 0）。
     /// 要排在最后：同一个表达式上的这一种理由是连着的一段。
     Kept(u32),
@@ -260,6 +264,19 @@ impl Program {
             }
         });
         found
+    }
+
+    /// 程序有没有缓冲区（S24）：放数组的可变变量。只有探针能用；程序包里装不下。
+    pub fn uses_buffers(&self) -> bool {
+        self.locals.iter().any(Local::is_buffer)
+    }
+
+    /// 第 `id` 个变量是不是缓冲区。
+    pub fn buffer(&self, id: LocalId) -> Option<(&Ty, u32)> {
+        match self.locals.get(id as usize) {
+            Some(Local { mutable: true, ty: Ty::Array(item, max), .. }) => Some((item, *max)),
+            _ => None,
+        }
     }
 
     /// 程序有没有自己定义类型（S23）。
@@ -363,6 +380,13 @@ pub struct Local {
     pub mutable: bool,
 }
 
+impl Local {
+    /// 缓冲区：放在可变变量里的数组。能往里加、能改其中一个；长度会变，所以它只能按下标取、问长度，不能整个拿来当值。
+    pub fn is_buffer(&self) -> bool {
+        self.mutable && matches!(self.ty, Ty::Array(..))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Block {
     pub stmts: Vec<Stmt>,
@@ -377,6 +401,10 @@ pub enum Stmt {
     Let { pat: Pat, init: Expr, else_: Option<Block> },
     For { pat: Pat, iter: Iter, body: Block, at: At },
     Assign { local: LocalId, value: Expr },
+    /// `xs.push(值);`：往缓冲区的末尾加一个。`local` 是可变的数组变量；核对的时候要看得出它还没满。
+    Push { local: LocalId, value: Expr },
+    /// `xs[下标] = 值;`：改缓冲区里已有的一个。下标要比它现在的长度小。
+    Put { local: LocalId, index: Expr, value: Expr },
     /// 类型是 `Unit` 或 `Never`：别的值不能丢。
     Expr(Expr),
 }

@@ -1,0 +1,6 @@
+// 期望 4:11 改缓冲区里的成员只能用 `=`
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 64 total {
+    let mut xs: [Int; max 4] = [];
+    xs[0] += 1;
+    0
+}

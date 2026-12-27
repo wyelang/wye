@@ -1,0 +1,5 @@
+// 期望 3:18 数组里至少要有一个成员
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 64 total {
+    let mut xs = [];
+    0
+}

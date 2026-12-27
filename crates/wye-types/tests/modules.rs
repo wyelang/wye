@@ -99,6 +99,11 @@ fn the_modules_used_by_the_bad_cases_are_what_they_claim() {
     assert_eq!(alone("knot").unwrap_err(), "类型 `Node` 里面又有它自己");
     // 只有类型的文件也是模块。
     assert!(alone("many_a").unwrap().is_empty() && alone("many_b").unwrap().is_empty());
+    // 函数里用了缓冲区的模块，单独查过得了：能不能用，要看是谁引入它。
+    assert_eq!(alone("buffered").unwrap(), ["buffered::count_words"]);
+    let probe = "use buffered::{count_words};\nprobe t(line: Str max 64) -> Int budget steps 100, bytes 128 total { count_words(line) }";
+    let program = check_sources(&mut Sources::new("main.wye", probe), &find).unwrap();
+    assert!(program.uses_buffers() && names(&program) == ["buffered::count_words"]);
 }
 
 #[test]

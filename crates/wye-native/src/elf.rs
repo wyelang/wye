@@ -59,6 +59,9 @@ impl Bytes {
     }
 }
 
+/// 自己就能跑的程序，探针最多用这么多栈：4 MB。系统给主线程的通常是 8 MB，留一半。
+pub const MAX_OWN_STACK: u64 = 4 << 20;
+
 /// 一个自己就能跑的 Linux 程序（x86-64，静态的，不依赖任何库）：
 /// 命令行上给它探针的各段文字，它把结果印出来。
 ///
@@ -69,6 +72,13 @@ pub fn executable(native: &Native) -> R<Vec<u8>> {
         return Err(format!(
             "{} 用了公理 `{}`：函数体在程序外面，自己就能跑的程序里没有地方放它。出给链接器的文件（不带 --exe），和给出 wye_axiom_{} 的代码接在一起",
             native.name, called.name, called.name
+        ));
+    }
+    // 这个程序用的是系统给主线程的那一块栈（Linux 上通常 8 MB），自己不另开：帧比它大的探针跑起来就是崩掉，所以不出。
+    if native.stack > MAX_OWN_STACK {
+        return Err(format!(
+            "{} 最多要用 {} 字节的栈：自己就能跑的程序用的是系统给的那一块（通常 8 MB），放不下。出给链接器的文件（不带 --exe），接进一个自己备好了这么大的栈的程序里；或者把缓冲区的 max 写小一些",
+            native.name, native.stack
         ));
     }
     let (code, start) = show::program(native)?;

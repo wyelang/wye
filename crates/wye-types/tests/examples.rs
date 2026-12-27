@@ -46,7 +46,11 @@ fn calls(p: &Program) -> Vec<Func> {
                     }
                     block(body, out);
                 }
-                Stmt::Assign { value, .. } => expr(value, out),
+                Stmt::Assign { value, .. } | Stmt::Push { value, .. } => expr(value, out),
+                Stmt::Put { index, value, .. } => {
+                    expr(index, out);
+                    expr(value, out);
+                }
                 Stmt::Expr(e) => expr(e, out),
             }
         }
@@ -114,7 +118,7 @@ fn all_examples_type_check() {
     }
     // 探针的样例在 examples/probes/ 里：不碰系统，只读一行文字。
     let probes = examples_in("probes");
-    assert_eq!(probes.len(), 8);
+    assert_eq!(probes.len(), 10);
     for (name, text) in &probes {
         let core = check_source(text).unwrap_or_else(|d| panic!("{}", d.render(&Source::new(text), name)));
         assert!(core.is_probe() && core.contract.total && core.contract.steps.is_some(), "{name}");

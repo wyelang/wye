@@ -1,0 +1,11 @@
+// 期望 3:13 缓冲区只能用在探针里
+fn count(n: Int) -> Int {
+    let mut xs: [Int; max 4] = [];
+    xs.push(n);
+    xs.len()
+}
+
+check t() -> Finding total {
+    if count(1) > 0 { }
+    Finding::pass()
+}

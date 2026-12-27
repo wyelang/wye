@@ -478,6 +478,10 @@ mod tests {
             c(|a| a.mov(R9, Rax), &[0x49, 0x89, 0xC1], "mov r9,rax"),
             c(|a| a.alu(Alu::Add, R8, Rcx), &[0x49, 0x01, 0xC8], "add r8,rcx"),
             c(|a| a.load(R8, at(Rbp, 16)), &[0x4C, 0x8B, 0x85, 16, 0, 0, 0], "mov r8,QWORD PTR [rbp+0x10]"),
+            // 往缓冲区里写一个成员用到的那几种。
+            c(|a| a.lea(Rdi, at2(Rbp, Rax, 24)), &[0x48, 0x8D, 0xBC, 0x05, 24, 0, 0, 0], "lea rdi,[rbp+rax*1+0x18]"),
+            c(|a| a.load(Rcx, at(Rbp, 16)), &[0x48, 0x8B, 0x8D, 16, 0, 0, 0], "mov rcx,QWORD PTR [rbp+0x10]"),
+            c(|a| a.store(at(Rdi, 8), Rcx), &[0x48, 0x89, 0x8F, 8, 0, 0, 0], "mov QWORD PTR [rdi+0x8],rcx"),
         ]
     }
 

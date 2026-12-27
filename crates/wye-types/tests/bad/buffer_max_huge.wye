@@ -1,0 +1,5 @@
+// 期望 3:27 要写 1 到 65536 之间的数
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 64 total {
+    let mut xs: [Int; max 65537] = [];
+    0
+}

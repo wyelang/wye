@@ -11,7 +11,7 @@ use std::sync::Arc;
 use wye_core::cost::MAX_PARAMS;
 use wye_core::expand;
 use wye_core::ir::{self, At, LocalId};
-use wye_core::rules::{self, MAX_ARRAY, MAX_AXIOMS, MAX_AXIOM_STEPS, MAX_FUNCS, MAX_RELS};
+use wye_core::rules::{self, MAX_ARRAY, MAX_AXIOMS, MAX_AXIOM_STEPS, MAX_BUFFER, MAX_FUNCS, MAX_RELS};
 use wye_core::stdlib::{self, Field, Func, Variant};
 use wye_core::ty::{DefError, Ty, TypeDef, VariantDef, MAX_FIELDS, MAX_TUPLE, MAX_TYPES, MAX_TY_DEPTH, MAX_TY_NODES, MAX_VARIANTS};
 use wye_core::walk;
@@ -54,6 +54,17 @@ fn once_name(ty: &Ty) -> &'static str {
 
 /// 数组的成员只能是什么。
 const ITEMS: &str = "数组的成员只能是数据：Int、Bool、Str，和由它们拼成的 Option、Result、元组、自己定义的类型";
+
+/// 缓冲区怎么声明。
+const BUFFER_SHAPE: &str = "缓冲区写成 let mut xs: [Int; max 64] = [];：类型要写明，一开始是空的，再用 xs.push(值); 一个一个往里加";
+
+/// 缓冲区能做什么。
+const BUFFER_USES: &str = "缓冲区能做的只有四样：xs.push(值);（往后加一个）、xs[i] = 值;（改一个）、xs[i]（取一个）、xs.len()（现在有几个）";
+
+/// 缓冲区写在了检查或者修复里。
+fn probes_only(span: Span) -> Diag {
+    Diag::new(span, "缓冲区只能用在探针里").hint("检查和修复是装进程序包、交给别的机器去跑的，缓冲区还装不进程序包。要存一组值，用数组：….collect(max: N)，最多 256 个，造出来就不变")
+}
 
 /// 泛型函数照着用到的类型各出一份。所有泛型函数加起来最多出这么多份。
 pub const MAX_INSTANCES: usize = 256;
@@ -180,7 +191,7 @@ pub fn module_program_on_this_stack(module: &ast::Module, others: &[ast::Module]
     instances(&mut cx, &mut units)?;
     // 没有程序体：一个空壳，只为了把函数照平常的办法排好、量一遍大小。
     let shell = ir::Program { name: module.name.clone(), at: At::default(), params: Vec::new(), ret: Ty::Finding, contract: ir::Contract::default(), types: Vec::new(), locals: Vec::new(), funcs: Vec::new(), body: ir::Block { stmts: Vec::new(), tail: None, ty: Ty::Unit }, proofs: Vec::new(), moving: false, invariants: Vec::new() };
-    link(shell, units.into_iter().flatten().collect(), Vec::new(), &cx.sigs, module.funcs.len(), false, &cx.tnames)
+    link(shell, units.into_iter().flatten().collect(), Vec::new(), &cx.sigs, module.funcs.len(), false, true, &cx.tnames)
 }
 
 /// 一起查的一个文件：程序自己，或者一个模块。
@@ -214,7 +225,7 @@ fn program(file: &ast::File, modules: &[ast::Module], available: bool) -> R<ir::
     all_called(&units, &calls, &cx.sigs, file.funcs.len())?;
     acyclic(&units, &cx.sigs)?;
     instances(&mut cx, &mut units)?;
-    link(program, units.into_iter().flatten().collect(), calls, &cx.sigs, file.funcs.len(), true, &cx.tnames)
+    link(program, units.into_iter().flatten().collect(), calls, &cx.sigs, file.funcs.len(), true, c.probe, &cx.tnames)
 }
 
 /// 程序自己定义的函数都要被调用到。泛型函数照着某几种类型出的那一份被调用了，就算它被调用了。
@@ -270,7 +281,7 @@ fn instances(cx: &mut Cx, units: &mut Vec<Option<Unit>>) -> R<()> {
 /// 第 0 个文件是要查的那个（程序，或者单独查的模块），它的函数排在总表的最前面。
 /// 给出的 `Cx` 里，看得见的是第 0 个文件的那些。
 fn prepare<'a>(files: &[Source<'a>], check: Option<&ast::Check>, available: bool) -> R<(Cx<'a>, Vec<usize>)> {
-    let mut cx = Cx { locals: Vec::new(), vars: Vec::new(), scopes: Vec::new(), loops: 0, fuel: exhaust::FUEL, ret: Ty::Finding, fix: check.is_some_and(|c| c.fix), sigs: Vec::new(), defs: Vec::new(), bound: Vec::new(), open: false, comparable: Vec::new(), compared: Vec::new(), calls: Vec::new(), params: 0, files: Vec::new(), file: 0, modules: files.iter().filter_map(|f| f.module.map(str::to_string)).collect(), tdecls: Vec::new(), tdefs: Vec::new(), tnames: Vec::new(), tfiles: Vec::new(), owners: files.iter().map(|f| f.module.map(str::to_string)).collect() };
+    let mut cx = Cx { locals: Vec::new(), vars: Vec::new(), scopes: Vec::new(), loops: 0, fuel: exhaust::FUEL, ret: Ty::Finding, fix: check.is_some_and(|c| c.fix), probe: check.is_none_or(|c| c.probe), buffer: None, sigs: Vec::new(), defs: Vec::new(), bound: Vec::new(), open: false, comparable: Vec::new(), compared: Vec::new(), calls: Vec::new(), params: 0, files: Vec::new(), file: 0, modules: files.iter().filter_map(|f| f.module.map(str::to_string)).collect(), tdecls: Vec::new(), tdefs: Vec::new(), tnames: Vec::new(), tfiles: Vec::new(), owners: files.iter().map(|f| f.module.map(str::to_string)).collect() };
     // 每句 use 指的是哪个文件。
     let targets: Vec<Vec<usize>> = (0..files.len()).map(|i| targets(files, i, available)).collect::<R<_>>()?;
     // 类型在前：函数的参数、返回值里要用到它们。
@@ -964,7 +975,11 @@ fn conditions<'a>(e: &'a ast::Expr, word: &str, example: &str, out: &mut Vec<Con
 /// `units` 按总表的编号排，最前面的 `own` 个是这个文件自己定义的，后面是读进来的模块里的。
 /// 模块里的函数只带用得到的。`whole` 是说这是一个完整的程序（不是单独查的模块）：
 /// 它自己定义的函数都要被调用到，接好以后的函数个数有上限。
-fn link(mut program: ir::Program, units: Vec<Unit>, calls: Vec<(usize, Span)>, sigs: &[Sig], own: usize, whole: bool, names: &[String]) -> R<ir::Program> {
+///
+/// `buffers` 是说函数里能不能有缓冲区：探针和单独查的模块可以；检查和修复不行——模块里的函数用了缓冲区，
+/// 要到这里知道了是谁在用它，才说得出来。
+#[allow(clippy::too_many_arguments)]
+fn link(mut program: ir::Program, units: Vec<Unit>, calls: Vec<(usize, Span)>, sigs: &[Sig], own: usize, whole: bool, buffers: bool, names: &[String]) -> R<ir::Program> {
     if units.is_empty() {
         retype(&mut program, names)?;
         return Ok(program);
@@ -1007,6 +1022,9 @@ fn link(mut program: ir::Program, units: Vec<Unit>, calls: Vec<(usize, Span)>, s
     for k in order {
         let Some(unit) = units[k].take() else { continue };
         let sig = &sigs[k];
+        if let Some(span) = unit.buffer.filter(|_| !buffers) {
+            return Err(probes_only(span));
+        }
         let mut body = unit.body;
         renumber_block(&mut body, program.locals.len() as LocalId, &index);
         let outside = sig.axiom;
@@ -1134,7 +1152,11 @@ fn retype_block(b: &mut ir::Block, to: &dyn Fn(&Ty) -> Ty) {
                 }
                 retype_block(body, to);
             }
-            ir::Stmt::Assign { value, .. } => retype_expr(value, to),
+            ir::Stmt::Assign { value, .. } | ir::Stmt::Push { value, .. } => retype_expr(value, to),
+            ir::Stmt::Put { index, value, .. } => {
+                retype_expr(index, to);
+                retype_expr(value, to);
+            }
             ir::Stmt::Expr(e) => retype_expr(e, to),
         }
     }
@@ -1222,8 +1244,13 @@ fn renumber_block(b: &mut ir::Block, base: LocalId, index: &[u32]) {
                 }
                 renumber_block(body, base, index);
             }
-            ir::Stmt::Assign { local, value } => {
+            ir::Stmt::Assign { local, value } | ir::Stmt::Push { local, value } => {
                 *local += base;
+                renumber(value, base, index);
+            }
+            ir::Stmt::Put { local, index: at, value } => {
+                *local += base;
+                renumber(at, base, index);
                 renumber(value, base, index);
             }
             ir::Stmt::Expr(e) => renumber(e, base, index),
@@ -1304,6 +1331,7 @@ fn probe(cx: &mut Cx, c: &ast::Check, ret: Ty) -> R<ir::Program> {
         let got = if body.ty == Ty::Unit { "什么都没有".to_string() } else { format!("是 {}", body.ty) };
         return Err(Diag::new(span, format!("探针最后要给出一个 {ret}，这里{got}")).hint("最后一行写上要交出去的值，不带分号"));
     }
+    cx.buffer = None;
     let locals = cx.finish()?;
     Ok(ir::Program { name: c.name.name.clone(), at: at(c.name.span), params: c.params.iter().map(|p| p.max).collect(), ret, contract: contract(&c.contract), types: Vec::new(), locals, funcs: Vec::new(), body, proofs: Vec::new(), moving: false, invariants: Vec::new() })
 }
@@ -1359,6 +1387,10 @@ struct Cx<'a> {
     ret: Ty,
     /// 要查的是一项修复：只有它里面能动手、能给出修复的结论。
     fix: bool,
+    /// 要查的是一个探针，或者是单独查一个模块：它自己的文件里能有缓冲区。
+    probe: bool,
+    /// 现在查的这一段里头一个缓冲区是在哪里声明的。
+    buffer: Option<Span>,
     /// 总表：程序自己定义的函数排在最前面，后面是读进来的各个模块里的。
     ///
     /// 再后面是泛型函数照着用到的类型出的各份（`Sig::of`），用到一种添一个。
@@ -1478,6 +1510,8 @@ struct Unit {
     locals: Vec<ir::Local>,
     body: ir::Block,
     calls: Vec<(usize, Span)>,
+    /// 它里面头一个缓冲区是在哪里声明的。没有就是 `None`。
+    buffer: Option<Span>,
 }
 
 fn at(span: Span) -> At {
@@ -1676,7 +1710,7 @@ impl<'a> Cx<'a> {
         // 公理没有函数体可查：它的变量就是那几个参数。
         if sig.axiom.is_some() {
             let locals = params.into_iter().map(|(name, ty)| ir::Local { name, ty, mutable: false }).collect();
-            return Ok(Unit { locals, body: ir::Block { stmts: Vec::new(), tail: None, ty: Ty::Unit }, calls: Vec::new() });
+            return Ok(Unit { locals, body: ir::Block { stmts: Vec::new(), tail: None, ty: Ty::Unit }, calls: Vec::new(), buffer: None });
         }
         self.bound = match &sig.of {
             Some((def, types)) => self.sigs[*def].generics.iter().copied().zip(types.iter().cloned()).collect(),
@@ -1708,7 +1742,7 @@ impl<'a> Cx<'a> {
         self.bound.clear();
         self.open = false;
         self.comparable.clear();
-        Ok(Unit { locals, body, calls: std::mem::take(&mut self.calls) })
+        Ok(Unit { locals, body, calls: std::mem::take(&mut self.calls), buffer: self.buffer.take() })
     }
 
     /// 泛型函数照着这几种类型出的那一份是总表里的第几个。还没有就添上：先只有签名，函数体等 `instances` 来查。
@@ -2005,6 +2039,7 @@ impl<'a> Cx<'a> {
             other => other.map(|(_, pair)| pair),
         };
         match first {
+            Some((v, l)) if l.is_buffer() => Err(Diag::new(v.span, format!("缓冲区 `{}` 只往里放，从来没有取出来过", l.name)).hint("用不上就把它和往里放的那几句一起删掉")),
             Some((v, l)) if l.mutable => Err(Diag::new(v.span, format!("`{}` 只被赋值，从来没有被读过", l.name)).hint("用不上就把它和给它赋值的那几句一起删掉")),
             Some((v, l)) => Err(Diag::new(v.span, format!("`{}` 拿到了值，却从来没有用过", l.name)).hint("用不上的值写成 `_`，比如 let (_, rest) = …; 或 for _ in 0..3 { … }")),
             None => Ok(()),
@@ -2132,6 +2167,12 @@ impl<'a> Cx<'a> {
     fn stmt(&mut self, s: &ast::Stmt) -> R<ir::Stmt> {
         match &s.kind {
             StmtKind::Let { mutable, pat, ty, init, else_ } => {
+                // `let mut xs: [T; max N] = [];`：一个缓冲区。
+                if let (true, Some(whole)) = (*mutable, ty) {
+                    if let TypeKind::Array { item, max } = &whole.kind {
+                        return self.buffer(pat, whole, item, max, init, else_.as_ref());
+                    }
+                }
                 let want = ty.as_ref().map(|t| self.resolve(t)).transpose()?;
                 let init_ir = self.value(init, want.as_ref())?;
                 if let Some(want) = &want {
@@ -2142,7 +2183,7 @@ impl<'a> Cx<'a> {
                     return Err(Diag::new(pat.span, format!("{what}不能放进可变的变量")).hint(format!("{what}拿到就不变，交出去一次就没有了。去掉 mut")));
                 }
                 if *mutable && init_ir.ty.has_array() {
-                    return Err(Diag::new(pat.span, "数组不能放进可变的变量").hint("数组造出来就不变。去掉 mut；要换一组值，另起一个名字"));
+                    return Err(Diag::new(pat.span, "数组不能放进可变的变量").hint(format!("数组造出来就不变。去掉 mut；要换一组值，另起一个名字。要一个一个往里加的是缓冲区，{BUFFER_SHAPE}")));
                 }
                 // else 里看不到这个 let 声明的变量，所以先查 else，再声明。
                 let else_ir = match else_ {
@@ -2178,6 +2219,10 @@ impl<'a> Cx<'a> {
                         (ir::Iter::Range(lo_ir, hi_ir), Ty::Int)
                     }
                     ast::Iter::Expr(e) => {
+                        if let Some(id) = self.buffer_of(e) {
+                            let xs = &self.locals[id as usize].name;
+                            return Err(Diag::new(e.span, format!("缓冲区 `{xs}` 不能直接遍历")).hint(format!("缓冲区的长度会变，要按下标走：for i in 0..{xs}.len() {{ let x = {xs}[i]; … }}")));
+                        }
                         let it = self.value(e, None)?;
                         let item = match &it.ty {
                             Ty::Seq(item) | Ty::Array(item, _) => (**item).clone(),
@@ -2211,6 +2256,9 @@ impl<'a> Cx<'a> {
             StmtKind::Assign { target, op, value } => {
                 let Some(id) = self.lookup(&target.name) else { return Err(self.no_such_var(target)) };
                 let local = &self.locals[id as usize];
+                if local.is_buffer() {
+                    return Err(Diag::new(target.span, format!("缓冲区 `{}` 不能整个换掉", target.name)).hint(format!("{BUFFER_USES}。要从头再来，另声明一个")));
+                }
                 if !local.mutable {
                     return Err(Diag::new(target.span, format!("`{}` 不能再赋值", target.name)).hint(format!("要改它的值，声明的时候写成 let mut {} = …;", target.name)));
                 }
@@ -2233,7 +2281,28 @@ impl<'a> Cx<'a> {
                 let old = ir::Expr { ty: Ty::Int, kind: ir::ExprKind::Local(id), at: at(target.span) };
                 Ok(ir::Stmt::Assign { local: id, value: ir::Expr { ty: Ty::Int, kind: ir::ExprKind::Binary(op, Box::new(old), Box::new(rhs)), at: at(s.span) } })
             }
+            StmtKind::Put { target, index, value } => {
+                let Some(id) = self.lookup(&target.name) else { return Err(self.no_such_var(target)) };
+                let (local, name) = (&self.locals[id as usize], &target.name);
+                let item = match &local.ty {
+                    Ty::Array(item, _) if local.mutable => (**item).clone(),
+                    Ty::Array(..) => return Err(Diag::new(target.span, "数组的成员不能改").hint(format!("数组造出来就不变。成员要改的话，把 `{name}` 声明成缓冲区：let mut {name}: [类型; max N] = []; 再用 {name}.push(值); 一个一个往里加"))),
+                    Ty::Str => return Err(Diag::new(target.span, "文字里的字节不能改").hint("文字造出来就不变。要的是其中一段，用 .substr(起点, 长度)")),
+                    other => return Err(Diag::new(target.span, format!("`{name}` 是 {other}，没有成员可改")).hint(format!("能写 变量[下标] = 值; 的只有缓冲区。{BUFFER_SHAPE}"))),
+                };
+                let index_ir = self.value(index, Some(&Ty::Int))?;
+                same(&index_ir.ty, &Ty::Int, value_span(index), "下标")?;
+                let value_ir = self.value(value, Some(&item))?;
+                same(&value_ir.ty, &item, value_span(value), &format!("缓冲区 `{name}` 的成员"))?;
+                Ok(ir::Stmt::Put { local: id, index: index_ir, value: value_ir })
+            }
             StmtKind::Expr(e) => {
+                // `xs.push(值);`：往缓冲区里加一个。它是一句话，不是表达式。
+                if let ExprKind::MethodCall { recv, name, args } = &e.kind {
+                    if let (Some(id), "push") = (self.buffer_of(recv), name.name.as_str()) {
+                        return self.push(id, args, name.span.to(e.span));
+                    }
+                }
                 let expr = self.expr(e, None)?;
                 if !matches!(expr.ty, Ty::Unit | Ty::Never) {
                     return Err(dropped(value_span(e), &expr.ty));
@@ -2286,6 +2355,21 @@ impl<'a> Cx<'a> {
                     (f.ret(None), ir::ExprKind::Call(f, self.args(f, args, e.span)?))
                 }
             }
+            ExprKind::MethodCall { recv, name, args } if self.buffer_of(recv).is_some() => {
+                let Some(id) = self.buffer_of(recv) else { return Err(Diag::new(recv.span, "这里要一个缓冲区")) };
+                let xs = self.locals[id as usize].name.clone();
+                match name.name.as_str() {
+                    "len" => {
+                        self.args(Func::ArrayLen, args, name.span.to(e.span))?;
+                        self.vars[id as usize].uses += 1;
+                        let whole = ir::Expr { ty: self.locals[id as usize].ty.clone(), kind: ir::ExprKind::Local(id), at: at(recv.span) };
+                        (Ty::Int, ir::ExprKind::Call(Func::ArrayLen, vec![whole]))
+                    }
+                    "push" => return Err(Diag::new(name.span.to(e.span), format!("`{xs}.push(…)` 是一句话，不交出值")).hint(format!("单独写成一句，后面带分号：{xs}.push(值);"))),
+                    "pop" | "remove" | "clear" | "truncate" | "drain" | "insert" => return Err(Diag::new(name.span, format!("缓冲区没有 `{}`", name.name)).hint(format!("缓冲区只往后加，不往外拿、不清空。{BUFFER_USES}。要当栈用，另拿一个可变的整数记着“现在用到第几个”"))),
+                    other => return Err(Diag::new(name.span, format!("缓冲区没有 `{other}` 这个方法")).hint(BUFFER_USES)),
+                }
+            }
             ExprKind::MethodCall { recv, name, args } => {
                 let recv_ir = self.value(recv, None)?;
                 let Some(f) = stdlib::method(&recv_ir.ty, &name.name) else { return Err(no_such_method(&recv_ir.ty, name)) };
@@ -2316,8 +2400,19 @@ impl<'a> Cx<'a> {
                     }
                     out.push(x);
                 }
-                let Some(first) = out.first() else { return Err(Diag::new(e.span, "数组里至少要有一个成员")) };
+                let Some(first) = out.first() else { return Err(Diag::new(e.span, "数组里至少要有一个成员").hint(format!("空的数组看不出成员是什么类型，也没有用处。空的 `[]` 只用来声明缓冲区，{BUFFER_SHAPE}"))) };
                 (Ty::array(first.ty.clone(), out.len() as u32), ir::ExprKind::Array(out))
+            }
+            ExprKind::Index { recv, index } if self.buffer_of(recv).is_some() => {
+                let Some(id) = self.buffer_of(recv) else { return Err(Diag::new(recv.span, "这里要一个缓冲区")) };
+                let item = match &self.locals[id as usize].ty {
+                    Ty::Array(item, _) => (**item).clone(),
+                    other => other.clone(),
+                };
+                self.vars[id as usize].uses += 1;
+                let index_ir = self.value(index, Some(&Ty::Int))?;
+                same(&index_ir.ty, &Ty::Int, value_span(index), "下标")?;
+                (item, ir::ExprKind::Index(id, Box::new(index_ir)))
             }
             ExprKind::Index { recv, index } => {
                 let recv_ir = self.value(recv, None)?;
@@ -2492,6 +2587,62 @@ impl<'a> Cx<'a> {
         Ok(ir::Expr { ty, kind, at: at(e.span) })
     }
 
+    /// 这个表达式是不是单单一个缓冲区变量的名字。
+    fn buffer_of(&self, e: &ast::Expr) -> Option<LocalId> {
+        let ExprKind::Path(segs) = &e.kind else { return None };
+        let [only] = segs.as_slice() else { return None };
+        self.lookup(&only.name).filter(|id| self.locals[*id as usize].is_buffer())
+    }
+
+    /// `let mut xs: [T; max N] = [];`：声明一个缓冲区。它的类型就是数组的类型，只是放在可变的变量里；
+    /// 最多几个成员可以比数组大得多，一开始总是空的。
+    fn buffer(&mut self, pat: &ast::Pat, whole: &ast::Type, item: &ast::Type, max: &ast::Max, init: &ast::Expr, else_: Option<&ast::Block>) -> R<ir::Stmt> {
+        let inner = self.resolve(item)?;
+        if !data(&inner) {
+            return Err(Diag::new(item.span, format!("缓冲区里放不了 {inner}")).hint(ITEMS));
+        }
+        if max.value == 0 || max.value > u64::from(MAX_BUFFER) {
+            return Err(Diag::new(max.span, format!("缓冲区最多几个成员，要写 1 到 {MAX_BUFFER} 之间的数")));
+        }
+        let ty = Ty::array(inner, max.value as u32);
+        if !ty.fits() {
+            return Err(too_big(whole.span));
+        }
+        if !matches!(pat.kind, PatKind::Bind(_)) {
+            return Err(Diag::new(pat.span, "缓冲区要用一个变量名接住").hint(BUFFER_SHAPE));
+        }
+        if !matches!(&init.kind, ExprKind::Array(items) if items.is_empty()) {
+            return Err(Diag::new(value_span(init), "缓冲区一开始是空的，等号后面只能写 `[]`").hint(format!("{BUFFER_SHAPE}。造出来就不变的那一种是数组，不带 mut")));
+        }
+        if let Some(b) = else_ {
+            return Err(Diag::new(b.span, "这个模式一定对得上，else 永远用不到").hint("去掉 else { … }"));
+        }
+        // 检查和修复自己的文件里：当场就说。模块里的函数要等知道了是谁在用它（`link`）。
+        if !self.probe && self.file == 0 {
+            return Err(probes_only(pat.span));
+        }
+        self.buffer.get_or_insert(pat.span);
+        let pat_ir = self.pattern(pat, &ty, true, false, &mut Vec::new())?;
+        Ok(ir::Stmt::Let { pat: pat_ir, init: ir::Expr { ty, kind: ir::ExprKind::Array(Vec::new()), at: at(init.span) }, else_: None })
+    }
+
+    /// `xs.push(值);`
+    fn push(&mut self, id: LocalId, args: &[ast::Arg], call: Span) -> R<ir::Stmt> {
+        let xs = self.locals[id as usize].name.clone();
+        let item = match &self.locals[id as usize].ty {
+            Ty::Array(item, _) => (**item).clone(),
+            other => other.clone(),
+        };
+        let usage = format!("写法：{xs}.push(值);");
+        let [arg] = args else { return Err(Diag::new(call, format!("`push` 要一个参数：要加进去的那个值，这里给了 {} 个", args.len())).hint(usage)) };
+        if let Some(name) = &arg.name {
+            return Err(Diag::new(name.span, "`push` 的参数直接写值，不写名字").hint(usage));
+        }
+        let value = self.value(&arg.value, Some(&item))?;
+        same(&value.ty, &item, value_span(&arg.value), &format!("缓冲区 `{xs}` 的成员"))?;
+        Ok(ir::Stmt::Push { local: id, value })
+    }
+
     /// 一个没带括号的名字：变量，或者不带成员的变体。
     fn path(&mut self, segs: &[ast::Ident], span: Span, want: Option<&Ty>) -> R<(Ty, ir::ExprKind)> {
         let Some(last) = segs.last() else { return Err(Diag::new(span, "这里少了一个名字")) };
@@ -2502,6 +2653,9 @@ impl<'a> Cx<'a> {
                     None => self.no_such_var(only),
                 });
             };
+            if self.locals[id as usize].is_buffer() {
+                return Err(Diag::new(span, format!("缓冲区 `{}` 不能整个拿来用", only.name)).hint(format!("{BUFFER_USES}。要把里面的东西交出去，一个一个取出来")));
+            }
             self.vars[id as usize].uses += 1;
             return Ok((self.locals[id as usize].ty.clone(), ir::ExprKind::Local(id)));
         }

@@ -225,6 +225,8 @@ pub enum StmtKind {
     Let { mutable: bool, pat: Pat, ty: Option<Type>, init: Expr, else_: Option<Block> },
     For { pat: Pat, iter: Iter, body: Block },
     Assign { target: Ident, op: AssignOp, value: Expr },
+    /// `xs[下标] = 值;`：改缓冲区里的一个成员。
+    Put { target: Ident, index: Expr, value: Expr },
     Expr(Expr),
 }
 

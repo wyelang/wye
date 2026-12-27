@@ -1,0 +1,6 @@
+// 期望 4:5 文字里的字节不能改
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 64 total {
+    let s = line.trim();
+    s[0] = 65;
+    s.len()
+}

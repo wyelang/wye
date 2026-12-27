@@ -173,6 +173,7 @@ fn stmt(s: &Stmt) -> S {
             };
             list(op, [atom(&target.name), expr(value)])
         }
+        StmtKind::Put { target, index, value } => list("put", [atom(&target.name), expr(index), expr(value)]),
         StmtKind::Expr(e) => expr(e),
     }
 }

@@ -101,7 +101,8 @@ impl Measure<'_> {
                     };
                     d.max(depth_of(pat)).max(self.block(body))
                 }
-                Stmt::Assign { value, .. } => self.expr(value),
+                Stmt::Assign { value, .. } | Stmt::Push { value, .. } => self.expr(value),
+                Stmt::Put { index, value, .. } => self.expr(index).max(self.expr(value)),
                 Stmt::Expr(e) => self.expr(e),
             };
             deep = deep.max(d);

@@ -354,6 +354,25 @@ impl Emit<'_> {
                 }
             }
             Stmt::Assign { local, value } => format!("{} = {}", self.var(*local), self.expr(value, depth)?),
+            // 缓冲区（一个可变的 `Vec`）。要加的值先算好放进一个名字里：它里面可能正读着这个缓冲区。
+            // 几丁核对过这时候还没满；这里照它最多放几个再比一遍，万一核对错了，也只是没有结果，不会越长越大。
+            Stmt::Push { local, value } => {
+                let (_, max) = self.p.buffer(*local).ok_or("往不是缓冲区的东西里加")?;
+                let all = self.var(*local);
+                format!("{{ let v = {}; if {all}.len() >= {max}usize {{ return Err(Refused::Broken); }} {all}.push(v) }}", self.expr(value, depth)?)
+            }
+            // 改的只能是已经放进去的成员：下标先算、值后算，和解释器一个先后。
+            Stmt::Put { local, index, value } => {
+                if self.p.buffer(*local).is_none() {
+                    return Err("改的不是缓冲区的成员".into());
+                }
+                let all = self.var(*local);
+                format!(
+                    "{{ let i = {}; let v = {}; match usize::try_from(i).ok().and_then(|i| {all}.get_mut(i)) {{ Some(slot) => *slot = v, None => return Err(Refused::Broken) }} }}",
+                    self.expr(index, depth)?,
+                    self.expr(value, depth)?
+                )
+            }
             Stmt::Expr(e) => self.expr(e, depth)?,
             Stmt::For { pat, iter, body, .. } => {
                 let (iter, item) = match iter {

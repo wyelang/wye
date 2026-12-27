@@ -1,0 +1,80 @@
+// 缩进的提纲摆成一棵树，放在一个缓冲区里：每一行是一个节点，记着它上一层是第几个节点（没有上一层的记 -1）。
+// 给出标题是 want 的那一行：（它最上面那一层祖先的标题，它下面直接挂着几行）。
+// 找不到、缩进超过 63 个空格、行数超过 256，是 None。
+//
+// 节点里记的下标是从缓冲区里取出来的数：取出来就只是一个数，什么范围都可能。
+// 所以每次拿它去取另一个节点之前，都要当场比一遍——不比，检查器不放行。
+
+struct Node { indent: Int, parent: Int, children: Int, title: Str }
+
+probe outline(text: Str max 4K, want: Str max 64) -> Option<(Str, Int)>
+    budget steps 15_000_000, bytes 12K
+    total
+{
+    let mut nodes: [Node; max 256] = [];
+    for line in text.lines() {
+        let title = line.trim();
+        if title.is_empty() {
+            continue;
+        }
+        // 这一行前面有几个空格。
+        let mut indent = 0;
+        for i in 0..64 {
+            if i >= line.len() {
+                break;
+            }
+            if line[i] != b' ' {
+                break;
+            }
+            indent = i + 1;
+        }
+        if indent >= 64 {
+            return None;
+        }
+        // 上一层：从最后一个节点起顺着 parent 往上找，头一个缩进比这一行少的。
+        // 每往上一层缩进至少少一个空格，缩进最多 63 个，所以 64 圈之内一定走到头。
+        let mut up = -1;
+        let mut at = nodes.len() - 1;
+        for _ in 0..64 {
+            if at < 0 || at >= nodes.len() {
+                break;
+            }
+            let node = nodes[at];
+            if node.indent < indent {
+                up = at;
+                break;
+            }
+            at = node.parent;
+        }
+        // 上一层多了一个孩子：把那个节点整个换成新的。
+        if up >= 0 && up < nodes.len() {
+            let above = nodes[up];
+            let had = above.children;
+            if had < 0 || had >= 256 {
+                return None;
+            }
+            nodes[up] = Node { indent: above.indent, parent: above.parent, children: had + 1, title: above.title };
+        }
+        if nodes.len() >= 256 {
+            return None;
+        }
+        nodes.push(Node { indent: indent, parent: up, children: 0, title: title });
+    }
+    for i in 0..nodes.len() {
+        let found = nodes[i];
+        if found.title != want {
+            continue;
+        }
+        // 顺着 parent 走到根。
+        let mut root = found;
+        for _ in 0..64 {
+            let above = root.parent;
+            if above < 0 || above >= nodes.len() {
+                break;
+            }
+            root = nodes[above];
+        }
+        return Some((root.title, found.children));
+    }
+    None
+}

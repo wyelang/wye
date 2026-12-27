@@ -1,0 +1,6 @@
+// 期望 5:5 这里可能算出超出 Int 范围的数
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 64 total {
+    let mut xs: [Int; max 4] = [];
+    xs.push(line.len());
+    xs[0] + 1
+}

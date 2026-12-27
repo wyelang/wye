@@ -292,7 +292,7 @@ fn tamper(program: &mut Program, rng: &mut Rng) {
     }
     let proofs = &mut program.proofs;
     let i = rng.below(proofs.len());
-    let what = |rng: &mut Rng| [What::Upper, What::Lower, What::Span, What::Requires(rng.below(3) as u32), What::Ensures(rng.below(3) as u32), What::Index, What::Kept(rng.below(3) as u32)][rng.below(7)];
+    let what = |rng: &mut Rng| [What::Upper, What::Lower, What::Span, What::Requires(rng.below(3) as u32), What::Ensures(rng.below(3) as u32), What::Index, What::Kept(rng.below(3) as u32), What::Room, What::Place][rng.below(9)];
     match rng.below(14) {
         0 | 1 => _ = proofs.remove(i),
         2 => proofs[i].mu = [0, 1, 2, 3, u64::MAX][rng.below(5)],
@@ -433,7 +433,11 @@ fn each_expr(b: &mut Block, f: &mut dyn FnMut(&mut Expr)) {
                 }
                 each_expr(body, f);
             }
-            Stmt::Assign { value, .. } => expr(value, f),
+            Stmt::Assign { value, .. } | Stmt::Push { value, .. } => expr(value, f),
+            Stmt::Put { index, value, .. } => {
+                expr(index, f);
+                expr(value, f);
+            }
             Stmt::Expr(e) => expr(e, f),
         }
     }
@@ -709,11 +713,63 @@ fn by_hand(seed: u64, tally: &mut [u32; 4]) {
     tally[3] += 1;
 }
 
-/// 一个探针，多半用了公理。前端和几丁各算各的，说的要一样；再拿几种“外面的代码”各跑几次。
+/// 探针带着的理由改一处：前端和几丁各自核对，说的得是一回事；两边都还放行的，跑几次，不许超、不许走到不该出现的情况。
+/// 用了缓冲区的探针，往里加、按下标取和改都靠理由——改坏了还放行的话，解释器会停在“缓冲区满了”“下标越界”上。
+fn tampered_probe(program: &Program, seed: u64, max: [usize; 2], tally: &mut [u32; 14], text: &str) {
+    let mut rng = Rng(seed.wrapping_mul(0xd6e8_feb8_6659_fd93) | 1);
+    let at = Default::default();
+    let arrays = program.uses_arrays();
+    for _ in 0..3 {
+        let mut changed = program.clone();
+        (0..1 + rng.below(2)).for_each(|_| {
+            if !changed.proofs.is_empty() {
+                tamper(&mut changed, &mut rng)
+            }
+        });
+        if changed.proofs == program.proofs && changed.invariants == program.invariants && changed.moving == program.moving {
+            continue;
+        }
+        tally[10] += 1;
+        changed.contract.steps = Some(Limit { value: u64::MAX, at });
+        changed.contract.bytes = arrays.then_some(Limit { value: u64::MAX, at });
+        let shown = || format!("{text}\n原来的理由：{:?}\n{:?}\n改成了：{:?}\n{:?}\n算上可变的变量：{}", program.proofs, program.invariants, changed.proofs, changed.invariants, changed.moving);
+        let front = wye_bounds::measure_on_this_stack(&changed);
+        let back = chitin::check_on_this_stack(changed.clone());
+        let (worst, admitted) = match (front, back) {
+            (Ok(worst), Ok(admitted)) => (worst, admitted),
+            (Err(_), Err(refusal)) => {
+                assert_eq!(refusal.layer, Layer::Bounds, "{refusal}\n{}", shown());
+                tally[11] += 1;
+                continue;
+            }
+            (Ok(worst), Err(refusal)) => panic!("理由改过以后，前端放行（{} 步），几丁拒了：{refusal}\n{}", worst.steps, shown()),
+            (Err(d), Ok(admitted)) => panic!("理由改过以后，前端拒了（{}），几丁放行（{} 步）\n{}", d.msg, admitted.steps(), shown()),
+        };
+        assert_eq!((admitted.steps(), admitted.bytes()), (worst.steps, worst.bytes), "{}", shown());
+        tally[12] += 1;
+        if worst.steps > MOST_STEPS {
+            continue;
+        }
+        for _ in 0..3 {
+            let texts: Vec<String> = max.iter().map(|max| input(&mut rng, *max)).collect();
+            let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+            let (outcome, steps) = call_with_on_this_stack(&admitted, &refs, &gen::outside);
+            assert!(steps <= worst.steps, "{}\n{texts:?}", shown());
+            match &outcome {
+                Ok(_) | Err(Stop::InputTooLong) => {}
+                Err(Stop::Unavailable(why)) if (why.contains("x_liar") || why.contains("x_tall")) && why.contains("不守它的保证") => {}
+                Err(stop) => panic!("理由改过以后还放行，跑起来却停了：{stop:?}\n{}\n{texts:?}", shown()),
+            }
+        }
+    }
+}
+
+/// 一个探针，多半用了公理，五个里有三个可以用缓冲区。前端和几丁各算各的，说的要一样；再拿几种“外面的代码”各跑几次。
 ///
 /// 记数：造了几个、用了公理的放行几个、被拒几个、跑了几次、外面的代码不守保证被看出来几次、没有给出外面的代码几次、
-/// 交出来的不是说好的那种值几次、公理贵一步最坏的步数跟着多了的几个。
-fn trusting(seed: u64, tally: &mut [u32; 8]) {
+/// 交出来的不是说好的那种值几次、公理贵一步最坏的步数跟着多了的几个；用了缓冲区的放行几个、被拒几个；
+/// 把理由改坏几回、两边都拒几回、两边都还放行几回；放行的里面靠理由往缓冲区里加、改的几个。
+fn trusting(seed: u64, tally: &mut [u32; 14]) {
     let (text, max) = Gen::probe(seed, "t");
     let mut program = match wye_types::check_source(&text) {
         Ok(program) => program,
@@ -731,6 +787,7 @@ fn trusting(seed: u64, tally: &mut [u32; 8]) {
     let Ok(worst) = wye_bounds::measure_on_this_stack(&program) else {
         program.contract.steps = Some(Limit { value: u64::MAX, at });
         program.contract.bytes = arrays.then_some(Limit { value: u64::MAX, at });
+        tally[9] += u32::from(program.uses_buffers());
         let refusal = chitin::check_on_this_stack(program).expect_err(&text);
         assert_eq!(refusal.layer, Layer::Bounds, "{refusal}\n{text}");
         tally[2] += u32::from(uses > 0);
@@ -743,6 +800,11 @@ fn trusting(seed: u64, tally: &mut [u32; 8]) {
     assert!(pack::encode(&program).is_none(), "{text}");
     let admitted = chitin::check_on_this_stack(program.clone()).unwrap_or_else(|e| panic!("前端放行了，几丁没有：{e}\n{text}"));
     assert_eq!((admitted.steps(), admitted.bytes()), (worst.steps, worst.bytes), "{text}");
+    tally[8] += u32::from(program.uses_buffers());
+    tally[13] += u32::from(program.proofs.iter().any(|p| matches!(p.what, What::Room | What::Place)));
+    // 用了缓冲区的探针总是把可变的变量算进关系里；别的探针和以前一样。
+    assert!(!program.uses_buffers() || program.moving, "{text}");
+    tampered_probe(&program, seed, max, tally, &text);
     program.contract.steps = Some(Limit { value: worst.steps - 1, at });
     assert!(chitin::check_on_this_stack(program.clone()).is_err(), "{text}");
     // 公理说的步数多一步，最坏的步数不会变少（调用不在最坏的那条路上、在一圈也不转的循环里的，不变）：它是照写的数记进去的。
@@ -821,11 +883,11 @@ fn probes_that_trust_outside_code_agree_too() {
     let count: u64 = std::env::var("WYE_RANDOM").ok().and_then(|n| n.parse().ok()).unwrap_or(3_000);
     let first: u64 = std::env::var("WYE_SEED").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get() as u64);
-    let tallies: Vec<[u32; 8]> = std::thread::scope(|s| {
+    let tallies: Vec<[u32; 14]> = std::thread::scope(|s| {
         let workers: Vec<_> = (0..threads)
             .map(|t| {
                 s.spawn(move || {
-                    let mut tally = [0; 8];
+                    let mut tally = [0; 14];
                     let work = || {
                         (0..count).filter(|i| i % threads == t).for_each(|i| trusting((first + i).wrapping_mul(0x2545_f491_4f6c_dd1d), &mut tally));
                         Ok(())
@@ -840,6 +902,9 @@ fn probes_that_trust_outside_code_agree_too() {
     let sum = |i: usize| tallies.iter().map(|t| t[i]).sum::<u32>();
     println!("探针 {} 个：用了公理的放行 {} 个（{} 个的最坏步数里真的有公理的那一笔）、拒绝 {} 个；调用 {} 次：外面的代码不守保证被看出来 {} 次，没有给出外面的代码停下 {} 次，交出来的不是说好的那种值停下 {} 次", sum(0), sum(1), sum(7), sum(2), sum(3), sum(4), sum(5), sum(6));
     assert!(sum(1) as u64 * 20 > count && sum(7) as u64 * 30 > count && sum(2) as u64 * 30 > count && sum(4) > 0 && sum(5) > 0 && sum(6) > 0, "{} {} {} {} {}", sum(1), sum(2), sum(4), sum(5), sum(6));
+    println!("缓冲区：放行的里面 {} 个用了（{} 个往里加、改成员靠理由才过），拒绝的里面 {} 个用了；把探针的理由改坏 {} 回：两边都拒 {} 回，两边都还放行 {} 回", sum(8), sum(13), sum(9), sum(10), sum(11), sum(12));
+    assert!(sum(8) as u64 * 10 > count && sum(13) as u64 * 15 > count && sum(9) as u64 * 30 > count, "用缓冲区的太少：{} {} {}", sum(8), sum(13), sum(9));
+    assert!(sum(11) > 0 && sum(12) > 0, "探针改坏的理由没有测到两头");
 }
 
 #[test]

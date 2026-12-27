@@ -1,0 +1,7 @@
+// 期望 6:8 下标可能超出缓冲区 `xs` 现在的长度：取的只能是已经放进去的成员
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 64 total {
+    let mut xs: [Int; max 4] = [];
+    xs.push(line.len());
+    xs.push(2);
+    xs[2]
+}

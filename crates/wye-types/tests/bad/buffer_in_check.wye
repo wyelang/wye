@@ -1,0 +1,5 @@
+// 期望 3:13 缓冲区只能用在探针里
+check t() -> Finding total {
+    let mut xs: [Int; max 4] = [];
+    Finding::pass()
+}

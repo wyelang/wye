@@ -1,0 +1,6 @@
+// 期望 5:8 缓冲区没有 `first` 这个方法
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 64 total {
+    let mut xs: [Int; max 4] = [];
+    xs.push(1);
+    xs.first()
+}

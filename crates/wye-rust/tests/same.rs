@@ -219,7 +219,7 @@ fn the_rust_and_the_interpreter_agree() {
 fn compare() {
     let count: u64 = std::env::var("WYE_RANDOM").ok().and_then(|n| n.parse().ok()).unwrap_or(120);
     let first: u64 = std::env::var("WYE_SEED").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
-    let mut probes: Vec<(String, Admitted)> = WRITTEN.iter().chain(TRUSTING).map(|t| (t.to_string(), admit(t).unwrap_or_else(|| panic!("手写的要能过：{t}")))).collect();
+    let mut probes: Vec<(String, Admitted)> = WRITTEN.iter().chain(TRUSTING).chain(gen::BUFFERS).map(|t| (t.to_string(), admit(t).unwrap_or_else(|| panic!("手写的要能过：{t}")))).collect();
     let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/probes");
     for e in std::fs::read_dir(examples).unwrap() {
         let text = std::fs::read_to_string(e.unwrap().path()).unwrap();
@@ -284,7 +284,7 @@ fn compare() {
     let (mut input, mut want) = (String::new(), Vec::new());
     let mut lied = 0;
     for (i, (source, a)) in probes.iter().enumerate() {
-        for _ in 0..if i < WRITTEN.len() + TRUSTING.len() + 1 { 400 } else { 40 } {
+        for _ in 0..if i < WRITTEN.len() + TRUSTING.len() + gen::BUFFERS.len() + 1 { 400 } else { 40 } {
             let texts: Vec<String> = a.program().params.iter().map(|max| text(&mut rng, *max as usize)).collect();
             let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
             let (outcome, steps) = call_with_on_this_stack(a, &refs, &gen::outside);
@@ -322,10 +322,12 @@ fn compare() {
         *kinds.entry(want.split('(').next().unwrap().trim_start_matches(|c: char| c == '-' || c.is_ascii_digit())).or_default() += 1;
     }
     let trusting = probes.iter().filter(|(_, a)| a.program().axioms().next().is_some()).count();
-    println!("探针 {} 个（另有 {refused} 个被拒），其中 {trusting} 个用了公理；比了 {} 次，公理不守保证被看出来 {lied} 次", probes.len(), want.len());
+    let buffered = probes.iter().filter(|(_, a)| a.program().uses_buffers()).count();
+    println!("探针 {} 个（另有 {refused} 个被拒），其中 {trusting} 个用了公理、{buffered} 个用了缓冲区；比了 {} 次，公理不守保证被看出来 {lied} 次", probes.len(), want.len());
     assert!(lied > 0 && kinds["Broken"] >= lied, "{kinds:?}");
     assert!(kinds["TooLong"] > 0 && kinds["None"] > 0 && kinds["Some"] > 0, "{kinds:?}");
     assert!(probes.len() as u64 > count / 3, "造出来的大多没过：{}", probes.len());
+    assert!(buffered as u64 > count / 10, "用了缓冲区的太少：{buffered}");
 }
 
 #[test]
@@ -372,4 +374,11 @@ fn only_probes_with_usable_names_become_rust() {
     }
     let code = generate_with(&[Source { file: "x", probe: &a }], "crate::trusted::outside").unwrap();
     assert!(code.contains("crate::trusted::outside::outside_fn(1i64)") && code.contains("要放在 `crate::trusted::outside` 里") && !code.contains("super::axioms"), "{code}");
+
+    // 缓冲区：往里加之前、改成员之前，生成的代码自己再比一遍。几丁放行的探针走不到这两处，
+    // 所以和解释器比是比不出来的；这里钉住的是它们真的写出来了。
+    let buffer = admit("probe t(p: Str max 8) -> Int budget steps 1 total { let mut xs: [Int; max 3] = []; if xs.len() < 3 { xs.push(p.len()); } if xs.len() > 0 { xs[0] = 7; } if xs.len() > 0 { xs[0] } else { 0 } }").unwrap();
+    let code = generate(&[Source { file: "x", probe: &buffer }]).unwrap();
+    assert!(code.contains("if xs_1.len() >= 3usize { return Err(Refused::Broken); } xs_1.push(v)"), "{code}");
+    assert!(code.contains("xs_1.get_mut(i)) { Some(slot) => *slot = v, None => return Err(Refused::Broken) }"), "{code}");
 }

@@ -1,0 +1,6 @@
+// 期望 4:16 `xs.push(…)` 是一句话，不交出值
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 64 total {
+    let mut xs: [Int; max 4] = [];
+    let n = xs.push(1);
+    xs.len()
+}

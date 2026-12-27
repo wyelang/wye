@@ -1,0 +1,6 @@
+// 期望 buffered.wye:3:13 缓冲区只能用在探针里
+use buffered::{count_words};
+check t() -> Finding total {
+    if count_words("a b") > 1 { }
+    Finding::pass()
+}

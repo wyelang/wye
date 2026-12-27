@@ -294,6 +294,48 @@ fn a_text_can_be_looked_at_byte_by_byte() {
     }
 }
 
+/// 缓冲区（S24）：放在可变变量里的数组。核心表示里是一句 `let`（右边是空的数组）、`push`、`put`；
+/// 取成员、问长度和数组是同一种写法。只有探针里能有，程序包里装不下。
+#[test]
+fn a_buffer_is_an_array_in_a_mutable_variable() {
+    let probe = |fns: &str, body: &str| check_source(&format!("{fns} probe t(line: Str max 64) -> Int budget steps 100, bytes 64 total {{ {body} }}"));
+    let ok = |fns: &str, body: &str| probe(fns, body).unwrap_or_else(|d| panic!("{body}: {} / {:?}", d.msg, d.hint));
+    let program = ok("", "let mut xs: [Int; max 8] = []; xs.push(line.len()); xs[0] = xs[0] + 1; xs[0] + xs.len()");
+    let locals = program.locals.iter().map(|l| format!("{}{}:{}", if l.mutable { "mut " } else { "" }, l.name, l.ty)).collect::<Vec<_>>().join(" ");
+    assert_eq!(locals, "line:Str mut xs:[Int; max 8]");
+    assert_eq!(print::block(&program.body).compact(), "(block Int (let $1 (array)) (push $1 (call Str.len $0)) (put $1 0 (+ (index $1 0) 1)) (value (+ (index $1 0) (call Array.len $1))))");
+    assert!(program.uses_buffers() && program.buffer(0).is_none());
+    assert_eq!(program.buffer(1), Some((&wye_core::ty::Ty::Int, 8)));
+    // 程序包里没有地方写它：探针本来就不下发。
+    assert!(wye_core::pack::encode(&program).is_none());
+    // 不用缓冲区的程序照旧：数组还是数组。
+    let plain = ok("", "let xs = [1, 2]; xs[0] + line.len()");
+    assert!(!plain.uses_buffers() && plain.buffer(1).is_none());
+    // 最多 65,536 个成员；数组（不带 mut 的）还是最多 256 个。
+    ok("", "let mut xs: [Str; max 65536] = []; xs.push(line); xs.len()");
+    assert!(probe("", "let xs: [Str; max 257] = [line]; xs.len()").unwrap_err().msg.contains("要写 1 到 256 之间的数"));
+    // 成员可以是数据里的任何一种：Option、Result、元组、自己定义的类型。
+    ok("", "let mut xs: [Option<(Str, Result<Int, Bool>)>; max 4] = []; xs.push(None); xs.push(Some((line, Err(true)))); xs.len()");
+    ok("struct Token { kind: Kind, text: Str } enum Kind { Word, Number(Int) }", "let mut toks: [Token; max 4] = []; toks.push(Token { kind: Kind::Word, text: line }); match toks[0].kind { Kind::Word => toks[0].text.len(), Kind::Number(n) => n }");
+    // 要加的、要改成的值照成员的类型来认：`None` 不用再标注。
+    ok("", "let mut xs: [Option<Int>; max 4] = []; xs.push(None); xs[0] = None; xs.len() + line.len()");
+    // 函数里可以有自己的缓冲区（传不进来，交不出去）；泛型函数里成员可以是类型参数，照用到的类型各出一份。
+    ok("fn count(line: Str) -> Int { let mut seen: [Str; max 4] = []; seen.push(line); seen.len() }", "count(line) + count(\"a\")");
+    let generic = ok("fn later<T>(a: T, b: T) -> T { let mut both: [T; max 2] = []; both.push(a); both.push(b); both[1] }", "later(1, 2) + later(line, \"x\").len()");
+    let mut buffers: Vec<String> = generic.locals.iter().filter(|l| l.is_buffer()).map(|l| l.ty.to_string()).collect();
+    buffers.sort();
+    assert_eq!(buffers, ["[Int; max 2]", "[Str; max 2]"]);
+    // 长度可以在任何地方问：条件里、下标里、要加进去的那个值里。
+    ok("", "let mut xs: [Int; max 4] = []; xs.push(xs.len()); if xs.len() > 0 && xs[xs.len() - 1] == 0 { 1 } else { line.len() }");
+    // 同名的变量里外各一个：里面那个是缓冲区，外面那个不是。
+    ok("", "let xs = line.len(); let n = { let mut xs: [Int; max 2] = []; xs.push(1); xs.len() }; n + xs");
+    // 检查和修复里不行：它们是装进程序包、交给别的机器去跑的。
+    for text in ["check t() -> Finding total { let mut xs: [Int; max 4] = []; xs.push(1); if xs.len() > 0 { } Finding::pass() }", "fn f() -> Int { let mut xs: [Int; max 4] = []; xs.push(1); xs.len() } check t() -> Finding total { if f() > 0 { } Finding::pass() }"] {
+        let d = check_source(text).unwrap_err();
+        assert!(d.msg == "缓冲区只能用在探针里" && d.hint.as_deref().is_some_and(|h| h.contains(".collect(max: N)")), "{} / {:?}", d.msg, d.hint);
+    }
+}
+
 #[test]
 fn the_parser_and_checker_survive_hostile_shapes() {
     // 很宽、很长、很啰嗦的程序：要么通过，要么报错，都要很快。

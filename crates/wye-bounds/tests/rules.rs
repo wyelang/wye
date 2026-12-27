@@ -1321,6 +1321,165 @@ fn a_probe_with_arrays_states_its_memory() {
     assert!(plain.hint.unwrap().contains("用了数组的再写 bytes"));
 }
 
+/// 缓冲区（S24）。价钱：声明 3 步（语句、那个空数组、变量名）；`push` 一句 1 步加算那个值；改一个成员一句 1 步加算下标、算值；
+/// 取一个成员、问长度和数组一样（取 1 步加算下标；问长度是调用 1 步、名字 1 步）。
+///
+/// 核对的时候缓冲区的名字代表它**现在的长度**：声明的时候是 0，每加一个多 1。三件事都要有理由——
+/// 加的时候还没满（`Room`）、取的下标在已经放进去的里面（`Index`）、改的下标也在（`Place`）。
+#[test]
+fn a_buffer_is_pushed_read_and_changed_only_where_that_is_shown_to_fit() {
+    use wye_core::ir::What;
+    let probe = |fns: &str, body: &str| {
+        let text = format!("{fns} probe t(line: Str max 64) -> Int {{ {body} }}");
+        let mut core = wye_types::check_source(&text).unwrap_or_else(|d| panic!("{body}\n前两层就没过：{}", d.msg));
+        wye_perms::check(&core).unwrap_or_else(|d| panic!("{body}\n权限没过：{}", d.msg));
+        wye_bounds::prove(&mut core)?;
+        Ok::<_, Diag>((measure(&core)?, core))
+    };
+    let ok = |body: &str| probe("", body).unwrap_or_else(|d| panic!("{body}\n{}", d.msg));
+    let no = |body: &str| match probe("", body) {
+        Ok((m, _)) => panic!("{body}\n应该被拒，却算出了 {} 步", m.steps),
+        Err(d) => d.msg,
+    };
+    let whats = |program: &wye_core::ir::Program| {
+        let count = |what: What| program.proofs.iter().filter(|p| p.what == what).count();
+        (count(What::Room), count(What::Index), count(What::Place))
+    };
+    const XS: &str = "let mut xs: [Int; max 4] = [];";
+    // 最多转 6 圈，没满才加：最后里面有 0 到 4 个。
+    const FILL: &str = "for i in 0..6 { if xs.len() < 4 { xs.push(i); } }";
+    const FULL: &str = "往缓冲区 `xs` 里加的时候，看不出它还没满：它最多放 4 个";
+    const BEYOND: &str = "下标可能超出缓冲区 `xs` 现在的长度：取的只能是已经放进去的成员";
+
+    // 一句挨一句：声明 3；push(line.len()) 是语句 1、调用 1、变量 1；push(7) 是 2；
+    // xs[1] = xs[0] 是语句 1、下标 1、取成员 2；最后的 if：if 1、比较 1、取成员 2、问长度 2，贵的那一支是 else（块 1、数 1）。
+    let (measured, program) = ok(&format!("{XS} xs.push(line.len()); xs.push(7); xs[1] = xs[0]; if xs[1] > xs.len() {{ 1 }} else {{ 2 }}"));
+    assert_eq!(measured, Measured { steps: 3 + 3 + 2 + 4 + 6 + 2, bytes: 32 });
+    // 两次加各一条理由，两次取各一条，改的那一次一条。长度是几是一路记下来的：声明时是 0，加一个多 1。
+    assert_eq!(whats(&program), (2, 2, 1));
+    // 用了缓冲区的程序总是把可变的变量算进关系里；不变式一条也不用。
+    assert!(program.moving && program.invariants.is_empty());
+    // 理由少一条、多一条、换了一种说法，都不认。
+    let with = |edit: &dyn Fn(&mut wye_core::ir::Program)| {
+        let mut changed = program.clone();
+        edit(&mut changed);
+        measure(&changed).map(|m| m.steps).map_err(|d| d.msg)
+    };
+    assert_eq!(with(&|_| {}), Ok(20));
+    let at = |what: What| program.proofs.iter().position(|p| p.what == what).unwrap();
+    assert_eq!(with(&|p| _ = p.proofs.remove(at(What::Room))).unwrap_err(), FULL);
+    assert_eq!(with(&|p| _ = p.proofs.remove(at(What::Index))).unwrap_err(), BEYOND);
+    assert_eq!(with(&|p| _ = p.proofs.remove(at(What::Place))).unwrap_err(), "要改的下标可能超出缓冲区 `xs` 现在的长度：改的只能是已经放进去的成员");
+    assert!(with(&|p| p.proofs[at(What::Place)].what = What::Index).unwrap_err().contains("理由"));
+    assert!(with(&|p| p.proofs[at(What::Room)].what = What::Upper).is_err());
+    assert!(with(&|p| p.proofs[at(What::Room)].mu = 0).unwrap_err().contains("理由"));
+    assert!(with(&|p| p.moving = false).unwrap_err().contains("理由不成样子"));
+
+    // 在循环里加：for 语句 1、两头 2；每圈：圈 1、模式 1、if 1、比较 1、问长度 2、数 1、那一句 push 2，一共 9 步，6 圈。最后：加 1、两次问长度各 2。
+    let (measured, program) = ok(&format!("{XS} {FILL} xs.len() + line.len()"));
+    assert_eq!(measured, Measured { steps: 3 + 3 + 6 * 9 + 5, bytes: 32 });
+    assert_eq!(whats(&program), (1, 0, 0));
+    // 一个一个取：let 3；for 语句 1、数 1、问长度 2；最多 4 圈，每圈：圈 1、模式 1、if 1、比较 1、取成员 2、数 1、那一句累加 4。最后：加 1、变量 1、问长度 2。
+    let (measured, program) = ok(&format!("{XS} {FILL} let mut n = 0; for i in 0..xs.len() {{ if xs[i] > 3 {{ n += 1; }} }} n + line.len()"));
+    assert_eq!(measured.steps, 3 + 3 + 6 * 9 + 3 + 4 + 4 * 11 + 4);
+    assert_eq!(whats(&program), (1, 1, 0));
+    // 一个一个改：每圈是圈 1、模式 1、那一句 3（语句、下标、值）。
+    let (measured, program) = ok(&format!("{XS} {FILL} for i in 0..xs.len() {{ xs[i] = 0; }} xs.len() + line.len()"));
+    assert_eq!(measured.steps, 3 + 3 + 6 * 9 + 4 + 4 * 5 + 5);
+    assert_eq!(whats(&program), (1, 0, 1));
+
+    // 没有判断就加、判断得不够、判断一次加两个：都看不出还没满。
+    assert_eq!(no(&format!("{XS} for i in 0..6 {{ xs.push(i); }} xs.len() + line.len()")), FULL);
+    assert_eq!(no(&format!("{XS} for i in 0..6 {{ if xs.len() <= 4 {{ xs.push(i); }} }} xs.len() + line.len()")), FULL);
+    assert_eq!(no(&format!("{XS} for i in 0..6 {{ if xs.len() < 4 {{ xs.push(i); xs.push(i); }} }} xs.len() + line.len()")), FULL);
+    // 判断的时候留出两个的地方，就能加两个；三个不行。
+    assert_eq!(whats(&ok(&format!("{XS} {FILL} if xs.len() < 3 {{ xs.push(1); xs.push(2); }} xs.len() + line.len()")).1).0, 3);
+    assert_eq!(no(&format!("{XS} {FILL} if xs.len() < 3 {{ xs.push(1); xs.push(2); xs.push(3); }} xs.len() + line.len()")), FULL);
+    // 满了就离开（`break`、`return`），后面的那一句也过。
+    ok(&format!("{XS} for part in line.split(\",\") {{ if xs.len() >= 4 {{ break; }} xs.push(part.len()); }} xs.len()"));
+    ok(&format!("{XS} for part in line.split(\",\") {{ if xs.len() >= 4 {{ return 0 - 1; }} xs.push(part.len()); }} xs.len()"));
+    // 不判断也行的时候：循环最多转 4 圈、每圈加一个——带一条不变式「长度不超过 i」（变量依次是 line、xs、i）。转 5 圈就不行了。
+    // for 语句 1、两头 2；每圈：圈 1、模式 1、那一句 push 2。
+    let (measured, program) = ok(&format!("{XS} for i in 0..4 {{ xs.push(i); }} xs.len() + line.len()"));
+    assert_eq!(measured.steps, 3 + 3 + 4 * 4 + 5);
+    let [invariant] = program.invariants.as_slice() else { panic!("{:?}", program.invariants) };
+    assert_eq!((invariant.terms.clone(), invariant.constant), (vec![(1, 1), (2, -1)], 0));
+    assert_eq!(whats(&program), (1, 0, 0));
+    assert_eq!(no(&format!("{XS} for i in 0..5 {{ xs.push(i); }} xs.len() + line.len()")), FULL);
+    // 循环套循环：里面一圈加一个，外面一圈就是两个；两层各有一条不变式。
+    assert_eq!(ok(&format!("{XS} for i in 0..2 {{ for j in 0..2 {{ xs.push(i + j); }} }} xs.len() + line.len()")).1.invariants.len(), 2);
+    assert_eq!(no(&format!("{XS} for i in 0..2 {{ for j in 0..3 {{ xs.push(i + j); }} }} xs.len() + line.len()")), FULL);
+
+    // 取：一句挨一句加的，加了几个是知道的。最后一个是「长度减一」。
+    ok(&format!("{XS} xs.push(line.len()); if xs[0] > 0 {{ 1 }} else {{ 2 }}"));
+    ok(&format!("{XS} xs.push(line.len()); if xs[xs.len() - 1] > 0 {{ 1 }} else {{ 2 }}"));
+    assert_eq!(no(&format!("{XS} xs.push(line.len()); if xs[1] > 0 {{ 1 }} else {{ 2 }}")), BEYOND);
+    assert_eq!(no(&format!("{XS} if xs[0] > line.len() {{ 1 }} else {{ 2 }}")), BEYOND);
+    assert_eq!(no(&format!("{XS} xs.push(line.len()); if xs[0 - 1] > 0 {{ 1 }} else {{ 2 }}")), "下标可能是负数");
+    // 比类型上写的最多几个还大：不用看现在有几个。
+    assert_eq!(no(&format!("{XS} xs.push(line.len()); if xs[4] > 0 {{ 1 }} else {{ 2 }}")), "下标超出了缓冲区 `xs` 的长度：它最多 4 个成员，下标最大到 3");
+    // 长度先放进变量：那个变量是当时的长度，后来又加了一个，它还是原来的数——拿它取的正好是新加的那个。
+    ok(&format!("{XS} xs.push(line.len()); let n = xs.len(); xs.push(2); if xs[n] > 0 {{ 1 }} else {{ 2 }}"));
+    assert_eq!(no(&format!("{XS} xs.push(line.len()); let n = xs.len(); if xs[n] > 0 {{ 1 }} else {{ 2 }}")), BEYOND);
+    // 循环里加过以后，里面有几个就说不准了：先问再取。
+    assert_eq!(no(&format!("{XS} {FILL} if xs[0] > line.len() {{ 1 }} else {{ 2 }}")), BEYOND);
+    ok(&format!("{XS} {FILL} if xs.len() < 1 {{ return line.len(); }} if xs[0] > 0 {{ 1 }} else {{ 2 }}"));
+    ok(&format!("{XS} {FILL} if xs.len() > 2 && xs[2] > line.len() {{ 1 }} else {{ 2 }}"));
+    // 进循环之前就放进去的，出了循环还在：带一条不变式「长度至少是 1」，它过得了循环体里的那一句 push。
+    let (_, program) = ok(&format!("{XS} xs.push(line.len()); for i in 0..3 {{ if xs.len() < 4 {{ xs.push(i); }} }} if xs[0] > 0 {{ 1 }} else {{ 2 }}"));
+    assert_eq!(program.invariants.len(), 1);
+    // 可是「每圈加一个，所以出来以后有 4 个」说不出来：不变式里循环变量的系数不能是正的。
+    assert_eq!(no(&format!("{XS} for i in 0..4 {{ xs.push(i); }} if xs[0] > line.len() {{ 1 }} else {{ 2 }}")), BEYOND);
+    // 一边走一边加：走的是「进循环时的长度」那么多圈，可拿循环变量去取，要的是它比**现在的**长度小——加过以后说过的不算数了。
+    assert_eq!(no(&format!("{XS} xs.push(line.len()); for i in 0..xs.len() {{ if xs.len() < 4 {{ xs.push(xs[i]); }} }} xs.len()")), BEYOND);
+
+    // 分岔：每一支各算各的，合起来取说得最少的那一种。两支各加一个——出来以后正好一个。
+    assert_eq!(whats(&ok(&format!("{XS} if line.is_empty() {{ xs.push(1); }} else {{ xs.push(2); }} if xs[0] > 0 {{ 1 }} else {{ 2 }}")).1), (2, 1, 0));
+    ok(&format!("{XS} match line.parse_int() {{ Some(n) => {{ xs.push(n); }} None => {{ xs.push(0); }} }} if xs[0] > 0 {{ 1 }} else {{ 2 }}"));
+    // 一支加两个、一支加一个：出来以后至少一个、最多两个。取第 0 个行，取第 1 个不行；再加两个行，三个不行。
+    let uneven = format!("{XS} if line.is_empty() {{ xs.push(1); xs.push(2); }} else {{ xs.push(3); }}");
+    ok(&format!("{uneven} if xs[0] > 0 {{ 1 }} else {{ 2 }}"));
+    assert_eq!(no(&format!("{uneven} if xs[1] > 0 {{ 1 }} else {{ 2 }}")), BEYOND);
+    assert_eq!(whats(&ok(&format!("{uneven} xs.push(4); xs.push(5); xs.len()")).1).0, 5);
+    assert_eq!(no(&format!("{uneven} xs.push(4); xs.push(5); xs.push(6); xs.len()")), FULL);
+    // 只有一支加了：出来以后可能一个都没有。
+    assert_eq!(no(&format!("{XS} if line.is_empty() {{ xs.push(1); }} if xs[0] > 0 {{ 1 }} else {{ 2 }}")), BEYOND);
+    // 离开了的那一支不算。
+    ok(&format!("{XS} if line.is_empty() {{ return 0; }} xs.push(1); if xs[0] > 0 {{ 1 }} else {{ 2 }}"));
+
+    // 取出来的数什么范围都可能：它是从缓冲区里来的，缓冲区里的东西只照类型记。要算它，先限住。
+    assert_eq!(no(&format!("{XS} xs.push(line.len()); xs[0] + 1")), "这里可能算出超出 Int 范围的数");
+    ok(&format!("{XS} xs.push(line.len()); let v = xs[0]; if v < 0 || v > 64 {{ return 0; }} v + 1"));
+    // 取出来的数当下标：当场比一遍。
+    ok(&format!("{XS} xs.push(line.len()); let at = xs[0]; if at < 0 || at >= xs.len() {{ return 0; }} if xs[at] > 0 {{ 1 }} else {{ 2 }}"));
+    assert_eq!(no(&format!("{XS} xs.push(line.len()); let at = xs[0]; if xs[at] > 0 {{ 1 }} else {{ 2 }}")), "下标可能是负数");
+    // 改：下标要在已经放进去的里面，和取是同一条规矩。
+    assert_eq!(no(&format!("{XS} xs.push(line.len()); xs[1] = 0; xs.len()")), "要改的下标可能超出缓冲区 `xs` 现在的长度：改的只能是已经放进去的成员");
+    assert_eq!(no(&format!("{XS} xs.push(line.len()); xs[0 - 1] = 0; xs.len()")), "下标可能是负数");
+    assert_eq!(no(&format!("{XS} xs.push(line.len()); xs[4] = 0; xs.len()")), "下标超出了缓冲区 `xs` 的长度：它最多 4 个成员，下标最大到 3");
+
+    // 内存：照最多几个成员记，声明的地方记一份；那个空的 `[]` 不占。一段文字 16 字节，(Str, Int) 24 字节，Bool 8 字节。
+    assert_eq!(ok("let mut ws: [Str; max 4096] = []; for w in line.split(\" \") { if ws.len() < 4096 { ws.push(w); } } ws.len()").0.bytes, 4096 * 16);
+    assert_eq!(ok("let mut ws: [(Str, Int); max 10] = []; ws.push((line, 1)); let mut vs: [Bool; max 3] = []; vs.push(true); ws.len() + vs.len()").0.bytes, 240 + 24);
+    // 最多 65,536 个：一段文字一个的话是 1 MB。
+    assert_eq!(ok("let mut ws: [Str; max 65536] = []; ws.push(line); ws.len()").0.bytes, 1 << 20);
+    // 函数里的缓冲区：每次调用都是新的、空的；内存只记一份。带不带契约都一样。
+    let count = |head: &str| format!("fn count({head}) -> Int {{ let mut seen: [Str; max 8] = []; for w in l.split(\" \") {{ if seen.len() < 8 {{ seen.push(w); }} }} seen.len() }}");
+    for head in ["l: Str", "l: Str max 64"] {
+        let (measured, program) = probe(&count(head), "count(line) + count(\"a b\")").unwrap_or_else(|d| panic!("{head}: {}", d.msg));
+        assert_eq!((measured.bytes, whats(&program)), (128, (1, 0, 0)), "{head}");
+    }
+
+    // 契约：用了缓冲区就要写内存预算，卡片上照旧写着「下标不会越界」。
+    let text = |budget: &str| format!("probe t(line: Str max 64) -> Int budget {budget} total {{ {XS} xs.push(line.len()); xs.push(7); xs[1] = xs[0]; if xs[1] > xs.len() {{ 1 }} else {{ 2 }} }}");
+    let (_, card, bounds) = check_source(&text("steps 20, bytes 32"), None).unwrap_or_else(|d| panic!("{}", d.msg));
+    assert_eq!((bounds.steps(), bounds.bytes(), bounds.arrays()), (20, 32, 32));
+    assert!(wye_bounds::card(&card, &bounds).ends_with("\n  一定终止：循环都有上界；不会除以零，算术不会溢出，下标不会越界\n"));
+    assert_eq!(check_source(&text("steps 20"), None).unwrap_err().msg, "契约里没有写内存预算");
+    assert_eq!(check_source(&text("steps 20, bytes 31"), None).unwrap_err().msg, "数组最多要占 32 字节，契约只给了 31 字节");
+    assert_eq!(check_source(&text("steps 19, bytes 32"), None).unwrap_err().msg, "最坏要 20 步，契约只给了 19 步");
+}
+
 /// 按字节看文字（S22）：问长度、取一个字节、切一段，各是 1 步，都不扫文字。
 /// 切出来的那一段：要的字节数说得出比原文短，就照要的字节数算（它可以和别的一段重叠，不能记在原文名下摊着算）；
 /// 说不出，就和 `trim` 一样当成原文的一部分。

@@ -194,6 +194,8 @@ const HARD: &[&str] = &[
 const LINES: &[&str] = &[
     "allow 203.0.113.0/24;", "allow all;", "allow 203.0.113.7;", "  allow 203.0.113.0/99 ;", "allow ;", "allow /8;", "deny all;",
     "proxy_pass http://blue:8080/;", "proxy_pass http://user@[2001:db8::1]:80/x;", "proxy_pass http://localhost/;", "proxy_pass http://LocalHost:81;", "proxy_pass nothing;", "proxy_pass http://;", "proxy_pass https://一二.example/路径?x#y;",
+    // 连着写了两遍的词：同一行里的、跨了行的、隔着好几个空格的。
+    "paris in the the spring", "行尾的 的\n的 行首", "a  a", "a b a b", "1,2,3,4,5,6,7,8,9", "k=v;k2=v2;bare;a=b;c=d", "一 2 三 4 五 6 七",
 ];
 
 /// 随机的文字：不超过 `max` 字节，偶尔多一点点。
@@ -266,7 +268,7 @@ fn compare() {
     };
 
     // 手写的、样例里的、用了模块的：每个喂几百段随机的文字。
-    let mut probes: Vec<(String, Admitted)> = WRITTEN.iter().chain(TRUSTING).map(|t| (t.to_string(), admit(t).unwrap_or_else(|| panic!("手写的要能过：{t}")))).collect();
+    let mut probes: Vec<(String, Admitted)> = WRITTEN.iter().chain(TRUSTING).chain(gen::BUFFERS).map(|t| (t.to_string(), admit(t).unwrap_or_else(|| panic!("手写的要能过：{t}")))).collect();
     // 样例是编译的时候读进来的（这些测试还要拿到别的机器上跑）；目录还在的话，看一眼有没有漏掉新加的。
     if let Ok(dir) = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/probes")) {
         assert_eq!(dir.count(), EXAMPLES.len(), "样例里的探针和这里列的不一样多");
@@ -317,7 +319,7 @@ fn compare() {
     }
 
     // 随机造的：一半不用公理，一半可以用（造出来真用了的才算）。
-    let (mut made, mut trusting, mut refused) = (0, 0, 0);
+    let (mut made, mut trusting, mut refused, mut buffered) = (0, 0, 0, 0);
     for i in 0..2 * count {
         let seed = (first + i / 2).wrapping_mul(0x2545_f491_4f6c_dd1d);
         let (source, max) = if i % 2 == 0 { Gen::pure_probe(seed, &format!("made_{}", i / 2)) } else { Gen::probe(seed ^ 0x5851_f42d_4c95_7f2d, &format!("trusting_{}", i / 2)) };
@@ -334,6 +336,7 @@ fn compare() {
         } else {
             trusting += 1;
         }
+        buffered += u64::from(a.program().uses_buffers());
         // 太长的不跑：解释器没开优化时一秒只有几千万步。
         if a.steps() >= 300_000 {
             continue;
@@ -345,12 +348,13 @@ fn compare() {
         asked += loaded.outside_calls();
     }
     println!(
-        "手写的和样例里的探针 {written} 个，配对的 {} 个，随机造的 {made} 个、用了公理的 {trusting} 个（另有 {refused} 个被拒）；比了 {calls} 次，当中调用外面的函数 {asked} 次：{kinds:?}",
+        "手写的和样例里的探针 {written} 个，配对的 {} 个，随机造的 {made} 个、用了公理的 {trusting} 个、这两样里用了缓冲区的 {buffered} 个（另有 {refused} 个被拒）；比了 {calls} 次，当中调用外面的函数 {asked} 次：{kinds:?}",
         PAIRS.len() + WIDE.len()
     );
     assert!(kinds["TooLong"] > 0 && kinds["None"] > 0 && kinds["Some"] > 0 && kinds["Ok"] > 0 && kinds["Err"] > 0 && kinds["Lied"] > 0, "{kinds:?}");
     assert!(made > count / 3, "造出来的大多没过：{made}");
     assert!(count < 100 || trusting > count / 20, "用了公理的太少：{trusting}");
+    assert!(count < 100 || buffered > count / 10, "用了缓冲区的太少：{buffered}");
 }
 
 /// 样例里的探针。
@@ -364,6 +368,8 @@ const EXAMPLES: &[&str] = &[
     // 后面只在 Linux 上跑的那几条是按位置取前面几个的：新的样例接在最后。
     include_str!("../../../examples/probes/next_token.wye"),
     include_str!("../../../examples/probes/token_or_error.wye"),
+    include_str!("../../../examples/probes/doubled_word.wye"),
+    include_str!("../../../examples/probes/outline.wye"),
 ];
 
 /// 用了模块的探针：函数写在另一个文件里，其中一个又调用了同一个模块里的另一个。
@@ -417,6 +423,23 @@ fn what_chitin_would_refuse_stops_instead_of_going_on() {
     let written = load("probe t(p: Str max 40) -> (Int, Bool) budget steps 1 total { let all = [(1, true), (2, false), (3, true)]; let Some(i) = p.parse_int() else { return (0, false); }; all[i] }");
     let entry = |n: i64, b: bool| Ok(Datum::Tuple(vec![Datum::Int(n), Datum::Bool(b)]));
     assert_eq!([written.call(&["0"]), written.call(&["2"]), written.call(&["3"]), written.call(&["-1"]), written.call(&[max])], [entry(1, true), entry(3, true), Err(BROKEN), Err(BROKEN), Err(BROKEN)]);
+
+    // 缓冲区（S24）：满了还加、取或者改还没放进去的成员，都停——照它现在有几个比，不是照最多能放几个。
+    let grown = load("probe t(p: Str max 40, q: Str max 40) -> Int budget steps 1 total { let mut xs: [Int; max 3] = []; for part in p.split(\",\") { xs.push(part.len()); } let Some(i) = q.parse_int() else { return xs.len(); }; xs[i] }");
+    assert_eq!([grown.call(&["a,bb,ccc", "x"]), grown.call(&["a,bb,ccc", "0"]), grown.call(&["a,bb,ccc", "2"]), grown.call(&["", "0"]), grown.call(&["a,bb", "1"])], [int(3), int(1), int(3), int(0), int(2)]);
+    assert_eq!([grown.call(&["a,b,c,d", "x"]), grown.call(&["a,b,c,d", "0"]), grown.call(&[",,,,,,,,", "x"])], [Err(BROKEN), Err(BROKEN), Err(BROKEN)]);
+    for i in ["2", "3", "4", "-1", "1000000", max, min, "2305843009213693952", "-2305843009213693952", "1152921504606846976"] {
+        assert_eq!(grown.call(&["a,bb", i]), Err(BROKEN), "{i}");
+    }
+    let changed = load("probe t(p: Str max 40, q: Str max 40) -> Int budget steps 1 total { let mut xs: [Int; max 3] = []; for part in p.split(\",\") { xs.push(part.len()); } let Some(i) = q.parse_int() else { return xs.len(); }; xs[i] = 7; xs[0] * 10 + xs[xs.len() - 1] }");
+    assert_eq!([changed.call(&["a,bb", "0"]), changed.call(&["a,bb", "1"]), changed.call(&["a,bb,ccc", "2"]), changed.call(&["a,bb,ccc", "1"])], [int(72), int(17), int(17), int(13)]);
+    for i in ["2", "3", "-1", max, min, "2305843009213693952", "-2305843009213693952"] {
+        assert_eq!(changed.call(&["a,bb", i]), Err(BROKEN), "{i}");
+    }
+    // 成员五个字宽的（整块搬的那条路）：满了以后的那一个没有写到缓冲区后面的变量上去。
+    let wide = load("probe t(p: Str max 40) -> (Int, Str, Int) budget steps 1 total { let mut rows: [(Str, Str, Int); max 2] = []; let guard = 77; for part in p.split(\",\") { rows.push((part, p, part.len())); } let (a, _, n) = rows[rows.len() - 1]; (n, a, guard) }");
+    assert_eq!(wide.call(&["x,yy"]), Ok(Datum::Tuple(vec![Datum::Int(2), Datum::Str("yy".into()), Datum::Int(77)])));
+    assert_eq!([wide.call(&["x,yy,zzz"]), wide.call(&["a,b,c,d,e,f,g"])], [Err(BROKEN), Err(BROKEN)]);
 
     // 文字的下标（S22）：照这段文字现在有多少字节比。负的、等于字节数的、大得多的，都停；在里面的照常，最后一个字节也取得到。
     let byte = load("probe t(p: Str max 40, q: Str max 40) -> Int budget steps 1 total { let Some(i) = q.parse_int() else { return -1; }; p[i] }");
@@ -474,18 +497,35 @@ fn only_probes_it_can_carry_become_machine_code() {
     program.name = "a b".into();
     assert!(compile_typed(&program).unwrap_err().contains("探针不能叫"));
 
-    // 变量和算到一半的值加起来超过 1 MB 的不编：帧是开在调用的一方的栈上的。
-    let big = |n: usize| {
+    // 帧是开在调用的一方的栈上的，有多大是说得出来的数：三个最多 256 段文字的数组，每个 513 个字。
+    let arrays = |n: usize| {
         let mut body = String::from("let mut n = 0; ");
         for i in 0..n {
             body += &format!("let a{i} = p.split(\",\").collect(max: 256); match a{i} {{ Some(x) => {{ n += x.len(); }} None => {{}} }} ");
         }
         format!("probe t(p: Str max 40) -> Int budget steps 1 total {{ {body} n }}")
     };
-    let small = compile(&admit(&big(3)).unwrap()).unwrap();
+    let small = compile(&admit(&arrays(3)).unwrap()).unwrap();
     assert!(small.frame > 3 * 514 * 8 && small.frame < 8 * 514 * 8, "{}", small.frame);
     assert_eq!(Loaded::new(small).call(&["a,b"]), Ok(Datum::Int(6)));
-    assert!(refused(&big(300)).contains("超过了 1 MB"));
+    // 缓冲区大得多：最多 65,536 段文字的一个就是 1 MB 出头。变量和算到一半的值加起来超过 64 MB 的不编。
+    let buffers = |n: usize| {
+        let mut body = String::from("let mut n = 0; ");
+        for i in 0..n {
+            body += &format!("let mut b{i}: [Str; max 65536] = []; b{i}.push(p); n += b{i}.len(); ");
+        }
+        format!("probe t(p: Str max 40) -> Int budget steps 1 total {{ {body} n }}")
+    };
+    let large = compile(&admit(&buffers(2)).unwrap()).unwrap();
+    assert!(large.frame > 2 << 20 && large.frame < (2 << 20) + 4096 && large.stack > large.frame, "{}", large.frame);
+    // 自己就能跑的程序用的是系统给的栈：要的栈不到 4 MB 的才出。
+    assert!(wye_native::executable(&large).is_ok());
+    let why = wye_native::executable(&compile(&admit(&buffers(4)).unwrap()).unwrap()).unwrap_err();
+    assert!(why.contains("自己就能跑的程序用的是系统给的那一块") && why.contains("不带 --exe"), "{why}");
+    // 真的在这么大的帧上跑一遍。
+    assert_eq!(Loaded::new(large).call(&["a,b"]), Ok(Datum::Int(2)));
+    assert!(compile(&admit(&buffers(61)).unwrap()).is_ok());
+    assert!(refused(&buffers(64)).contains("超过了 64 MB"));
 }
 
 /// 外面的函数交出来的东西，解释器那一层写不出来的几种：乱指的地址、切在字的中间、不是 0 也不是 1 的标记。

@@ -23,6 +23,11 @@
 //! 数组：值里记着它有几个成员。`a[i]` 要 `i` 不是负数、比成员的个数小——看范围看得出来就行；看不出来的，
 //! 式子上要挂着理由（在一次式子里，放数组的变量代表它有几个成员）。数组占的内存不看走哪条路，
 //! 照程序里写着的类型加起来（`wye_core::cost::array_bytes`），和读进来的文件算在同一个预算里。
+//!
+//! 缓冲区（S24）：放在可变变量里的数组，一开始是空的（第一层核对过它只有四种用法）。里面放的是什么不记，取出来的只按类型说；
+//! 记的只有“现在有几个成员”——在一次式子里就是这个变量，范围一直是 0 到最多几个。所以往里加（要还没满）、取一个、
+//! 改一个（下标要比现在的个数小）每一处都得挂着理由。加了一个以后，记下的关系不作废：原来说“个数”的，现在说的是“个数 − 1”，
+//! 常数跟着挪（[`Run::grow`]）；过分岔的时候各支挪得不一样多，出来取最松的那个样子（[`Run::join`]）。
 
 use wye_core::cost::{GRAIN, MAX_FILES, MAX_FILE_NAME, MAX_LISTENERS, MAX_MODE, MAX_NAME, MAX_PID, MAX_PORT, MAX_PROCS, SYSTEM};
 use std::collections::{BTreeMap, HashSet};
@@ -368,6 +373,10 @@ struct Fork {
     seen: BTreeMap<usize, (bool, bool, u32)>,
     /// 走得到头的有几支。
     live: u32,
+    /// 分岔的时候 `shifts` 记到了第几笔。
+    shifts: usize,
+    /// 哪几条关系（`known` 的第几条）在某个走得到头的支里跟着缓冲区挪过：那几支末尾的常数里最小的；几个走得到头的支挪过它。
+    grown: BTreeMap<usize, (i128, u32)>,
 }
 
 /// 正在走的一层循环：最多转几圈；循环体里被赋过值的变量，各自一圈里最多变多少。
@@ -455,6 +464,9 @@ struct Run<'a> {
     /// 每个可变变量：哪些地方的关系提到了它（`true` 是 `held` 里的第几个，`false` 是 `known` 里的第几条）。
     /// 只管往里记，出了作用域的不清；作废的时候再认那个位置上还是不是提到它的关系。
     mentions: Vec<Vec<(bool, usize)>>,
+    /// 跟着缓冲区加成员挪过常数的关系（`known` 的第几条，挪之前的常数），按先后记着：分岔的地方靠它把各支对起来。
+    /// 那条关系出了作用域，这里的也跟着去掉。
+    shifts: Vec<(usize, i128)>,
     /// 变量现在看不看得见，和看得见的有哪些（出了作用域的从后面去掉）。
     here: Vec<bool>,
     scope: Vec<LocalId>,
@@ -513,13 +525,13 @@ fn results(f: &Function) -> HashSet<*const Expr> {
 impl<'a> Run<'a> {
     fn new(program: &'a Program, longest: u64, spans: Vec<Span>, strict: bool, once: &'a [Option<Once>], notes: &'a Notes<'a>) -> Run<'a> {
         let n = program.locals.len();
-        Run { program, longest, spans, strict, vals: vec![None; n], len: vec![0; n], sources: Vec::new(), set: vec![None; n], pushed: vec![(0, 0); n], undo: Vec::new(), times: 1, bytes: 0, starts: program.starts().unwrap_or_default(), returned: Vec::new(), once, notes, known: Vec::new(), frame: 0, held: Vec::new(), held_frame: 0, flips: Vec::new(), place: vec![0; program.invariants.len()], mentions: vec![Vec::new(); n], here: vec![false; n], scope: Vec::new(), loops: Vec::new(), loops_frame: 0, watch: None, caught: None, alone: None, results: HashSet::new() }
+        Run { program, longest, spans, strict, vals: vec![None; n], len: vec![0; n], sources: Vec::new(), set: vec![None; n], pushed: vec![(0, 0); n], undo: Vec::new(), times: 1, bytes: 0, starts: program.starts().unwrap_or_default(), returned: Vec::new(), once, notes, known: Vec::new(), frame: 0, held: Vec::new(), held_frame: 0, flips: Vec::new(), place: vec![0; program.invariants.len()], mentions: vec![Vec::new(); n], shifts: Vec::new(), here: vec![false; n], scope: Vec::new(), loops: Vec::new(), loops_frame: 0, watch: None, caught: None, alone: None, results: HashSet::new() }
     }
 
     // ── 关系和理由 ────────────────────────────────────────
 
     /// 一个变量现在的范围。不可变的整数有；放数组的变量，说的是它有几个成员；不可变的变量里放着文字，说的是它有多少字节；
-    /// 可变的整数是它在整个程序里的范围；
+    /// 可变的整数是它在整个程序里的范围；缓冲区说的是它现在有几个成员：0 到最多几个；
     /// 别的当作什么都可能。
     fn span_now(&self, id: LocalId) -> (i64, i64) {
         match self.vals.get(id as usize) {
@@ -527,6 +539,7 @@ impl<'a> Run<'a> {
             // 不可变的变量里放着文字：说的是它有多少字节。
             Some(Some(Val::Str(t))) if self.program.locals.get(id as usize).is_some_and(|l| !l.mutable) => (0, length(t.max)),
             _ => match (self.program.locals.get(id as usize), self.spans.get(id as usize)) {
+                (Some(wye_core::ir::Local { mutable: true, ty: Ty::Array(_, max), .. }), _) => (0, i64::from(*max)),
                 (Some(l), Some(Span(lo, hi))) if l.mutable && l.ty == Ty::Int => (*lo, *hi),
                 _ => (i64::MIN, i64::MAX),
             },
@@ -572,6 +585,53 @@ impl<'a> Run<'a> {
         self.mentions[id as usize] = stay;
     }
 
+    /// 缓冲区 `id` 多了一个成员。提到它的不变式和别的赋值一样先作废（有理由说明“过了这一句还成立”的再恢复）。
+    /// 记下的关系不用作废：原来说“个数”的，现在说的是“个数 − 1”——常数减去它的系数，接着算数。
+    /// 挪过的记一笔，分岔的地方靠它把各支对起来（见 [`Run::arm`]、[`Run::join`]）。
+    fn grow(&mut self, id: LocalId) {
+        let Some(mut places) = self.mentions.get_mut(id as usize).map(std::mem::take) else { return };
+        // 同一条关系只挪一次；那个位置上现在也许已经是别的关系了，提到这个变量的才算。
+        places.sort_unstable();
+        places.dedup();
+        places.retain(|(held, at)| match held {
+            true => self.held.get(*at).is_some_and(|h| h.form.parts.contains_key(&id)),
+            false => self.known.get(*at).is_some_and(|f| f.form.parts.contains_key(&id)),
+        });
+        for &(held, at) in &places {
+            if held {
+                self.turn(at, true);
+                continue;
+            }
+            let fact = &mut self.known[at];
+            if fact.dead {
+                continue;
+            }
+            let was = fact.form.flat;
+            match fact.form.parts.get(&id).and_then(|c| was.checked_sub(*c)) {
+                Some(flat) => {
+                    fact.form.flat = flat;
+                    self.shifts.push((at, was));
+                }
+                // 数大得装不下：这一条不要了。
+                None => fact.dead = true,
+            }
+        }
+        self.mentions[id as usize] = places;
+    }
+
+    /// 说不清走没走的一段代码里（条件里有赋值的 `match` 的一支）跟着缓冲区挪过的关系：摆回原样，并且作废。
+    /// `from` 是进去之前 `shifts` 记到第几笔。
+    fn scrap(&mut self, from: usize) {
+        let moved: Vec<(usize, i128)> = self.shifts.drain(from.min(self.shifts.len())..).collect();
+        // 倒着来：同一条挪过几次的，最后摆回的是最早的样子。
+        for (at, was) in moved.into_iter().rev() {
+            if let Some(fact) = self.known.get_mut(at) {
+                fact.form.flat = was;
+                fact.dead = true;
+            }
+        }
+    }
+
     /// `held` 的第 `at` 条从这里起作废（或者重新算数）。真的变了就记一笔。
     fn turn(&mut self, at: usize, dead: bool) {
         if let Some(h) = self.held.get_mut(at).filter(|h| h.dead != dead) {
@@ -592,7 +652,7 @@ impl<'a> Run<'a> {
 
     /// 到了分岔的地方。要在 [`Run::mark`] 的同一个时候叫。
     fn fork(&self) -> Fork {
-        Fork { from: self.flips.len(), limit: self.held.len(), seen: BTreeMap::new(), live: 0 }
+        Fork { from: self.flips.len(), limit: self.held.len(), seen: BTreeMap::new(), live: 0, shifts: self.shifts.len(), grown: BTreeMap::new() }
     }
 
     /// 一支走完了（已经退回到分岔时的 [`Run::mark`]）。`leaves`：这一支走不到头（一定会离开）。
@@ -614,6 +674,20 @@ impl<'a> Run<'a> {
             }
             h.dead = slot.0;
         }
+        // 这一支里跟着缓冲区挪过的关系也一样：走得到头的话记下末尾挪到了哪里，再摆回分岔时的样子。
+        let mut moved: BTreeMap<usize, i128> = BTreeMap::new();
+        for (at, was) in self.shifts.drain(fork.shifts.min(self.shifts.len())..) {
+            moved.entry(at).or_insert(was);
+        }
+        for (at, was) in moved {
+            let Some(fact) = self.known.get_mut(at) else { continue };
+            if !leaves {
+                let slot = fork.grown.entry(at).or_insert((fact.form.flat, 0));
+                slot.0 = slot.0.min(fact.form.flat);
+                slot.1 += 1;
+            }
+            fact.form.flat = was;
+        }
     }
 
     /// 各支都走完了：一条不变式，只要有一个走得到头的支末尾它是作废的（没动过它的支，末尾就是分岔时的样子），
@@ -622,6 +696,16 @@ impl<'a> Run<'a> {
         for (at, (was, dead, touched)) in fork.seen {
             let now = if fork.live == 0 { was } else { dead || (touched < fork.live && was) };
             self.turn(at, now);
+        }
+        // 跟着缓冲区挪过的关系：各支往里加的个数不一样，挪得就不一样多。出了分岔取常数最小的那个样子——
+        // 它比哪一支末尾的都松，所以从哪一支走过来都成立（没动过它的支，末尾就是分岔时的样子）。
+        for (at, (low, touched)) in fork.grown {
+            let Some(fact) = self.known.get_mut(at).filter(|_| fork.live > 0) else { continue };
+            let flat = if touched < fork.live { low.min(fact.form.flat) } else { low };
+            if flat != fact.form.flat {
+                self.shifts.push((at, fact.form.flat));
+                fact.form.flat = flat;
+            }
         }
     }
 
@@ -722,6 +806,13 @@ impl<'a> Run<'a> {
     /// 可变的变量只在程序写明关系里算上它们的时候才记。
     fn define(&mut self, id: LocalId, init: &Expr) -> R<()> {
         let l = self.local(id)?;
+        // 缓冲区一开始是空的（第一层核对过它的右边是 `[]`）：个数 ≤ 0；不小于 0 是它的范围说的。
+        if l.is_buffer() {
+            // 刚声明的缓冲区是空的：长度不超过 0，也不小于 0。两条的先后和前端记的一样——理由里说的是“第几条关系”。
+            self.note(Some(Form::variable(id)));
+            self.note(Form::variable(id).scaled(-1));
+            return Ok(());
+        }
         if l.ty != Ty::Int || (l.mutable && !self.program.moving) {
             return Ok(());
         }
@@ -1106,8 +1197,50 @@ impl<'a> Run<'a> {
             }
             Stmt::For { pat, iter, body, .. } => self.for_(pat, iter, body),
             Stmt::Assign { local, value } => self.assign(*local, value),
+            Stmt::Push { local, value } => self.push(*local, value),
+            Stmt::Put { local, index, value } => self.replace(*local, index, value),
             Stmt::Expr(e) => Ok(self.expr(e)?.1),
         }
+    }
+
+    /// `xs.push(值);`：先算值，再看放不放得下——个数 − (最多几个 − 1) ≤ 0。个数的范围一直是 0 到最多几个，
+    /// 光看范围从来看不出来：每一处都得有理由，挂在那个值上。放进去以后个数多了 1：对不变式来说就是一句 `个数 += 1`
+    /// （[`Run::keep`]、[`Run::changed`]）；记下的关系不作废，跟着挪一下（[`Run::grow`]）。放进去的是什么不记。
+    fn push(&mut self, id: LocalId, value: &Expr) -> R<Bill> {
+        let (_, bill) = self.expr(value)?;
+        let Some((_, max)) = self.program.buffer(id) else { return Err(SHAPE.into()) };
+        let room = Form::variable(id).moved(1 - i128::from(max));
+        if !self.shown(value, What::Room, room.as_ref())? {
+            self.refuse("往缓冲区里加的时候，看不出它还没满", ())?;
+        }
+        let one = Expr { ty: Ty::Int, kind: ExprKind::Int(1), at: value.at };
+        let kept = self.keep(id, value, Some((&one, false)))?;
+        self.changed(id, value, Some((Span(1, 1), false)), &kept);
+        // 核对过的那几条不变式：个数一变把它们作废了，现在重新起作用。
+        for (k, form) in kept {
+            self.revive(k, form);
+        }
+        Ok(bill)
+    }
+
+    /// `xs[下标] = 值;`：先算下标，再算值，然后看下标是不是比缓冲区现在的个数小——下标 − 个数 + 1 ≤ 0，
+    /// 得有理由，挂在那个值上。个数没有变，记下的关系都照旧。
+    fn replace(&mut self, id: LocalId, index: &Expr, value: &Expr) -> R<Bill> {
+        let (i, mut bill) = self.expr(index)?;
+        if int(&i)?.0 < 0 {
+            self.refuse("下标可能是负数", ())?;
+        }
+        let (_, c) = self.expr(value)?;
+        bill.add(c);
+        if self.program.buffer(id).is_none() {
+            return Err(SHAPE.into());
+        }
+        // 下标的式子读的是变量现在的值：算那个值的时候要是给它里面的变量赋过值，就和刚才算出来的下标对不上了。
+        let f = proof::form(self.program, index).filter(|f| self.steady(f, std::slice::from_ref(value))).and_then(|f| f.add(&Form::variable(id), -1)).and_then(|f| f.moved(1));
+        if !self.shown(value, What::Place, f.as_ref())? {
+            self.refuse("要改的下标可能超出缓冲区现在的长度", ())?;
+        }
+        Ok(bill)
     }
 
     fn assign(&mut self, id: LocalId, value: &Expr) -> R<Bill> {
@@ -1208,7 +1341,12 @@ impl<'a> Run<'a> {
             }
             times = times.saturating_mul(ring.rounds);
         }
-        self.forget(id);
+        // 缓冲区多了一个成员：记下的关系不作废，跟着挪。
+        if self.program.buffer(id).is_some() {
+            self.grow(id);
+        } else {
+            self.forget(id);
+        }
         if by.is_none() && self.notes.on() && self.program.locals.get(id as usize).is_some_and(|l| l.ty == Ty::Int) {
             if let Some(now) = proof::form(self.program, value).filter(|f| !f.parts.contains_key(&id)) {
                 let x = Form::variable(id);
@@ -1577,6 +1715,12 @@ impl<'a> Run<'a> {
                 let (i, bill) = self.expr(index)?;
                 let l = self.local(*id)?;
                 let val = match &self.vals[*id as usize] {
+                    // 缓冲区：放进去的是什么不记，取出来的只按类型说；现在有几个只知道在 0 到最多几个之间，每一处都得有理由。
+                    _ if l.is_buffer() => {
+                        let Ty::Array(item, max) = &l.ty else { return Err(SHAPE.into()) };
+                        self.within(e, *id, index, int(&i)?, Span(0, i64::from(*max)), "缓冲区")?;
+                        self.any(item)
+                    }
                     Some(Val::Arr(item, len)) if !l.mutable => {
                         let (item, len) = ((**item).clone(), *len);
                         self.within(e, *id, index, int(&i)?, len, "数组")?;
@@ -1641,7 +1785,10 @@ impl<'a> Run<'a> {
                     self.restore(undo);
                     match plain {
                         true => self.arm(&mut fork, arm.body.ty == Ty::Never),
-                        false => self.shut(fork.from, fork.limit),
+                        false => {
+                            self.shut(fork.from, fork.limit);
+                            self.scrap(fork.shifts);
+                        }
                     }
                     self.leave(mark, [&mut tried, &mut body], &mut v);
                     bill.add(tried);
@@ -1894,13 +2041,13 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// 到这里为止收窄过几个变量、记了几条关系、有几条不变式起着作用、看得见几个变量。
-    fn mark(&self) -> (usize, usize, usize, usize) {
-        (self.undo.len(), self.known.len(), self.held.len(), self.scope.len())
+    /// 到这里为止收窄过几个变量、记了几条关系、有几条不变式起着作用、看得见几个变量、关系挪过几笔。
+    fn mark(&self) -> (usize, usize, usize, usize, usize) {
+        (self.undo.len(), self.known.len(), self.held.len(), self.scope.len(), self.shifts.len())
     }
 
     /// 退回到 [`Run::mark`] 的时候：后来收窄的还原，后来记的关系、起作用的不变式扔掉，后来的变量看不见了。
-    fn restore(&mut self, (undo, known, held, scope): (usize, usize, usize, usize)) {
+    fn restore(&mut self, (undo, known, held, scope, shifts): (usize, usize, usize, usize, usize)) {
         for (id, old) in self.undo.drain(undo..).rev() {
             self.vals[id as usize] = old;
         }
@@ -1909,6 +2056,10 @@ impl<'a> Run<'a> {
         for id in self.scope.drain(scope..) {
             self.here[id as usize] = false;
         }
+        // 这一段里挪过的关系：还在的接着记着（它们照挪过的样子算数——这一段是真的走过了），出了作用域的不用记了。
+        let from = shifts.min(self.shifts.len());
+        let still: Vec<(usize, i128)> = self.shifts.drain(from..).filter(|(at, _)| *at < known).collect();
+        self.shifts.extend(still);
     }
 
     fn facts(&self, cond: &Expr, truth: bool, out: &mut Vec<(LocalId, Span)>) {

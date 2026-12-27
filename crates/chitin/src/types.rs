@@ -9,6 +9,11 @@
 //! 数组：成员只能是数据，最多 [`MAX_ARRAY`] 个；里面有数组的值只能放在不可变的变量里（第三层算内存、认长度都靠这一条）；
 //! 下标只能用在变量上；下标越不越界是第三层的事。
 //!
+//! 缓冲区：放在可变变量里的数组，最多 [`MAX_BUFFER`] 个成员，只有探针里能有。它只有一种声明（一开始是空的），
+//! 只有四种用法：往后加一个、改一个、按下标取一个、问现在有几个。别的地方都见不到它——不能整个当值用，
+//! 不能遍历，不能整个换掉。它的类型也只出现在这几处，所以别的数组照旧最多 [`MAX_ARRAY`] 个成员。
+//! 加的时候满没满、改的时候下标越不越界，是第三层的事。
+//!
 //! 自己定义的类型：程序带着一张类型表，第 i 个的编号就是 i，只提到排在前面的（所以不会自己套自己），成员都是数据，
 //! 展开以后不太大——这几条造得出来的定义都守着（`TypeDef::new`），这里核对的是：程序里每个地方提到的定义，
 //! 就是表里那个编号上的那一个；表里每个定义都用到。变体、成员按位置认，是哪个类型的看值的类型。
@@ -19,7 +24,7 @@
 use wye_core::cost::{MAX_INPUT, MAX_PARAMS};
 use wye_core::expand;
 use wye_core::ir::{BinOp, Block, Expr, ExprKind, FnContract, Iter, LocalId, Need, Pat, Program, Rel, Stmt, UnOp};
-use wye_core::rules::{MAX_ARRAY, MAX_AXIOMS, MAX_AXIOM_STEPS, MAX_FUNCS, MAX_RELS};
+use wye_core::rules::{MAX_ARRAY, MAX_AXIOMS, MAX_AXIOM_STEPS, MAX_BUFFER, MAX_FUNCS, MAX_RELS};
 use std::sync::Arc;
 
 use wye_core::stdlib::{self, Func};
@@ -70,8 +75,21 @@ pub fn check(p: &Program) -> R<()> {
     let main = starts.first().copied().unwrap_or(p.locals.len() as LocalId);
     let mut cx = Cx { program: p, life: vec![Life::Unborn; p.locals.len()], live: Vec::new(), loops: 0, fuel: cover::FUEL, starts, own: 0..0, ret: Ty::Never, unit: 0, called: vec![false; p.funcs.len()], used: vec![false; p.types.len()] };
     type_table(p)?;
+    // 缓冲区只有探针里能有：检查和修复是装进程序包的，程序包里装不下它。
+    if p.uses_buffers() && !p.is_probe() {
+        return Err("缓冲区只能用在探针里".into());
+    }
     for (i, l) in p.locals.iter().enumerate() {
-        cx.well_formed(&l.ty).map_err(|e| format!("变量 ${i}：{e}"))?;
+        match &l.ty {
+            // 缓冲区的类型：成员是数据，最多几个可以比数组大。成员自己的类型照平常的核对。
+            Ty::Array(item, max) if l.mutable => {
+                if !item.is_data() || !(1..=MAX_BUFFER).contains(max) || !l.ty.fits() {
+                    return Err(format!("变量 ${i}：缓冲区 {} 不成样子", l.ty));
+                }
+                cx.well_formed(item).map_err(|e| format!("变量 ${i}：{e}"))?;
+            }
+            ty => cx.well_formed(ty).map_err(|e| format!("变量 ${i}：{e}"))?,
+        }
     }
     // 要么是检查：没有参数，给出结论；要么是修复：没有参数，给出修复的结论；要么是探针：有参数，给出数据。没有第四种。
     match (p.params.len(), &p.ret) {
@@ -402,8 +420,35 @@ impl Cx<'_> {
         want(&b.ty, &ty, "块上写的类型不对：")
     }
 
+    /// 声明一个缓冲区：`let mut xs: [T; max N] = [];`。只有这一种声明，一开始总是空的。
+    fn buffer(&mut self, id: LocalId, init: &Expr) -> R<()> {
+        let Some(l) = self.program.locals.get(id as usize) else { return Err(format!("没有变量 ${id}")) };
+        if !matches!(&init.kind, ExprKind::Array(items) if items.is_empty()) || init.ty != l.ty {
+            return Err(format!("缓冲区 ${id} 一开始不是空的"));
+        }
+        if self.life[id as usize] != Life::Unborn {
+            return Err(format!("变量 ${id} 声明了两次"));
+        }
+        if !self.own.contains(&id) {
+            return Err(format!("变量 ${id} 不是这一段代码的"));
+        }
+        self.life[id as usize] = Life::Live;
+        self.live.push(id);
+        Ok(())
+    }
+
+    /// 活着的缓冲区 `id` 里放的是什么。
+    fn held(&self, id: LocalId, what: &str) -> R<&Ty> {
+        self.local(id)?;
+        match self.program.buffer(id) {
+            Some((item, _)) => Ok(item),
+            None => Err(format!("{what}用在了不是缓冲区的变量 ${id} 上")),
+        }
+    }
+
     fn stmt(&mut self, s: &Stmt) -> R<()> {
         match s {
+            Stmt::Let { pat: Pat::Bind(id), init, else_: None } if self.program.buffer(*id).is_some() => self.buffer(*id, init),
             Stmt::Let { pat, init, else_ } => {
                 self.value(init)?;
                 // else 里看不到这个 let 声明的变量：先查 else，再声明。
@@ -451,7 +496,20 @@ impl Cx<'_> {
                 if !l.mutable {
                     return Err(format!("变量 ${local} 不能再赋值"));
                 }
+                // 缓冲区不能整个换掉：第三层是一句一句跟着它的长度走的。
+                if l.is_buffer() {
+                    return Err(format!("缓冲区 ${local} 不能整个换掉"));
+                }
                 want(&value.ty, &l.ty, "赋值")
+            }
+            Stmt::Push { local, value } => {
+                self.value(value)?;
+                want(&value.ty, self.held(*local, "push ")?, "往缓冲区里加的")
+            }
+            Stmt::Put { local, index, value } => {
+                self.typed(index, &Ty::Int, "下标")?;
+                self.value(value)?;
+                want(&value.ty, self.held(*local, "改成员")?, "改成的")
             }
             Stmt::Expr(e) => {
                 self.expr(e)?;
@@ -493,7 +551,15 @@ impl Cx<'_> {
             ExprKind::Int(_) => Ty::Int,
             ExprKind::Str(_) => Ty::Str,
             ExprKind::Bool(_) => Ty::Bool,
+            // 缓冲区不能整个当值用：它只在下面那一处（问长度）和下标、push、改成员里出现。
+            ExprKind::Local(id) if self.program.buffer(*id).is_some() => return Err(format!("缓冲区 ${id} 不能整个拿来用")),
             ExprKind::Local(id) => self.local(*id)?.ty.clone(),
+            // 缓冲区现在有几个成员。
+            ExprKind::Call(Func::ArrayLen, args) if matches!(args.as_slice(), [Expr { kind: ExprKind::Local(id), .. }] if self.program.buffer(*id).is_some()) => {
+                let [Expr { kind: ExprKind::Local(id), ty, .. }] = args.as_slice() else { return Err("len 的接收者不对".into()) };
+                want(ty, &self.local(*id)?.ty, "缓冲区上写的类型不对：")?;
+                Ty::Int
+            }
             ExprKind::Call(f, args) => {
                 // 动手的函数和修复的结论只有修复里能用；检查的结论修复里不能用。
                 if f.fix_only() && !self.program.is_fix() {

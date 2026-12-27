@@ -1,0 +1,32 @@
+// 把一段文字里的词（空格和换行分开的）收进一个缓冲区，再找连着写了两遍的词——
+// “的的”“the the” 这种笔误，前一个在行尾、后一个在下一行开头的也算。
+// 给出（那个词，它是第几个词，从 0 数）；没有这样的词是 None。词超过 4096 个的，只看前 4096 个。
+//
+// 缓冲区是放在可变变量里的数组：一开始是空的，一个一个往里加。
+// 往里加之前要看得出它还没满，按下标取之前要看得出下标比它现在的长度小——两样都是核对的时候定的。
+probe doubled_word(text: Str max 16K) -> Option<(Str, Int)>
+    budget steps 3_000_000, bytes 64K
+    total
+{
+    let mut words: [Str; max 4096] = [];
+    for line in text.lines() {
+        for piece in line.split(" ") {
+            let word = piece.trim();
+            if word.is_empty() {
+                continue;
+            }
+            // 没满才加：这一句判断就是“还没满”的理由。
+            if words.len() < 4096 {
+                words.push(word);
+            }
+        }
+    }
+    // 从第 1 个词起，每个词和它前面那个比。i 比长度小，i - 1 不小于 0。
+    for i in 1..words.len() {
+        let word = words[i];
+        if word == words[i - 1] {
+            return Some((word, i));
+        }
+    }
+    None
+}

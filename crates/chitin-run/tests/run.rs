@@ -1005,6 +1005,80 @@ fn own_types() {
     assert_eq!(go(fns, &through.replace("n == 3", "n == 4")).0, "没发现");
 }
 
+/// 用了缓冲区的两个探针样例（S24）说的是对的：`doubled_word` 把词收进缓冲区、找连着写了两遍的；
+/// `outline` 把缩进的提纲摆成一棵树，节点放在缓冲区里、互相用下标指着。
+#[test]
+fn words_and_a_tree_are_kept_in_buffers() {
+    let load = |name: &str| {
+        let text = std::fs::read_to_string(format!("{}/../../examples/probes/{name}.wye", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        chitin::check(wye_bounds::check_source(&text, None).unwrap().0).unwrap()
+    };
+    let found = |word: &str, n: i64| Ok(Datum::Some(Box::new(Datum::Tuple(vec![Datum::Str(word.into()), Datum::Int(n)]))));
+
+    let probe = load("doubled_word");
+    assert_eq!(probe.steps(), 2_948_819);
+    for (text, want) in [
+        ("paris in the\nthe spring", found("the", 3)),
+        ("一 二 二 三", found("二", 2)),
+        // 隔着好几个空格、隔着空行：空的那几段不是词。
+        ("a  a", found("a", 1)),
+        ("a\n\n \na", found("a", 1)),
+        // 有好几处：给的是头一处。
+        ("x x y y", found("x", 1)),
+        ("a b a b", Ok(Datum::None)),
+        ("the The", Ok(Datum::None)),
+        ("", Ok(Datum::None)),
+        ("一个词", Ok(Datum::None)),
+    ] {
+        let (got, steps) = call(&probe, &[text]);
+        assert!(got == want && steps <= probe.steps(), "{text}：{got:?}（{steps} 步）");
+    }
+    // 缓冲区最多放 4096 个词：多出来的不看。前 4096 个是 a b a b …，最后一个是 b；后面再跟一个 b，没有地方放，找不到。
+    let many = "a b ".repeat(2048);
+    let (got, steps) = call(&probe, &[&format!("{many}b")]);
+    println!("4097 个词花了 {steps} 步，上界 {}", probe.steps());
+    assert!(got == Ok(Datum::None) && steps <= probe.steps(), "{got:?}（{steps} 步）");
+    // 少两个词就放得下：第 4094 个（从 0 数）和它前面那个一样。
+    let (got, steps) = call(&probe, &[&format!("{}b", "a b ".repeat(2047))]);
+    assert!(got == found("b", 4094) && steps <= probe.steps(), "{got:?}（{steps} 步）");
+    assert_eq!(call(&probe, &[&"a".repeat(16 * 1024 + 1)]), (Err(Stop::InputTooLong), 0));
+
+    let probe = load("outline");
+    assert_eq!(probe.steps(), 14_662_633);
+    let text = "动物\n  哺乳类\n    猫\n    狗\n\n  鸟类\n植物\n  松树\n";
+    for (want, said) in [
+        ("猫", found("动物", 0)),
+        ("哺乳类", found("动物", 2)),
+        ("动物", found("动物", 2)),
+        ("鸟类", found("动物", 0)),
+        ("植物", found("植物", 1)),
+        ("松树", found("植物", 0)),
+        ("鱼", Ok(Datum::None)),
+        ("", Ok(Datum::None)),
+    ] {
+        let (got, steps) = call(&probe, &[text, want]);
+        assert!(got == said && steps <= probe.steps(), "{want}：{got:?}（{steps} 步）");
+    }
+    // 缩进往回退了好几层的：上一层是往上找到的头一个缩进比它少的。
+    assert_eq!(call(&probe, &["a\n  b\n      c\n    d\n e", "d"]).0, found("a", 0));
+    assert_eq!(call(&probe, &["a\n  b\n      c\n    d\n e", "b"]).0, found("a", 2));
+    assert_eq!(call(&probe, &["a\n  b\n      c\n    d\n e", "e"]).0, found("a", 0));
+    // 头一行就缩进着的：它没有上一层，自己就是根。
+    assert_eq!(call(&probe, &["  x\ny", "x"]).0, found("x", 0));
+    // 缩进 63 个空格的行；64 个就不看了。
+    assert_eq!(call(&probe, &[&format!("r\n{}deep", " ".repeat(63)), "deep"]).0, found("r", 0));
+    assert_eq!(call(&probe, &[&format!("r\n{}deep", " ".repeat(64)), "r"]).0, Ok(Datum::None));
+    // 256 行放得下，257 行放不下。最后一行的上一层是它前面那一行……一直到第一行：一条 64 层深的链。
+    let chain: String = (0..64).map(|i| format!("{}n{i}\n", " ".repeat(i))).collect();
+    let (got, steps) = call(&probe, &[&chain, "n63"]);
+    println!("64 层深的提纲花了 {steps} 步，上界 {}", probe.steps());
+    assert!(got == found("n0", 0) && steps <= probe.steps(), "{got:?}（{steps} 步）");
+    assert_eq!(call(&probe, &[&chain, "n0"]).0, found("n0", 1));
+    let flat = |n: usize| (0..n).map(|i| format!("t{i}\n")).collect::<String>();
+    assert_eq!(call(&probe, &[&flat(256), "t255"]).0, found("t255", 0));
+    assert_eq!(call(&probe, &[&flat(257), "t0"]).0, Ok(Datum::None));
+}
+
 /// 用自己定义的类型的探针样例（S23）：交出来的是「词」或者「为什么切不出来」，不再是编号和一个什么都不说的 None。
 #[test]
 fn a_probe_gives_its_own_types() {

@@ -46,6 +46,9 @@ struct Vm<'p, 's> {
     program: &'p Program,
     system: Sys<'s>,
     locals: Vec<Option<Value<'p>>>,
+    /// 缓冲区（S24）：放在可变变量里、能往后加的数组。它不是一个值（不能整个拿来用），所以不放在 `locals` 里，
+    /// 另外按变量的编号放着；`let mut xs: [T; max N] = [];` 走到了才有。
+    buffers: Vec<Option<Vec<Value<'p>>>>,
     steps: u64,
     max_steps: u64,
     /// 实际读进来的字节数。
@@ -153,6 +156,7 @@ impl<'p, 's> Vm<'p, 's> {
             program,
             system,
             locals: vec![None; program.locals.len()],
+            buffers: vec![None; program.locals.len()],
             steps: 0,
             max_steps: c.steps.map_or(0, |l| l.value),
             bytes: 0,
@@ -229,6 +233,20 @@ fn kept(contract: Option<&FnContract>, args: &[Datum], out: &Datum) -> bool {
         }
         sum.is_some_and(|s| s <= 0)
     })
+}
+
+/// 缓冲区满了地方、还要往里加一个：这一次多要几个成员的地方。翻着倍要，可从不超过它最多放的个数——
+/// 账是照“最多几个”记的，实际占的地方不能比这多出一截来。
+fn room(len: usize, max: usize) -> usize {
+    len.max(4).min(max.saturating_sub(len))
+}
+
+/// `xs.len()` 里的 `xs` 是不是缓冲区：是的话给出它的编号。
+fn buffer_asked(program: &Program, args: &[Expr]) -> Option<LocalId> {
+    match args {
+        [Expr { kind: ExprKind::Local(id), .. }] if program.buffer(*id).is_some() => Some(*id),
+        _ => None,
+    }
 }
 
 /// 名字太长就截短，截在字符的边界上。
@@ -387,6 +405,44 @@ impl<'p> Vm<'p, '_> {
 
     fn stmt(&mut self, s: &'p Stmt) -> R<'p, ()> {
         match s {
+            // 缓冲区：一开始是空的。算那个 `[]`、拿变量名去对它，各一步，和别的 let 一样收。
+            Stmt::Let { pat: Pat::Bind(id), init, else_: None } if self.program.buffer(*id).is_some() => {
+                match self.expr(init)? {
+                    Value::Array(items) if items.is_empty() => {}
+                    _ => return broken("缓冲区一开始不是空的"),
+                }
+                self.pay(1)?;
+                match self.buffers.get_mut(*id as usize) {
+                    Some(slot) => *slot = Some(Vec::new()),
+                    None => return broken("没有这个变量"),
+                }
+                Ok(())
+            }
+            Stmt::Push { local, value } => {
+                let v = self.expr(value)?;
+                let Some((_, max)) = self.program.buffer(*local) else { return broken("往不是缓冲区的东西里加") };
+                let Some(Some(items)) = self.buffers.get_mut(*local as usize) else { return broken("缓冲区还没有造出来") };
+                // 几丁核对过这时候还没满；这里还是看一眼，万一核对错了，也只是停下，不会放到外面去。
+                if items.len() >= max as usize {
+                    return broken("缓冲区满了");
+                }
+                if items.len() == items.capacity() {
+                    items.reserve_exact(room(items.len(), max as usize));
+                }
+                items.push(v);
+                Ok(())
+            }
+            Stmt::Put { local, index, value } => {
+                let i = self.int(index)?;
+                let v = self.expr(value)?;
+                let Some(Some(items)) = self.buffers.get_mut(*local as usize) else { return broken("缓冲区还没有造出来") };
+                // 改的只能是已经放进去的成员：几丁核对过，这里再看一眼。
+                match usize::try_from(i).ok().and_then(|i| items.get_mut(i)) {
+                    Some(slot) => *slot = v,
+                    None => return broken("下标越界"),
+                }
+                Ok(())
+            }
             Stmt::Let { pat, init, else_ } => {
                 let v = self.expr(init)?;
                 if self.matches(pat, &v)? {
@@ -469,6 +525,14 @@ impl<'p> Vm<'p, '_> {
                 Some(Some(v)) => v.clone(),
                 _ => return broken("变量还没有值"),
             },
+            // 缓冲区现在有几个成员。它不是一个值，不照别的参数那样先算出来；那个变量名照样算一个节点，和问数组的长度收的一样。
+            ExprKind::Call(Func::ArrayLen, args) if buffer_asked(self.program, args).is_some() => {
+                self.pay(1)?;
+                match buffer_asked(self.program, args).and_then(|id| self.buffers.get(id as usize)) {
+                    Some(Some(items)) => Value::Int(items.len() as i64),
+                    _ => return broken("缓冲区还没有造出来"),
+                }
+            }
             ExprKind::Call(f, args) => {
                 let vals = self.all(args)?;
                 // 结论的说明直接从程序里拿字面量，不从算出来的值里拿：
@@ -554,6 +618,14 @@ impl<'p> Vm<'p, '_> {
             ExprKind::Index(id, index) => {
                 let i = self.int(index)?;
                 // 几丁核对过下标不会越界；这里还是看一眼，万一核对错了，也只是停下，不会读到别处去。
+                if self.program.buffer(*id).is_some() {
+                    // 缓冲区：取的只能是已经放进去的成员。
+                    let Some(Some(items)) = self.buffers.get(*id as usize) else { return broken("缓冲区还没有造出来") };
+                    return match usize::try_from(i).ok().and_then(|i| items.get(i)) {
+                        Some(v) => Ok(v.clone()),
+                        None => broken("下标越界"),
+                    };
+                }
                 match self.locals.get(*id as usize) {
                     Some(Some(Value::Array(items))) => match usize::try_from(i).ok().and_then(|i| items.get(i)) {
                         Some(v) => v.clone(),
@@ -935,6 +1007,61 @@ mod tests {
         }
         assert_eq!(go(&text("n")).0, Ok("Pass".into()));
         assert_eq!(go(&text("n - 1")).0, Ok("Pass".into()));
+    }
+
+    /// 缓冲区（S24）。步数照价目表手算：声明 3 步（语句、那个空数组、变量名）；`push` 一句 1 步加算那个值；
+    /// 改一个成员一句 1 步加算下标、算值；取一个 1 步加算下标；问长度 2 步（调用、缓冲区的名字）。
+    ///
+    /// 几丁核对过加的时候还没满、取和改的下标都在已经放进去的那几个里。没有经过几丁的程序，对不上了也只是停下。
+    #[test]
+    fn a_buffer_grows_one_at_a_time_and_stays_inside_itself() {
+        let go = |bytes: u64, body: &str, line: &str| {
+            // 参数拿了必须用：没用到它的，前面垫一句空的判断。
+            let used = if body.contains("line") { "" } else { "if line.is_empty() { } " };
+            let text = format!("probe t(line: Str max 64) -> Int budget steps 1000, bytes {bytes} total {{ {used}let mut xs: [Int; max 2] = []; {body} }}");
+            let program = wye_types::check_source(&text).unwrap_or_else(|d| panic!("{}：{body}", d.msg));
+            call(&program, &[line], &Sandbox::default(), None)
+        };
+        // 声明 3；push(line.len()) 3；push(7) 2；xs[1] = xs[0] 是语句 1、下标 1、取成员 2；最后：加 1、取成员 2、问长度 2。
+        assert_eq!(go(16, "xs.push(line.len()); xs.push(7); xs[1] = xs[0]; xs[1] + xs.len()", "abc"), (Ok(Datum::Int(5)), 3 + 3 + 2 + 4 + 5));
+        // 账是开跑之前整笔记下的：最多两个 Int，16 字节。
+        assert_eq!(go(15, "xs.push(1); xs.len()", ""), (Err(Stop::OutOfBytes), 0));
+        // 循环里声明的：每一圈都是一个新的、空的。
+        assert_eq!(go(24, "let mut n = 0; for i in 0..3 { let mut ys: [Int; max 1] = []; ys.push(i); n += ys[0] + ys.len() + xs.len(); } n", "").0, Ok(Datum::Int(6)));
+        // 满了还加。
+        assert_eq!(go(16, "xs.push(1); xs.push(2); xs.push(3); xs.len()", "").0, Err(Stop::Broken("缓冲区满了")));
+        // 要加的值是先算的：算它的时候出了事，说的是那件事。
+        assert_eq!(go(16, "xs.push(1); xs.push(2); xs.push(1 / (xs.len() - 2)); xs.len()", "").0, Err(Stop::Broken("算术出了范围")));
+        // 取还没放进去的：空的时候取第 0 个、正好等于个数的、负的、比最多几个还大的。
+        for body in ["xs[0]", "xs.push(1); xs[1]", "xs.push(1); xs[0 - 1]", "xs.push(1); xs[2]", "xs.push(1); xs[9223372036854775807]"] {
+            assert_eq!(go(16, body, "").0, Err(Stop::Broken("下标越界")), "{body}");
+        }
+        // 改还没放进去的。
+        for body in ["xs[0] = 1; xs.len()", "xs.push(1); xs[1] = 2; xs.len()", "xs.push(1); xs[0 - 1] = 2; xs.len()", "xs.push(1); xs.push(2); xs[2] = 3; xs.len()"] {
+            assert_eq!(go(16, body, "").0, Err(Stop::Broken("下标越界")), "{body}");
+        }
+    }
+
+    /// 缓冲区实际占的地方：成员一个 `Value` 挨一个，地方是翻着倍要的，可从不超过它最多放的个数——
+    /// 账是照“最多几个”记的，实际占的是“最多几个”乘一个成员实际多大，和数组是同一个倍数（见 `value.rs` 里那两条）。
+    #[test]
+    fn a_buffer_never_holds_room_for_more_than_its_max() {
+        for max in [1usize, 2, 3, 4, 5, 7, 64, 100, 4096, 65_536] {
+            let mut items: Vec<Value> = Vec::new();
+            let mut asked = 0;
+            while items.len() < max {
+                if items.len() == items.capacity() {
+                    let more = room(items.len(), max);
+                    assert!(more >= 1 && items.len() + more <= max, "{max}");
+                    items.reserve_exact(more);
+                    asked += 1;
+                }
+                items.push(Value::Int(0));
+                assert!(items.capacity() <= max, "最多 {max} 个，却要了 {} 个的地方", items.capacity());
+            }
+            // 翻着倍要：要的次数不跟着个数一起涨。
+            assert!(asked <= 16, "{max}：要了 {asked} 次");
+        }
     }
 
     /// 数组占的内存在开始之前就记上：变量 2 × 8 字节，写出来的那个式子 2 × 8 字节。

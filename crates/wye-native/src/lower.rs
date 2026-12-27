@@ -11,7 +11,8 @@
 //! - `Option<T>`：一个字的标记（0 是 `None`，1 是 `Some`），后面是 `T`。
 //! - `Result<T, E>`：一个字的标记（0 是 `Ok`，1 是 `Err`），后面留出 `T` 和 `E` 里宽的那个。
 //! - 元组：成员一个挨一个。`()` 不占地方。
-//! - 数组 `[T; max N]`：一个字的个数，后面留出 N 个 `T`。
+//! - 数组 `[T; max N]`：一个字的个数，后面留出 N 个 `T`。缓冲区（放在可变变量里的数组）也是这样摆，
+//!   只是那个“个数”会变：往里加一个，先把成员写进去，再把个数加一。
 //! - 一串值（只有从文字里切出来的）：五个字，见 [`SEQ`]。
 //!
 //! 每次往帧里写，写的是哪一格、那一格有几个字都在手上（[`Slot`]），写之前比过：
@@ -30,7 +31,10 @@ use crate::rt::{Rt, PIECE, WALK};
 pub type R<T> = Result<T, String>;
 
 /// 帧最大这么多字节。再大就不编：探针是编进别的程序里的，不能悄悄吃掉它的栈。
-pub const MAX_FRAME: u64 = 1 << 20;
+///
+/// 有缓冲区之前是 1 MB；一个缓冲区最多六万多个成员，一个成员几个字，1 MB 放不下一个，所以放到了 64 MB。
+/// 帧是开在调用的一方的栈上的：帧大的探针，调用它的一方要自己备好这么大的栈（[`Made::stack`] 就是这个数）。
+pub const MAX_FRAME: u64 = 1 << 26;
 
 /// 一串值占五个字：怎么切（0 按行，1 按分隔符）、文字的地址和字节数、分隔符的地址和字节数。
 pub const SEQ: u64 = 5;
@@ -43,7 +47,7 @@ pub const TOO_LONG: u64 = 1;
 pub const BROKEN: u64 = 2;
 
 const ODD: &str = "核心表示里的类型对不上：几丁放行的程序不该这样，请报告";
-const TOO_BIG: &str = "这个探针要的内存太大了：变量和算到一半的值加起来超过了 1 MB";
+const TOO_BIG: &str = "这个探针要的内存太大了：变量和算到一半的值加起来超过了 64 MB";
 
 fn odd<T>() -> R<T> {
     Err(ODD.into())
@@ -422,6 +426,34 @@ impl Cx<'_> {
                     self.copy(got, to, to.words)?;
                 }
             }
+            // 往缓冲区里加一个。要加的值先算好：它里面可能也在动这个缓冲区，个数要等它算完再读。
+            Stmt::Push { local, value } => {
+                let (buffer, width, max) = self.buffer(*local)?;
+                let got = self.temp(width)?;
+                self.value(value, got)?;
+                self.a.load(Rax, buffer.word(0)?);
+                // 几丁核对过这时候还没满；这里照类型上写的最多几个再比一遍，写的只会是这个缓冲区自己的那一格。
+                self.a.alui(Alu::Cmp, Rax, max as i32);
+                self.a.jcc(Cc::Ae, self.broken);
+                self.put(buffer, width, max, got)?;
+                self.a.alui_m(Alu::Add, buffer.word(0)?, 1);
+            }
+            // 改缓冲区里的一个成员。下标先算、值后算；下标算出来先放着，值算完再拿它去比。
+            Stmt::Put { local, index, value } => {
+                let (buffer, width, max) = self.buffer(*local)?;
+                let (i, got) = (self.temp(1)?, self.temp(width)?);
+                self.scalar(index)?;
+                self.a.store(i.word(0)?, Rax);
+                self.value(value, got)?;
+                self.a.load(Rax, i.word(0)?);
+                // 改的只能是已经放进去的成员：照现在的个数比一遍（负数当成没有符号的数来比是个极大的数，一样过不去），
+                // 又照类型上写的最多几个比一遍——和取成员时一样，后一道是多余的，故意留着。
+                self.a.alu_m(Alu::Cmp, Rax, buffer.word(0)?);
+                self.a.jcc(Cc::Ae, self.broken);
+                self.a.alui(Alu::Cmp, Rax, max as i32);
+                self.a.jcc(Cc::Ae, self.broken);
+                self.put(buffer, width, max, got)?;
+            }
             Stmt::Expr(e) => {
                 let nothing = self.temp(words(&e.ty)?)?;
                 self.value(e, nothing)?;
@@ -530,6 +562,34 @@ impl Cx<'_> {
         self.a.imuli(Rax, Rax, (8 * width) as i32);
         self.a.lea(Rsi, at2(Rbp, Rax, array.off as i32 + 8));
         self.copy_in(to, width)
+    }
+
+    /// 缓冲区在帧里的那一格，一个成员几个字，最多放几个。
+    fn buffer(&self, id: LocalId) -> R<(Slot, u64, u32)> {
+        match self.p.buffer(id) {
+            Some((member, max)) => Ok((self.local(id)?, words(member)?, max)),
+            None => odd(),
+        }
+    }
+
+    /// 把帧里的 `from` 搬进数组的第 Rax 个成员。Rax 在不在范围里，调用的一方比过了。
+    fn put(&mut self, array: Slot, width: u64, max: u32, from: Slot) -> R<()> {
+        if array.words != width.checked_mul(u64::from(max)).and_then(|n| n.checked_add(1)).ok_or(TOO_BIG)? || from.words < width {
+            return odd();
+        }
+        self.a.imuli(Rax, Rax, (8 * width) as i32);
+        self.a.lea(Rdi, at2(Rbp, Rax, array.off as i32 + 8));
+        if width <= 4 {
+            for i in 0..width {
+                self.a.load(Rcx, from.word(i)?);
+                self.a.store(at(Rdi, 8 * i as i32), Rcx);
+            }
+        } else {
+            self.a.lea(Rsi, from.word(0)?);
+            self.a.movi(Rcx, width as i64);
+            self.a.rep_movsq();
+        }
+        Ok(())
     }
 
     // ── 模式 ──────────────────────────────────────────────

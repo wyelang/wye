@@ -1,0 +1,6 @@
+// 期望 4:5 `n` 是 Int，没有成员可改
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 64 total {
+    let mut n = line.len();
+    n[0] = 1;
+    n
+}

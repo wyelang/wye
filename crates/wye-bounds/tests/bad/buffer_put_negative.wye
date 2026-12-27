@@ -1,0 +1,7 @@
+// 期望 5:8 下标可能是负数
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 64 total {
+    let mut xs: [Int; max 4] = [];
+    xs.push(line.len());
+    xs[line.len() - 1] = 7;
+    xs.len()
+}
