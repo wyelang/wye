@@ -1,0 +1,10 @@
+// 期望 9:12 `add` 的参数 `xs` 要借的是 [Int; max 4]，`xs` 是 [Int; max 5]
+fn add(xs: &mut [Int; max 4], n: Int) -> Bool {
+    if xs.len() >= 4 { return false; }
+    xs.push(n);
+    true
+}
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 32 total {
+    let mut xs: [Int; max 5] = [];
+    if add(&mut xs, line.len()) { 1 } else { 0 }
+}

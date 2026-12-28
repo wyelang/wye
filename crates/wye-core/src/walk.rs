@@ -64,15 +64,25 @@ pub fn exprs_and_loops<'a>(body: &'a Block, f: &mut dyn FnMut(&'a Expr, bool)) {
 }
 
 /// 这一段代码里的每个赋值语句（`x = …`，`x += …` 也是；往缓冲区里加一个也算——它的长度变了）：给哪个变量赋值，各调用一次 `f`。
-/// 改缓冲区里的一个成员不算：长度没变，关系里说的只有长度。
-/// 调用到的函数不跟进去——函数改不了别人的变量。
+/// 把缓冲区借给一次调用也算：回来的时候它的长度也许变了。改缓冲区里的一个成员不算：长度没变，关系里说的只有长度。
+/// 调用到的函数不跟进去——函数改得了的，只有借给它的缓冲区。
 pub fn assigned_in(body: &Block, f: &mut dyn FnMut(LocalId)) {
-    block(body, false, &mut |_, _| {}, &mut |b| assigned_here(b, f));
+    let mut lent = Vec::new();
+    block(body, false, &mut |e, _| lent_here(e, &mut lent), &mut |b| assigned_here(b, f));
+    lent.into_iter().for_each(f);
 }
 
-/// 和 [`assigned_in`] 一样，看的是一个表达式里面（它里面有花括号才可能有赋值）。
+/// 和 [`assigned_in`] 一样，看的是一个表达式里面（它里面有花括号、有借出去的缓冲区，才可能有赋值）。
 pub fn assigned(e: &Expr, f: &mut dyn FnMut(LocalId)) {
-    expr(e, false, &mut |_, _| {}, &mut |b| assigned_here(b, f));
+    let mut lent = Vec::new();
+    expr(e, false, &mut |e, _| lent_here(e, &mut lent), &mut |b| assigned_here(b, f));
+    lent.into_iter().for_each(f);
+}
+
+fn lent_here(e: &Expr, lent: &mut Vec<LocalId>) {
+    if let ExprKind::Lend(id) = &e.kind {
+        lent.push(*id);
+    }
 }
 
 fn assigned_here(b: &Block, f: &mut dyn FnMut(LocalId)) {
@@ -142,7 +152,7 @@ fn expr<'a>(e: &'a Expr, inside: bool, f: &mut dyn FnMut(&'a Expr, bool), g: &mu
                 expr(&arm.body, inside, f, g);
             }
         }
-        ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Local(_) | ExprKind::Break | ExprKind::Continue => {}
+        ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Local(_) | ExprKind::Lend(_) | ExprKind::Break | ExprKind::Continue => {}
     }
     f(e, inside);
 }

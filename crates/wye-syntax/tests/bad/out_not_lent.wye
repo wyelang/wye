@@ -1,0 +1,4 @@
+// 期望 2:32 探针的参数只能是 Str
+probe t(line: Str max 64, out: [Byte; max 4]) -> Int budget steps 1000, bytes 64 total {
+    out.len()
+}

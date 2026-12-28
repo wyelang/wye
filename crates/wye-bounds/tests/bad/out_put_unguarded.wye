@@ -1,0 +1,6 @@
+// 期望 4:9 要改的下标可能超出缓冲区 `out` 现在的长度
+probe t(line: Str max 300, out: &mut [Byte; max 4]) -> Int budget steps 1000, bytes 4 total {
+    out.push(1);
+    out[1] = 2;
+    line.len()
+}

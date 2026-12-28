@@ -55,6 +55,8 @@ pub struct Card {
     outcomes: Vec<Outcome>,
     /// 探针的参数各最长多少字节，和它交出来的类型。检查没有。
     probe: Option<(Vec<u64>, String)>,
+    /// 探针往外面给的哪几个缓冲区里写：名字、成员是什么、最多几个。
+    outs: Vec<(String, String, u64)>,
     /// 程序用到的公理：外面的代码，没有核对。只有探针可能有。
     axioms: Vec<Written>,
 }
@@ -79,6 +81,7 @@ impl Card {
             total: c.total,
             outcomes,
             probe: program.is_probe().then(|| (program.params.clone(), program.ret.to_string())),
+            outs: program.out_ids().filter_map(|id| Some((program.locals.get(id as usize)?.name.clone(), program.buffer(id)?))).map(|(name, (item, max))| (name, item.to_string(), u64::from(max))).collect(),
             axioms: outside::written(program),
         }
     }
@@ -151,6 +154,9 @@ impl Card {
             // 公理交出来的文字，核对的一方说不出是从哪里来的：照实写，不说成“都是切出来的”。
             let texts = if self.axioms.iter().any(|a| a.text.is_some()) { "里面的文字是从给它的文字里切出来的、写在程序里的，或者下面那几个外面的函数交出来的" } else { "里面的文字都是从给它的文字里切出来的，或者写在程序里的" };
             let mut out = format!("探针 {}\n\n给它\n  {}\n\n还你\n  {ret}（{texts}）\n", self.name, params.join("\n  "));
+            for (name, item, max) in &self.outs {
+                out += &format!("  往你给的缓冲区 {name} 里写：{item}，最多 {} 个（进来的时候先清空；没有结果的那一次，里面的东西不作数）\n", thousands(*max));
+            }
             if self.axioms.is_empty() {
                 out += "\n碰不了的东西\n  什么都不碰：不看文件、端口、进程，不能写、不能联网、不能执行命令\n";
             } else {
@@ -222,7 +228,8 @@ impl Card {
             } else {
                 format!("自己什么都不碰，信着 {} 条公理（{}）", self.axioms.len(), self.axioms.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join("、"))
             };
-            return format!("探针，输入最长 {}，给出 {ret}；{touches}", params.join("、"));
+            let outs: String = self.outs.iter().map(|(name, item, max)| format!("，往缓冲区 {name} 里写最多 {} 个 {item}", thousands(*max))).collect();
+            return format!("探针，输入最长 {}，给出 {ret}{outs}；{touches}", params.join("、"));
         }
         let mut parts = Vec::new();
         if !self.tightens.is_empty() {

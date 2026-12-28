@@ -125,6 +125,18 @@ pub enum Datum {
     Form(u32, Vec<Datum>),
 }
 
+/// 探针往外面给的一个缓冲区里写的东西（S26）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Filled {
+    /// 成员是 `Byte` 的。
+    Bytes(Vec<u8>),
+    /// 成员是别的数据的。
+    Items(Vec<Datum>),
+}
+
+/// 一次调用交出来的：结果，和它往各个外面给的缓冲区里写的，按参数的先后。
+pub type Made = (Datum, Vec<Filled>);
+
 /// 探针用到的公理由谁来给：照名字找到程序外面的那段代码，拿参数去调用它。
 ///
 /// 这段代码是信着的，几丁没有看过它。解释器拿到它交出来的值，会照公理的契约再看一眼：
@@ -144,8 +156,23 @@ impl<F: Fn(&str, &[Datum]) -> Option<Datum>> Axioms for F {
 ///
 /// 正式用的探针是生成 Rust 编进程序里的（`wye-rust`），不走这里。这里是它的参照：两边的结果必须一样。
 /// 这里没有外面的代码：探针用了公理的话，走到那里就停（用 [`call_with`]）。
+/// 它往外面给的缓冲区里写了什么，这里不交（用 [`fill`]）。
 pub fn call(program: &Admitted, inputs: &[&str]) -> (Result<Datum, Stop>, u64) {
-    chitin::stack::with_stack(stack_for(program), || eval::call(program.program(), inputs, &Sandbox::default(), None)).unwrap_or_else(|e| (Err(Stop::Env(e)), 0))
+    only(fill(program, inputs, None))
+}
+
+fn only((made, steps): (Result<Made, Stop>, u64)) -> (Result<Datum, Stop>, u64) {
+    (made.map(|(v, _)| v), steps)
+}
+
+/// 同 [`call`] 和 [`call_with`]，另外交出探针往外面给的缓冲区里写的东西。没有结果的那一次什么都不交。
+pub fn fill(program: &Admitted, inputs: &[&str], axioms: Option<&(dyn Axioms + Sync)>) -> (Result<Made, Stop>, u64) {
+    chitin::stack::with_stack(stack_for(program), || eval::call(program.program(), inputs, &Sandbox::default(), axioms.map(|a| a as &dyn Axioms))).unwrap_or_else(|e| (Err(Stop::Env(e)), 0))
+}
+
+/// 同上，就在当前线程的栈上调用。
+pub fn fill_on_this_stack(program: &Admitted, inputs: &[&str], axioms: Option<&dyn Axioms>) -> (Result<Made, Stop>, u64) {
+    eval::call(program.program(), inputs, &Sandbox::default(), axioms)
 }
 
 /// 执行这个程序要留多大的栈。平常就是 [`chitin::stack::STACK`]：它是照程序包的嵌套上限留的。
@@ -161,17 +188,17 @@ pub const MOST_STACK: usize = chitin::stack::STACK * (wye_core::expand::MAX_DEEP
 
 /// 就在当前线程的栈上调用。用了调用自己的函数的探针要的栈比平常多（[`stack_for`]），调用的一方自己留够。
 pub fn call_on_this_stack(program: &Admitted, inputs: &[&str]) -> (Result<Datum, Stop>, u64) {
-    eval::call(program.program(), inputs, &Sandbox::default(), None)
+    only(fill_on_this_stack(program, inputs, None))
 }
 
 /// 调用一个用了公理的探针：`axioms` 给出外面的那几个函数。
 pub fn call_with(program: &Admitted, inputs: &[&str], axioms: &(dyn Axioms + Sync)) -> (Result<Datum, Stop>, u64) {
-    chitin::stack::with_stack(stack_for(program), || eval::call(program.program(), inputs, &Sandbox::default(), Some(axioms))).unwrap_or_else(|e| (Err(Stop::Env(e)), 0))
+    only(fill(program, inputs, Some(axioms)))
 }
 
 /// 同上，就在当前线程的栈上调用。
 pub fn call_with_on_this_stack(program: &Admitted, inputs: &[&str], axioms: &dyn Axioms) -> (Result<Datum, Stop>, u64) {
-    eval::call(program.program(), inputs, &Sandbox::default(), Some(axioms))
+    only(fill_on_this_stack(program, inputs, Some(axioms)))
 }
 
 /// 执行一项修复：会真的改 `hands` 那一侧的东西。在自己开的栈上跑。

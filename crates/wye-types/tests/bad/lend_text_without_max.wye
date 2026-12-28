@@ -1,0 +1,9 @@
+// 期望 2:32 参数 `w` 没有写最长多少字节
+fn note(xs: &mut [Str; max 4], w: Str) -> Int {
+    if xs.len() < 4 { xs.push(w); }
+    xs.len()
+}
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 32 total {
+    let mut xs: [Str; max 4] = [];
+    note(&mut xs, line)
+}

@@ -35,7 +35,9 @@ pub const HELD: u32 = 1 << 31;
 /// 一个数组最多这么多个成员。
 pub const MAX_ARRAY: u32 = 256;
 /// 一个缓冲区（放在可变变量里、能往里加东西的数组）最多多少个成员。只有探针能用，不下发到节点。
-pub const MAX_BUFFER: u32 = 1 << 16;
+pub const MAX_BUFFER: u32 = 1 << 20;
+/// 一个探针最多往这么多个外面给的缓冲区里写（参数 `out: &mut [Byte; max N]`）。
+pub const MAX_OUTS: usize = 4;
 /// 一项修复里，要恰好用一次的变量（回执、结论，和装着它们的 `Option`、`Result`）最多这么多个。
 /// 核对“每条路上恰好交代一次”时，每个这样的变量占一位。
 pub const MAX_ONCE: usize = 64;

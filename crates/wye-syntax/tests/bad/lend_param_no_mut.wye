@@ -1,0 +1,6 @@
+// 期望 2:10 `&` 后面要跟着 mut
+fn f(xs: &[Int; max 4]) -> Int { xs.len() }
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 32 total {
+    let mut xs: [Int; max 4] = [];
+    f(&mut xs) + line.len()
+}

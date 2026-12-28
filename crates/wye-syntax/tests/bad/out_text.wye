@@ -1,0 +1,4 @@
+// 期望 2:37 &mut 后面只能是缓冲区的类型
+probe t(line: Str max 64, out: &mut Str) -> Int budget steps 1000, bytes 64 total {
+    out.len()
+}

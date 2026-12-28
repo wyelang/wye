@@ -1,0 +1,6 @@
+// 期望 5:17 缓冲区只能借给自己写的函数
+enum Ev { A(Int), B }
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 32 total {
+    let mut xs: [Int; max 4] = [];
+    match Ev::A(&mut xs) { Ev::A(n) => n, Ev::B => line.len() }
+}

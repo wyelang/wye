@@ -1,0 +1,3 @@
+// 期望 2:9 Byte 不是一种值，只能当缓冲区的成员
+fn f(b: Byte) -> Int { b }
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 64 total { f(line.len()) }

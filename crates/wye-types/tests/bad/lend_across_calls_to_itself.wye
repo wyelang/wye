@@ -1,0 +1,11 @@
+// 期望 4:15 同一次调用里，缓冲区 `b` 借了两次
+fn f(a: &mut [Int; max 4], b: &mut [Int; max 4], depth: Int) -> Int requires depth >= 0 && depth <= 3 decreases depth calls 4 else 0 {
+    if depth <= 0 { return a.len() + b.len(); }
+    f(&mut b, &mut b, depth - 1)
+}
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 32 total {
+    let mut xs: [Int; max 4] = [];
+    let mut ys: [Int; max 4] = [];
+    xs.push(line.len());
+    f(&mut xs, &mut ys, 3)
+}

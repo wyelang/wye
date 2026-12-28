@@ -166,13 +166,23 @@ pub fn probe(file: &str, admitted: &Admitted, axioms: &str) -> R<String> {
     let p = admitted.program();
     let e = Emit { p, axioms, me: None };
     let (name, ret) = (function(&p.name)?, ty(&p.ret, &p.name)?);
-    let params: Vec<String> = (0..).take(p.params.len()).map(|i| format!("{}: &'a str", e.var(i))).collect();
+    let mut params: Vec<String> = (0..).take(p.params.len()).map(|i| format!("{}: &'a str", e.var(i))).collect();
+    // 外面给的、往里写的缓冲区（S26）：一进来先清空，不管里面原来有什么。
+    let mut cleared = String::new();
+    for id in p.out_ids() {
+        let local = p.locals.get(id as usize).ok_or("外面给的缓冲区不在变量表里")?;
+        params.push(format!("{}: &mut {}", e.var(id), ty(&local.ty, &p.name)?));
+        cleared += &format!("    {}.clear();\n", e.var(id));
+    }
     let mut out = format!("/// 来自 {}。最坏 {} 步（契约给了 {}）。\n", comment(file), admitted.steps(), p.contract.steps.map_or(0, |l| l.value));
     // 用了公理的探针：写明信了什么。它们的步数是照程序里写的数记的，结果每次都照契约再看一眼。
     for axiom in wye_core::outside::written(p) {
         out += &format!("///\n/// 信着的、没有核对的外面的代码（在 `{axioms}` 里）：{}\n", comment(&axiom.line()));
     }
-    out += &format!("pub fn {name}<'a>({}) -> Result<{ret}, Refused> {{\n", params.join(", "));
+    if p.outs != 0 {
+        out += "///\n/// 往外交的东西写在后面那几个缓冲区里，进来的时候先清空。没有结果（`Err`）的时候，里面的东西不作数。\n";
+    }
+    out += &format!("pub fn {name}<'a>({}) -> Result<{ret}, Refused> {{\n{cleared}", params.join(", "));
     for (i, max) in (0..).zip(&p.params) {
         out += &format!("    if {}.len() > {max} {{\n        return Err(Refused::TooLong);\n    }}\n", e.var(i));
     }
@@ -187,7 +197,9 @@ pub fn probe(file: &str, admitted: &Admitted, axioms: &str) -> R<String> {
         let mut params = Vec::new();
         for id in start..start.saturating_add(f.params) {
             let local = p.locals.get(id as usize).ok_or("函数的参数不在变量表里")?;
-            params.push(format!("{}: {}", e.var(id), ty(&local.ty, &p.name)?));
+            // 借来的缓冲区：东西在调用的一方那里。
+            let lent = if local.is_buffer() { "&mut " } else { "" };
+            params.push(format!("{}: {lent}{}", e.var(id), ty(&local.ty, &p.name)?));
         }
         let ret = ty(&f.ret, &p.name)?;
         let Some(recur) = &f.recur else {
@@ -228,12 +240,18 @@ fn ty(t: &Ty, probe: &str) -> R<String> {
         Ty::Option(t) => format!("Option<{}>", ty(t)?),
         Ty::Result(t, e) => format!("Result<{}, {}>", ty(t)?, ty(e)?),
         Ty::Tuple(items) => format!("({})", items.iter().map(&ty).collect::<R<Vec<_>>>()?.join(", ")),
+        Ty::Array(item, _) if **item == Ty::Byte => "Vec<u8>".into(),
         Ty::Array(item, _) => format!("Vec<{}>", ty(item)?),
         Ty::Def(def) => format!("{}{}", type_name(probe, def), if t.has_text() { "<'a>" } else { "" }),
         // 探针里的一串值只可能是从文字里切出来的。
         Ty::Seq(item) if **item == Ty::Str => "rt::Pieces<'a>".into(),
-        Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Seq(_) | Ty::Param(_) => return Err(format!("生成的 Rust 里没有 {t} 这种值")),
+        Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Byte | Ty::Seq(_) | Ty::Param(_) => return Err(format!("生成的 Rust 里没有 {t} 这种值")),
     })
+}
+
+/// 往成员是字节的缓冲区里放：几丁核对过 `v` 在 0 到 255 里，这里换成一个字节的时候再看一眼。别的成员什么都不用做。
+fn one_byte(item: &Ty) -> &'static str {
+    if *item == Ty::Byte { "let Ok(v) = u8::try_from(v) else { return Err(Refused::Broken) }; " } else { "" }
 }
 
 fn int(n: i64) -> String {
@@ -389,20 +407,19 @@ impl Emit<'_> {
             // 缓冲区（一个可变的 `Vec`）。要加的值先算好放进一个名字里：它里面可能正读着这个缓冲区。
             // 几丁核对过这时候还没满；这里照它最多放几个再比一遍，万一核对错了，也只是没有结果，不会越长越大。
             Stmt::Push { local, value } => {
-                let (_, max) = self.p.buffer(*local).ok_or("往不是缓冲区的东西里加")?;
+                let (item, max) = self.p.buffer(*local).ok_or("往不是缓冲区的东西里加")?;
                 let all = self.var(*local);
-                format!("{{ let v = {}; if {all}.len() >= {max}usize {{ return Err(Refused::Broken); }} {all}.push(v) }}", self.expr(value, depth)?)
+                format!("{{ let v = {}; {}if {all}.len() >= {max}usize {{ return Err(Refused::Broken); }} {all}.push(v) }}", self.expr(value, depth)?, one_byte(item))
             }
             // 改的只能是已经放进去的成员：下标先算、值后算，和解释器一个先后。
             Stmt::Put { local, index, value } => {
-                if self.p.buffer(*local).is_none() {
-                    return Err("改的不是缓冲区的成员".into());
-                }
+                let (item, _) = self.p.buffer(*local).ok_or("改的不是缓冲区的成员")?;
                 let all = self.var(*local);
                 format!(
-                    "{{ let i = {}; let v = {}; match usize::try_from(i).ok().and_then(|i| {all}.get_mut(i)) {{ Some(slot) => *slot = v, None => return Err(Refused::Broken) }} }}",
+                    "{{ let i = {}; let v = {}; {}match usize::try_from(i).ok().and_then(|i| {all}.get_mut(i)) {{ Some(slot) => *slot = v, None => return Err(Refused::Broken) }} }}",
                     self.expr(index, depth)?,
-                    self.expr(value, depth)?
+                    self.expr(value, depth)?,
+                    one_byte(item)
                 )
             }
             Stmt::Expr(e) => self.expr(e, depth)?,
@@ -417,6 +434,40 @@ impl Emit<'_> {
                 format!("for {} in {iter} {}", self.pat(pat, item)?, self.block(body, depth)?)
             }
         })
+    }
+
+    /// 算 `e` 的时候会不会动缓冲区 `id`。
+    fn touches(&self, e: &Expr, id: LocalId) -> bool {
+        let mut touched = false;
+        wye_core::walk::assigned(e, &mut |other| touched |= other == id);
+        touched
+    }
+
+    /// 借缓冲区给第 `k` 个函数的一次调用。别的参数先按先后算好，各放进一个名字里：它们里面可能正读着、
+    /// 或者又借着同一个缓冲区，而借出去的那一下得在最后。
+    fn lending(&self, k: u32, args: &[Expr], depth: usize) -> R<String> {
+        let (mut first, mut names) = (String::new(), Vec::new());
+        for (i, a) in args.iter().enumerate() {
+            match &a.kind {
+                ExprKind::Lend(id) => {
+                    // 自己也是借来的：再借出去一层，不是把它交掉。
+                    let starts = self.p.starts().unwrap_or_default();
+                    let mine = self.p.out_ids().contains(id) || self.p.funcs.iter().zip(starts).any(|(f, start)| (start..start.saturating_add(f.params)).contains(id));
+                    names.push(format!("&mut {}{}", if mine { "*" } else { "" }, self.var(*id)));
+                }
+                _ => {
+                    first += &format!("let a{i}: {} = {}; ", self.ty(&a.ty)?, self.expr(a, depth)?);
+                    names.push(format!("a{i}"));
+                }
+            }
+        }
+        let call = match (self.p.funcs.get(k as usize), self.me) {
+            (Some(f), _) if f.outside.is_some() => return Err("公理收不了缓冲区".into()),
+            (Some(_), Some((me, depth))) if me == k => format!("{}({}, {}, calls)?", self.again(k), names.join(", "), self.var(depth)),
+            (Some(_), me) if me.is_none_or(|(me, _)| k < me) => format!("{}({})?", self.helper(k), names.join(", ")),
+            _ => return Err("生成的 Rust 里这个函数不能这样调用".into()),
+        };
+        Ok(format!("{{ {first}{call} }}"))
     }
 
     fn expr(&self, e: &Expr, depth: usize) -> R<String> {
@@ -438,8 +489,14 @@ impl Emit<'_> {
             },
             // 文字按下标取的是字节。
             ExprKind::Index(id, index) if self.p.locals.get(*id as usize).is_some_and(|l| l.ty == Ty::Str) => format!("rt::byte({}, {})?", self.var(*id), sub(index)?),
+            // 成员是字节的，取出来是一个数。
+            ExprKind::Index(id, index) if self.p.buffer(*id).is_some_and(|(item, _)| *item == Ty::Byte) => format!("{{ let i = {}; i64::from(rt::at(&{}, i)?) }}", sub(index)?, self.var(*id)),
+            // 算下标的时候会动这个缓冲区（借给了别人、往里加了）：先把下标算好，再去读它。
+            ExprKind::Index(id, index) if self.touches(index, *id) => format!("{{ let i = {}; rt::at(&{}, i)? }}", sub(index)?, self.var(*id)),
             ExprKind::Index(id, index) => format!("rt::at(&{}, {})?", self.var(*id), sub(index)?),
             ExprKind::Array(items) => format!("vec![{}]", all(items)?),
+            ExprKind::Lend(_) => return Err("生成的 Rust 里缓冲区只能借给一次函数调用".into()),
+            ExprKind::Invoke(k, args) if args.iter().any(|a| matches!(a.kind, ExprKind::Lend(_))) => self.lending(*k, args, depth)?,
             ExprKind::Call(f, args) => call(*f, &args.iter().map(sub).collect::<R<Vec<_>>>()?)?,
             ExprKind::Invoke(k, args) => match self.p.funcs.get(*k as usize) {
                 Some(f) if f.outside.is_some() => self.outside(*k, f, &args.iter().map(sub).collect::<R<Vec<_>>>()?)?,

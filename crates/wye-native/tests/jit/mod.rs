@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use chitin_run::Datum;
+use chitin_run::{Datum, Filled, Made};
 use wye_core::ty::Ty;
 use wye_native::{words, Called, Native};
 
@@ -63,12 +63,13 @@ mod os {
     }
 }
 
-/// 调用探针之前先换一块栈，出来再换回去。照 System V 的约定收四个参数：各段文字、放结果的地方、探针的入口、新栈的顶。
+/// 调用探针之前先换一块栈，出来再换回去。照 System V 的约定收五个参数：
+/// 各段文字、放结果的地方、往里写的缓冲区（前三个原样留给探针）、新栈的顶、探针的入口。
 ///
 /// ```text
-/// push rbx; mov rbx, rsp; mov rsp, rcx; call rdx; mov rsp, rbx; pop rbx; ret
+/// push rbx; mov rbx, rsp; mov rsp, rcx; call r8; mov rsp, rbx; pop rbx; ret
 /// ```
-const HOP: [u8; 14] = [0x53, 0x48, 0x89, 0xE3, 0x48, 0x89, 0xCC, 0xFF, 0xD2, 0x48, 0x89, 0xDC, 0x5B, 0xC3];
+const HOP: [u8; 15] = [0x53, 0x48, 0x89, 0xE3, 0x48, 0x89, 0xCC, 0x41, 0xFF, 0xD0, 0x48, 0x89, 0xDC, 0x5B, 0xC3];
 /// 探针调用外面的函数，先到这里：换回原来的那块栈（上面那一小段把它留在 Rbx 里，探针的机器码不碰 Rbx），
 /// 再去调用测试里的 [`bridge`]；回来把栈换回探针的那一块。这样量出来的栈深只有探针自己的，外面的函数用多少不算在里面。
 /// 多带两样给 [`bridge`]：这是哪一个函数（`INFO`），和探针调用的那一刻栈指针在哪里。
@@ -345,17 +346,25 @@ impl Loaded {
 
     /// 调用一次。有结果就读成数据；没有就是它交回来的那个数（[`wye_native::TOO_LONG`]、[`wye_native::BROKEN`]）。
     pub fn call(&self, texts: &[&str]) -> Result<Datum, u64> {
+        self.fill(texts).map(|(v, _)| v)
+    }
+
+    /// 同上，另外交出它往外面给的缓冲区里写的东西。
+    pub fn fill(&self, texts: &[&str]) -> Result<Made, u64> {
         assert_eq!(texts.len(), self.native.params.len());
         let given: Vec<[usize; 2]> = texts.iter().map(|t| [t.as_ptr() as usize, t.len()]).collect();
         // 放结果的地方两头各多留一个字，里面是记号：写到外面去了看得出来。
         let width = self.native.out_words as usize;
         let mut out = vec![UNTOUCHED; width + 2];
+        // 外面给的缓冲区也一样，两头各多一个字。里面原来全是记号：个数那个字要是没有清成零，看得出来。
+        let mut outs: Vec<Vec<u64>> = self.native.outs.iter().map(|o| vec![UNTOUCHED; o.words as usize + 2]).collect();
+        let places: Vec<*mut u64> = outs.iter_mut().map(|o| o[1..].as_mut_ptr()).collect();
         // 探针在一块自己准备的栈上跑，事先填满记号：跑完从底下往上找头一个被写过的字，就知道它用了多深。
         // 说好的用量之外多一个字：调用探针时压的返回地址，那是调用的一方的。
         let promised = self.native.stack as usize / 8 + 1;
         let mut stack = vec![UNTOUCHED; SPARE + promised];
-        let hop: extern "sysv64" fn(*const [usize; 2], *mut u64, *const u8, *mut u64) -> u64 = unsafe { std::mem::transmute(self.at.add(self.native.code.len())) };
-        let status = hop(given.as_ptr(), out[1..].as_mut_ptr(), self.at, unsafe { stack.as_mut_ptr().add(stack.len()) });
+        let hop: extern "sysv64" fn(*const [usize; 2], *mut u64, *const *mut u64, *mut u64, *const u8) -> u64 = unsafe { std::mem::transmute(self.at.add(self.native.code.len())) };
+        let status = hop(given.as_ptr(), out[1..].as_mut_ptr(), places.as_ptr(), unsafe { stack.as_mut_ptr().add(stack.len()) }, self.at);
         assert!(out[0] == UNTOUCHED && out[width + 1] == UNTOUCHED, "写到放结果的地方外面去了");
         for info in &self.outside {
             let faults = std::mem::take(&mut *info.faults.lock().unwrap());
@@ -366,10 +375,28 @@ impl Loaded {
         // 帧是进去就开好、清成零的，所以不管走哪条路，至少用到帧那么深。
         assert!(used as u64 * 8 > self.native.frame, "栈只用了 {} 字节，帧就有 {}", used * 8, self.native.frame);
         self.deepest.fetch_max((used as u64 - 1) * 8, std::sync::atomic::Ordering::Relaxed);
+        // 没有结果的那一次也读一遍：里面的东西不作数，可是照样得是好好的、没有写到外面去。
+        let filled = self.native.outs.iter().zip(&outs).map(|(o, w)| self.filled(o, w, texts)).collect();
         if status != wye_native::OK {
             return Err(status);
         }
-        Ok(self.datum(&self.native.ret, &out[1..=width], texts))
+        Ok((self.datum(&self.native.ret, &out[1..=width], texts), filled))
+    }
+
+    /// 读一个往里写过的缓冲区。没有放东西的地方一个字节都不该动过。
+    fn filled(&self, o: &wye_native::Out, w: &[u64], texts: &[&str]) -> Filled {
+        let (count, members) = (w[1] as usize, &w[2..w.len() - 1]);
+        assert!(w[0] == UNTOUCHED && w[w.len() - 1] == UNTOUCHED, "写到缓冲区 {} 外面去了", o.name);
+        assert!(count <= o.max as usize, "缓冲区 {} 的个数是 {count}，最多 {}", o.name, o.max);
+        if o.item == Ty::Byte {
+            let bytes: Vec<u8> = members.iter().flat_map(|w| w.to_ne_bytes()).collect();
+            let rest = UNTOUCHED.to_ne_bytes();
+            assert!(bytes.iter().enumerate().skip(count).all(|(i, b)| *b == rest[i % 8]), "缓冲区 {} 没有放东西的地方被写过", o.name);
+            return Filled::Bytes(bytes[..count].to_vec());
+        }
+        let width = words(&o.item).unwrap() as usize;
+        assert!(members[count * width..].iter().all(|w| *w == UNTOUCHED), "缓冲区 {} 没有放东西的地方被写过", o.name);
+        Filled::Items((0..count).map(|i| self.datum(&o.item, &members[i * width..(i + 1) * width], texts)).collect())
     }
 
     fn datum(&self, ty: &Ty, w: &[u64], texts: &[&str]) -> Datum {

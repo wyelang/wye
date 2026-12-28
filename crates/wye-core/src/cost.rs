@@ -61,7 +61,7 @@ pub const MAX_MODE: i64 = 0o7777;
 /// `Proc.pid` 的范围是 0 到它。
 pub const MAX_PID: i64 = i32::MAX as i64;
 
-/// 数组里一个成员占多少字节。照编译成机器码时的占法算：数字、布尔、出错的种类一格 8 字节；
+/// 数组里一个成员占多少字节。照编译成机器码时的占法算：数字、布尔、出错的种类一格 8 字节；字节（`Byte`）就是 1 字节；
 /// 文字是“从哪里起、多长”两格（内容还在读进来的那段文字里，不另占）；`Option`、`Result` 多一格记是哪一种；元组是各成员加起来；
 /// 自己定义的类型是各成员加起来（不止一种情况的取最宽的一种），再多一格：不止一种情况的拿它记是哪一种；
 /// 只有一种情况的也加——机器码里用不着这一格，可是不加的话，三十二个只有一个成员的类型一个套一个，
@@ -69,6 +69,8 @@ pub const MAX_PID: i64 = i32::MAX as i64;
 pub fn width(ty: &Ty) -> u64 {
     match ty {
         Ty::Str => 16,
+        // 字节只能当缓冲区的成员，挨着摆。
+        Ty::Byte => 1,
         Ty::Option(t) => width(t).saturating_add(8),
         Ty::Result(t, e) => width(t).max(width(e)).saturating_add(8),
         Ty::Tuple(items) => items.iter().map(width).fold(0, u64::saturating_add),
@@ -97,6 +99,10 @@ pub fn held(ty: &Ty) -> u64 {
 ///
 /// 调用自己的函数同一时刻最多有 [`crate::ir::Function::levels`] 层在跑，每层各有一份：它自己的变量、
 /// 它函数体里的表达式，都乘上这个层数。（它调用的别的函数不乘：那些函数跑完才回来，同一时刻还是只有一份。）
+///
+/// 外面给的、探针往里写的缓冲区（S26，[`Program::outs`]）也算一份：地方是调用探针的一方出的，但是是为这一次调用出的。
+///
+/// 借来的缓冲区（S26，函数的参数里可变的那种）不算：东西是调用的一方的，已经在它那里算过一份，借多少层都是同一份。
 pub fn array_bytes(p: &Program) -> u64 {
     let mut total = 0u64;
     // 每个变量同一时刻最多有几份：程序体的是 1，函数的看它会不会调用自己。
@@ -105,6 +111,8 @@ pub fn array_bytes(p: &Program) -> u64 {
         for (f, start) in p.funcs.iter().zip(starts) {
             let levels = f.levels().unwrap_or(1);
             copies.iter_mut().skip(start as usize).take(f.locals as usize).for_each(|n| *n = levels);
+            let params = p.locals.iter().zip(&mut copies).skip(start as usize).take(f.params as usize);
+            params.filter(|(l, _)| l.is_buffer()).for_each(|(_, n)| *n = 0);
         }
     }
     for (l, n) in p.locals.iter().zip(copies) {
@@ -113,7 +121,7 @@ pub fn array_bytes(p: &Program) -> u64 {
     let mut of = |body: &crate::ir::Block, levels: u64| {
         crate::walk::exprs_in(body, &mut |e| {
             // 缓冲区开头的那个空数组里什么都没有：地方算在放它的变量名下。
-            if !matches!(&e.kind, ExprKind::Local(_)) && !matches!(&e.kind, ExprKind::Array(items) if items.is_empty()) {
+            if !matches!(&e.kind, ExprKind::Local(_) | ExprKind::Lend(_)) && !matches!(&e.kind, ExprKind::Array(items) if items.is_empty()) {
                 total = total.saturating_add(held(&e.ty).saturating_mul(levels));
             }
         });

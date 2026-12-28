@@ -1,0 +1,5 @@
+// 期望 2:79 数组最多要占 4 字节，契约只给了 3 字节
+probe t(line: Str max 300, out: &mut [Byte; max 4]) -> Int budget steps 1000, bytes 3 total {
+    out.push(1);
+    line.len() + out.len()
+}

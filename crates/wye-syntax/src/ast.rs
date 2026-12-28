@@ -123,6 +123,8 @@ pub struct Axiom {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FnParam {
     pub name: Ident,
+    /// `nodes: &mut [Node; max 4096]`：这个参数是借来的缓冲区。记的是 `&mut` 在哪里。
+    pub lent: Option<Span>,
     pub ty: Type,
     /// `line: Str max 4K`：这个参数里的文字最长多少字节。
     pub max: Option<Max>,
@@ -140,11 +142,15 @@ pub struct Ident {
     pub span: Span,
 }
 
-/// 探针的一个参数：`line: Str max 8K`。类型只有 `Str`，最长多少字节必须写。
+/// 探针的一个参数：`line: Str max 8K`，最长多少字节必须写；
+/// 或者 `out: &mut [Byte; max 1M]`，外面给的、探针往里写的缓冲区。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Param {
     pub name: Ident,
+    /// 文字最长多少字节。缓冲区的这里是 0。
     pub max: u64,
+    /// 是缓冲区的话：`&mut` 在哪里，和它的类型。
+    pub out: Option<(Span, Type)>,
 }
 
 /// 一项检查、一个探针或者一项修复：名字、返回类型、契约、程序体。
@@ -284,6 +290,8 @@ pub enum ExprKind {
     Tuple(Vec<Expr>),
     /// `[a, b, c]`
     Array(Vec<Expr>),
+    /// `&mut nodes`：把一个缓冲区借给这一次调用。只出现在调用函数的参数里。
+    Lend(Ident),
     /// `parts[2]`
     Index { recv: Box<Expr>, index: Box<Expr> },
     /// `Token { kind: 1, text: word }`：造一个自己定义的 struct 的值，每个成员都要写。

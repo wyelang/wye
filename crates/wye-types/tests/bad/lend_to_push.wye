@@ -1,0 +1,7 @@
+// 期望 5:13 缓冲区只能借给自己写的函数
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 32 total {
+    let mut xs: [Int; max 4] = [];
+    let mut ys: [Int; max 4] = [];
+    ys.push(&mut xs);
+    ys.len() + line.len()
+}

@@ -1,0 +1,6 @@
+// 期望 5:7 要借的是 [Int; max 4]，`out` 是 [Byte; max 4]
+fn f(a: &mut [Int; max 4]) -> Int { a.len() }
+probe t(line: Str max 64, out: &mut [Byte; max 4]) -> Int budget steps 1000, bytes 64 total {
+    if line.is_empty() { return 0; }
+    f(&mut out)
+}

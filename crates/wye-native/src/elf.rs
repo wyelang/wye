@@ -62,16 +62,29 @@ impl Bytes {
 /// 自己就能跑的程序，探针最多用这么多栈：4 MB。系统给主线程的通常是 8 MB，留一半。
 pub const MAX_OWN_STACK: u64 = 4 << 20;
 
+/// 往外写字节的那一种，读进来的和写出去的放在这里：离机器码远远的一块，能读能写、不能执行。
+const ROOM: u64 = 0x1000_0000;
+
 /// 一个自己就能跑的 Linux 程序（x86-64，静态的，不依赖任何库）：
 /// 命令行上给它探针的各段文字，它把结果印出来。
 ///
 /// 结束时的状态：0 是有结果；1 是有一段文字太长（印 `TooLong`）；2 是没有结果（印 `Broken`）；
 /// 64 是参数的个数不对；74 是印不出去。
+///
+/// 探针收一段文字、往一个字节的缓冲区里写的话，出来的是另一种：从标准输入读，把缓冲区里的字节写到标准输出，
+/// 结果印到标准错误输出。状态多两个：3 是探针给出了 `Err`（标准输出上什么也没有）；65 是读进来的不是 UTF-8（印 `NotUtf8`）。
 pub fn executable(native: &Native) -> R<Vec<u8>> {
     if let Some(called) = native.outside.first() {
         return Err(format!(
             "{} 用了公理 `{}`：函数体在程序外面，自己就能跑的程序里没有地方放它。出给链接器的文件（不带 --exe），和给出 wye_axiom_{} 的代码接在一起",
             native.name, called.name, called.name
+        ));
+    }
+    let filter = !native.outs.is_empty();
+    if filter && !(native.params.len() == 1 && native.outs.len() == 1 && native.outs[0].item == wye_core::ty::Ty::Byte) {
+        return Err(format!(
+            "{} 往外面给的缓冲区里写：自己就能跑的程序是从标准输入读、往标准输出写的，所以只收一种样子——收一段文字，写一个成员是 Byte 的缓冲区。别的出给链接器的文件（不带 --exe）",
+            native.name
         ));
     }
     // 这个程序用的是系统给主线程的那一块栈（Linux 上通常 8 MB），自己不另开：帧比它大的探针跑起来就是崩掉，所以不出。
@@ -81,12 +94,18 @@ pub fn executable(native: &Native) -> R<Vec<u8>> {
             native.name, native.stack
         ));
     }
-    let (code, start) = show::program(native)?;
-    let at = HEADER + 2 * SEGMENT;
+    let (code, start, room) = if filter {
+        show::filter(native, ROOM)?
+    } else {
+        let (code, start) = show::program(native)?;
+        (code, start, 0)
+    };
+    let segments = if filter { 3 } else { 2 };
+    let at = HEADER + segments * SEGMENT;
     let total = (at + code.len()) as u64;
     let mut f = Bytes::default();
     // 2：能跑的程序。
-    f.header(2, BASE + (at + start) as u64, (HEADER as u64, 2), (0, 0, 0));
+    f.header(2, BASE + (at + start) as u64, (HEADER as u64, segments as u16), (0, 0, 0));
     // 一整段装进内存：能读、能执行，不能写。文件头也在里面，省得另外对齐。
     f.u32(1);
     f.u32(5);
@@ -96,6 +115,20 @@ pub fn executable(native: &Native) -> R<Vec<u8>> {
     f.u64(total);
     f.u64(total);
     f.u64(0x1000);
+    if filter {
+        if BASE + total > ROOM {
+            return Err(format!("{} 的机器码太长了", native.name));
+        }
+        // 读写用的那一块：文件里一个字节也不占，系统给的时候全是零。能读、能写，不能执行。
+        f.u32(1);
+        f.u32(6);
+        f.u64(0);
+        f.u64(ROOM);
+        f.u64(ROOM);
+        f.u64(0);
+        f.u64(room);
+        f.u64(0x1000);
+    }
     // 栈不能执行。
     f.u32(0x6474_E551);
     f.u32(6);

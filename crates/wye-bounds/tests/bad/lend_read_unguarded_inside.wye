@@ -1,0 +1,7 @@
+// 期望 2:41 下标可能超出缓冲区 `xs` 现在的长度
+fn f(xs: &mut [Int; max 4]) -> Int { xs[0] }
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 32 total {
+    let mut xs: [Int; max 4] = [];
+    xs.push(line.len());
+    f(&mut xs)
+}

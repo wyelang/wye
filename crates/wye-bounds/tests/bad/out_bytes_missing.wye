@@ -1,0 +1,5 @@
+// 期望 2:7 契约里没有写内存预算
+probe t(line: Str max 300, out: &mut [Byte; max 4]) -> Int budget steps 1000 total {
+    out.push(1);
+    line.len() + out.len()
+}

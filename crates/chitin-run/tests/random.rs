@@ -414,7 +414,7 @@ fn each_expr(b: &mut Block, f: &mut dyn FnMut(&mut Expr)) {
                     expr(&mut arm.body, f);
                 }
             }
-            ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Local(_) | ExprKind::Break | ExprKind::Continue => {}
+            ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Local(_) | ExprKind::Lend(_) | ExprKind::Break | ExprKind::Continue => {}
         }
     }
     for s in &mut b.stmts {
@@ -715,7 +715,7 @@ fn by_hand(seed: u64, tally: &mut [u32; 4]) {
 
 /// 探针带着的理由改一处：前端和几丁各自核对，说的得是一回事；两边都还放行的，跑几次，不许超、不许走到不该出现的情况。
 /// 用了缓冲区的探针，往里加、按下标取和改都靠理由——改坏了还放行的话，解释器会停在“缓冲区满了”“下标越界”上。
-fn tampered_probe(program: &Program, seed: u64, max: [usize; 2], tally: &mut [u32; 20], text: &str) {
+fn tampered_probe(program: &Program, seed: u64, max: [usize; 2], tally: &mut [u32; 25], text: &str) {
     let mut rng = Rng(seed.wrapping_mul(0xd6e8_feb8_6659_fd93) | 1);
     let at = Default::default();
     let arrays = program.uses_arrays();
@@ -776,8 +776,9 @@ fn beyond(refusal: &chitin::Refusal) -> bool {
 /// 交出来的不是说好的那种值几次、公理贵一步最坏的步数跟着多了的几个；用了缓冲区的放行几个、被拒几个；
 /// 把理由改坏几回、两边都拒几回、两边都还放行几回；放行的里面靠理由往缓冲区里加、改的几个。
 /// 再往后：有函数调用自己的放行几个、被拒几个、多许一遍跟着变贵的几个、拿掉“最深几层”的几个；
-/// 执行起来套得太深、类型那一层就拒的几个；多许一遍（或者公理贵一步）以后步数大到写不下的几回。
-fn trusting(seed: u64, tally: &mut [u32; 20]) {
+/// 执行起来套得太深、类型那一层就拒的几个；多许一遍（或者公理贵一步）以后步数大到写不下的几回；有函数收缓冲区的放行几个、被拒几个；
+/// 往外面给的缓冲区里写的放行几个（其中写的是字节的几个）、被拒几个。
+fn trusting(seed: u64, tally: &mut [u32; 25]) {
     let (text, max) = Gen::probe(seed, "t");
     let mut program = match wye_types::check_source(&text) {
         Ok(program) => program,
@@ -801,6 +802,8 @@ fn trusting(seed: u64, tally: &mut [u32; 20]) {
         program.contract.steps = Some(Limit { value: u64::MAX, at });
         program.contract.bytes = arrays.then_some(Limit { value: u64::MAX, at });
         tally[9] += u32::from(program.uses_buffers());
+        tally[21] += u32::from(gen::lends(&program));
+        tally[24] += u32::from(program.outs > 0);
         tally[15] += u32::from(program.uses_recursion());
         let refusal = chitin::check_on_this_stack(program).expect_err(&text);
         assert_eq!(refusal.layer, Layer::Bounds, "{refusal}\n{text}");
@@ -815,6 +818,9 @@ fn trusting(seed: u64, tally: &mut [u32; 20]) {
     let admitted = chitin::check_on_this_stack(program.clone()).unwrap_or_else(|e| panic!("前端放行了，几丁没有：{e}\n{text}"));
     assert_eq!((admitted.steps(), admitted.bytes()), (worst.steps, worst.bytes), "{text}");
     tally[8] += u32::from(program.uses_buffers());
+    tally[20] += u32::from(gen::lends(&program));
+    tally[22] += u32::from(program.outs > 0);
+    tally[23] += u32::from(gen::writes_bytes(&program));
     tally[13] += u32::from(program.proofs.iter().any(|p| matches!(p.what, What::Room | What::Place)));
     // 用了缓冲区的探针总是把可变的变量算进关系里；别的探针和以前一样。
     assert!(!program.uses_buffers() || program.moving, "{text}");
@@ -931,11 +937,11 @@ fn probes_that_trust_outside_code_agree_too() {
     let count: u64 = std::env::var("WYE_RANDOM").ok().and_then(|n| n.parse().ok()).unwrap_or(3_000);
     let first: u64 = std::env::var("WYE_SEED").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get() as u64);
-    let tallies: Vec<[u32; 20]> = std::thread::scope(|s| {
+    let tallies: Vec<[u32; 25]> = std::thread::scope(|s| {
         let workers: Vec<_> = (0..threads)
             .map(|t| {
                 s.spawn(move || {
-                    let mut tally = [0; 20];
+                    let mut tally = [0; 25];
                     let work = || {
                         (0..count).filter(|i| i % threads == t).for_each(|i| trusting((first + i).wrapping_mul(0x2545_f491_4f6c_dd1d), &mut tally));
                         Ok(())
@@ -954,6 +960,9 @@ fn probes_that_trust_outside_code_agree_too() {
     assert!(sum(8) as u64 * 10 > count && sum(13) as u64 * 15 > count && sum(9) as u64 * 30 > count, "用缓冲区的太少：{} {} {}", sum(8), sum(13), sum(9));
     assert!(sum(11) > 0 && sum(12) > 0, "探针改坏的理由没有测到两头");
     println!("调用自己的函数：放行的里面 {} 个有（{} 个多许一遍、最坏的步数跟着多了），拒绝的里面 {} 个有；把“最深几层、最多几次”拿掉 {} 回，几丁都拒；另有 {} 个执行起来套得太深、类型那一层就拒了，{} 回多许一遍或者公理贵一步以后步数大到写不下", sum(14), sum(16), sum(15), sum(17), sum(18), sum(19));
+    println!("把缓冲区借给函数：放行的里面 {} 个有，拒绝的里面 {} 个有", sum(20), sum(21));
+    println!("往外面给的缓冲区里写：放行的里面 {} 个（{} 个写的有字节），拒绝的里面 {} 个", sum(22), sum(23), sum(24));
+    assert!(sum(22) as u64 * 30 > count && sum(23) as u64 * 60 > count && sum(24) as u64 * 60 > count, "往外写的太少：{} {} {}", sum(22), sum(23), sum(24));
     assert!(sum(14) as u64 * 60 > count && sum(16) as u64 * 80 > count && sum(15) as u64 * 30 > count, "有函数调用自己的太少：{} {} {}", sum(14), sum(16), sum(15));
 }
 

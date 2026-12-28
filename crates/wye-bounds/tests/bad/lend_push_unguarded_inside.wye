@@ -1,0 +1,9 @@
+// 期望 3:13 往缓冲区 `xs` 里加的时候，看不出它还没满
+fn f(xs: &mut [Int; max 4]) -> Int {
+    xs.push(1);
+    0
+}
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 32 total {
+    let mut xs: [Int; max 4] = [];
+    if line.is_empty() { f(&mut xs) } else { 0 }
+}

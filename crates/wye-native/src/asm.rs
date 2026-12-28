@@ -494,6 +494,17 @@ mod tests {
             c(|a| a.load(Rax, at(Rsi, 0)), &[0x48, 0x8B, 0x86, 0, 0, 0, 0], "mov rax,QWORD PTR [rsi+0x0]"),
             c(|a| a.mov(Rsi, Rsp), &[0x48, 0x89, 0xE6], "mov rsi,rsp"),
             c(|a| a.mov(Rsp, Rsi), &[0x48, 0x89, 0xF4], "mov rsp,rsi"),
+            // 从标准输入读、看是不是 UTF-8 用到的那几种。
+            c(|a| a.movi(R10, 0xA0), &[0x49, 0xC7, 0xC2, 0xA0, 0, 0, 0], "mov r10,0xa0"),
+            c(|a| a.movi(R11, 0xBF), &[0x49, 0xC7, 0xC3, 0xBF, 0, 0, 0], "mov r11,0xbf"),
+            c(|a| a.movi(R8, 0x1000_0000), &[0x49, 0xC7, 0xC0, 0, 0, 0, 0x10], "mov r8,0x10000000"),
+            c(|a| a.alu(Alu::Cmp, R8, R9), &[0x4D, 0x39, 0xC8], "cmp r8,r9"),
+            c(|a| a.alu(Alu::Cmp, Rax, R10), &[0x4C, 0x39, 0xD0], "cmp rax,r10"),
+            c(|a| a.alu(Alu::Cmp, Rax, R11), &[0x4C, 0x39, 0xD8], "cmp rax,r11"),
+            c(|a| a.alu(Alu::Add, R9, Rbx), &[0x49, 0x01, 0xD9], "add r9,rbx"),
+            c(|a| a.mov(R9, R8), &[0x4D, 0x89, 0xC1], "mov r9,r8"),
+            c(|a| a.alui_m(Alu::Cmp, at(Rsp, 0), 1), &[0x48, 0x81, 0xBC, 0x24, 0, 0, 0, 0, 1, 0, 0, 0], "cmp QWORD PTR [rsp+0x0],0x1"),
+            c(|a| a.lea(Rdx, at(Rdi, 16)), &[0x48, 0x8D, 0x97, 16, 0, 0, 0], "lea rdx,[rdi+0x10]"),
         ]
     }
 

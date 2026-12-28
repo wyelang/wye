@@ -1,0 +1,9 @@
+// 期望 5:13 缓冲区只能用在探针里
+fn f(xs: &mut [Int; max 4]) -> Int { xs.len() }
+check t() -> Finding reads "/etc/x" budget steps 1000, bytes 1K total {
+    let Ok(s) = fs::read("/etc/x", max: 64) else { return Finding::skipped("读不了"); };
+    let mut xs: [Int; max 4] = [];
+    xs.push(s.len());
+    if f(&mut xs) > 0 { return Finding::hit("有"); }
+    Finding::pass()
+}

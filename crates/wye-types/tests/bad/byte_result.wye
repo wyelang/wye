@@ -1,0 +1,2 @@
+// 期望 2:30 Byte 不是一种值，只能当缓冲区的成员
+probe t(line: Str max 64) -> Byte budget steps 1000 total { line.len() }

@@ -24,7 +24,7 @@
 use wye_core::cost::{MAX_INPUT, MAX_PARAMS};
 use wye_core::expand;
 use wye_core::ir::{constant, BinOp, Block, Expr, ExprKind, FnContract, Iter, LocalId, Need, Pat, Program, Recur, Rel, Stmt, UnOp};
-use wye_core::rules::{MAX_ARRAY, MAX_AXIOMS, MAX_AXIOM_STEPS, MAX_BUFFER, MAX_FUNCS, MAX_RECUR_CALLS, MAX_RECUR_DEPTH, MAX_RELS};
+use wye_core::rules::{MAX_ARRAY, MAX_AXIOMS, MAX_AXIOM_STEPS, MAX_BUFFER, MAX_FUNCS, MAX_OUTS, MAX_RECUR_CALLS, MAX_RECUR_DEPTH, MAX_RELS};
 use std::sync::Arc;
 
 use wye_core::stdlib::{self, Func};
@@ -85,12 +85,21 @@ pub fn check(p: &Program) -> R<()> {
         match &l.ty {
             // 缓冲区的类型：成员是数据，最多几个可以比数组大。成员自己的类型照平常的核对。
             Ty::Array(item, max) if l.mutable => {
-                if !item.is_data() || !(1..=MAX_BUFFER).contains(max) || !l.ty.fits() {
+                if !item.is_member() || !(1..=MAX_BUFFER).contains(max) || !l.ty.fits() {
                     return Err(format!("变量 ${i}：缓冲区 {} 不成样子", l.ty));
                 }
-                cx.well_formed(item).map_err(|e| format!("变量 ${i}：{e}"))?;
+                cx.well_formed(item.member()).map_err(|e| format!("变量 ${i}：{e}"))?;
             }
             ty => cx.well_formed(ty).map_err(|e| format!("变量 ${i}：{e}"))?,
+        }
+    }
+    // 往外面给的缓冲区里写（S26）：只有探针能，至少还得收一段文字；那几个变量紧接在文字后面，都得是缓冲区。
+    if p.outs != 0 {
+        if !p.is_probe() || p.params.is_empty() || p.outs as usize > MAX_OUTS || p.params.len().saturating_add(p.outs as usize) > MAX_PARAMS {
+            return Err(format!("往外面给的 {} 个缓冲区里写，不成样子", p.outs));
+        }
+        if let Some(id) = p.out_ids().find(|id| p.buffer(*id).is_none()) {
+            return Err(format!("变量 ${id} 该是外面给的缓冲区，却不是"));
         }
     }
     // 要么是检查：没有参数，给出结论；要么是修复：没有参数，给出修复的结论；要么是探针：有参数，给出数据。没有第四种。
@@ -108,6 +117,9 @@ pub fn check(p: &Program) -> R<()> {
             return Err(format!("参数 ${i} 的上限不对"));
         }
         cx.declare(i as LocalId, &Ty::Str, false)?;
+    }
+    for id in p.out_ids() {
+        cx.begin(id)?;
     }
     cx.block(&p.body)?;
     if p.body.ty != Ty::Never {
@@ -164,7 +176,7 @@ fn mentioned(t: &Ty, f: &mut dyn FnMut(&Arc<TypeDef>)) {
             mentioned(e, f);
         }
         Ty::Tuple(items) => items.iter().for_each(|t| mentioned(t, f)),
-        Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => {}
+        Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Byte | Ty::Param(_) => {}
     }
 }
 
@@ -189,6 +201,8 @@ fn shaped(t: &Ty, types: &[Arc<TypeDef>]) -> R<()> {
                 _ => Err(format!("类型表里没有 {t} 这个定义")),
             },
             Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc => Ok(()),
+            // 字节不是一种值：它只当缓冲区的成员，在变量表那里核对。
+            Ty::Byte => Err("Byte 只能当缓冲区的成员".into()),
             // 泛型是写程序那一侧的事，到这里每个函数的类型都该是定了的。
             Ty::Param(_) => Err(format!("类型里还留着类型参数 {t}")),
         }
@@ -243,6 +257,15 @@ impl Cx<'_> {
         // `starts` 算出来了，说明这一段在表里面。
         (self.own, self.ret, self.unit) = (start..start + f.locals, f.ret.clone(), k);
         for id in start..start + f.params {
+            // 借来的缓冲区（S26）：成员、大小在变量表那里核对过了。收它的函数一定带着契约：只单独核对一次，
+            // 里面只当它“有 0 到最多几个成员”，所以不会在调用的地方接进去走。
+            if self.program.buffer(id).is_some() {
+                if f.contract.is_none() {
+                    return Err(format!("第 {k} 个函数收一个缓冲区，却没有契约"));
+                }
+                self.begin(id)?;
+                continue;
+            }
             let ty = &self.program.locals[id as usize].ty;
             if !ty.is_data() {
                 return Err(format!("第 {k} 个函数的参数是 {ty}，不是数据"));
@@ -382,7 +405,12 @@ impl Cx<'_> {
         }
         for (id, need) in (start..).zip(&c.needs) {
             let ty = &self.program.locals[id as usize].ty;
+            // 参数是借来的缓冲区，和契约里写着“缓冲区”，是一回事：少了哪一边都不行。
+            if self.program.buffer(id).is_some() != (*need == Need::Buffer) {
+                return Err(format!("第 {k} 个函数的契约里，对参数 ${id} 的要求不成样子"));
+            }
             match need {
+                Need::Buffer => {}
                 Need::Any if ty.has_text() => return Err(format!("第 {k} 个函数带着契约，参数 ${id} 里有文字，却没有写最长多少")),
                 Need::Any => continue,
                 Need::Within(lo, hi) if *ty == Ty::Int && lo <= hi && !whole(*lo, *hi) => {}
@@ -472,6 +500,11 @@ impl Cx<'_> {
         if !matches!(&init.kind, ExprKind::Array(items) if items.is_empty()) || init.ty != l.ty {
             return Err(format!("缓冲区 ${id} 一开始不是空的"));
         }
+        self.begin(id)
+    }
+
+    /// 缓冲区 `id` 从这里起能用：自己声明的，或者是函数借来的参数。
+    fn begin(&mut self, id: LocalId) -> R<()> {
         if self.life[id as usize] != Life::Unborn {
             return Err(format!("变量 ${id} 声明了两次"));
         }
@@ -483,11 +516,11 @@ impl Cx<'_> {
         Ok(())
     }
 
-    /// 活着的缓冲区 `id` 里放的是什么。
+    /// 活着的缓冲区 `id` 里放进去、取出来的是什么（成员是字节的，是 `Int`）。
     fn held(&self, id: LocalId, what: &str) -> R<&Ty> {
         self.local(id)?;
         match self.program.buffer(id) {
-            Some((item, _)) => Ok(item),
+            Some((item, _)) => Ok(item.member()),
             None => Err(format!("{what}用在了不是缓冲区的变量 ${id} 上")),
         }
     }
@@ -599,6 +632,7 @@ impl Cx<'_> {
             ExprKind::Bool(_) => Ty::Bool,
             // 缓冲区不能整个当值用：它只在下面那一处（问长度）和下标、push、改成员里出现。
             ExprKind::Local(id) if self.program.buffer(*id).is_some() => return Err(format!("缓冲区 ${id} 不能整个拿来用")),
+            ExprKind::Lend(id) => return Err(format!("缓冲区 ${id} 只能借给一次函数调用")),
             ExprKind::Local(id) => self.local(*id)?.ty.clone(),
             // 缓冲区现在有几个成员。
             ExprKind::Call(Func::ArrayLen, args) if matches!(args.as_slice(), [Expr { kind: ExprKind::Local(id), .. }] if self.program.buffer(*id).is_some()) => {
@@ -656,7 +690,7 @@ impl Cx<'_> {
             ExprKind::Index(id, index) => {
                 let l = self.local(*id)?;
                 let item = match &l.ty {
-                    Ty::Array(item, _) => (**item).clone(),
+                    Ty::Array(item, _) => item.member().clone(),
                     // 文字的第几个字节。第三层核对“够不够长”的时候，这个变量就代表它里面文字的长度：它不能是会变的。
                     Ty::Str if !l.mutable => Ty::Int,
                     Ty::Str => return Err("下标用在了可变的文字变量上".into()),
@@ -672,12 +706,23 @@ impl Cx<'_> {
                 if k >= self.unit && !own {
                     return Err(format!("这里调用不了第 {k} 个函数：只能调用排在前面的"));
                 }
-                args.iter().try_for_each(|a| self.value(a))?;
                 let (f, start) = (&self.program.funcs[k], self.starts[k] as usize);
                 if f.params as usize != args.len() {
                     return Err(format!("第 {k} 个函数的参数个数不对"));
                 }
-                for (param, a) in self.program.locals[start..].iter().zip(args) {
+                for (i, (param, a)) in self.program.locals[start..].iter().zip(args).enumerate() {
+                    if param.is_buffer() {
+                        // 借一个缓冲区给它：只能写成“借”，借的得是活着的、一模一样的缓冲区，一次调用里不借两回——
+                        // 两个参数指着同一个缓冲区的话，往一个里加，另一个的长度也变了，函数里核对的就不作数了。
+                        let ExprKind::Lend(id) = &a.kind else { return Err(format!("第 {k} 个函数的第 {i} 个参数要借一个缓冲区")) };
+                        self.held(*id, "借")?;
+                        want(&self.program.locals[*id as usize].ty, &param.ty, "借出去的缓冲区")?;
+                        if args[..i].iter().any(|b| b.kind == a.kind) {
+                            return Err(format!("缓冲区 ${id} 在一次调用里借了两回"));
+                        }
+                    } else {
+                        self.value(a)?;
+                    }
                     want(&a.ty, &param.ty, "函数的参数")?;
                 }
                 match f.recur.as_ref().filter(|_| own) {

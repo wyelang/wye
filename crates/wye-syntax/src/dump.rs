@@ -98,7 +98,7 @@ fn use_(u: &Use) -> S {
 }
 
 fn func(d: &FnDef) -> S {
-    let params = list("params", d.params.iter().map(|p| list(&p.name.name, [ty(&p.ty)].into_iter().chain(p.max.map(|m| list("max", [atom(m.value.to_string())]))))));
+    let params = list("params", d.params.iter().map(|p| list(&p.name.name, p.lent.map(|_| atom("&mut")).into_iter().chain([ty(&p.ty)]).chain(p.max.map(|m| list("max", [atom(m.value.to_string())]))))));
     let contract = d.requires.iter().map(|e| list("requires", [expr(e)])).chain(d.ensures.iter().map(|e| list("ensures", [expr(e)])));
     let generics = (!d.generics.is_empty()).then(|| list("generics", d.generics.iter().map(|g| if g.eq.is_some() { list(&g.name.name, [atom("Eq")]) } else { atom(&g.name.name) })));
     let recur = d.decreases.iter().map(|name| list("decreases", [atom(&name.name)])).chain(d.calls.iter().map(|c| list("calls", [atom(c.value.to_string()), list("else", [expr(&c.otherwise)])])));
@@ -110,7 +110,10 @@ fn func(d: &FnDef) -> S {
 }
 
 fn check(c: &Check) -> S {
-    let params = (!c.params.is_empty()).then(|| list("params", c.params.iter().map(|p| list(&p.name.name, [atom(p.max.to_string())]))));
+    let params = (!c.params.is_empty()).then(|| list("params", c.params.iter().map(|p| match &p.out {
+        Some((_, t)) => list(&p.name.name, [atom("&mut"), ty(t)]),
+        None => list(&p.name.name, [atom(p.max.to_string())]),
+    })));
     list(if c.probe { "probe" } else if c.fix { "fix" } else { "check" }, [atom(&c.name.name)].into_iter().chain(params).chain([list("->", [ty(&c.ret)])]).chain(c.contract.iter().map(clause)).chain([block(&c.body)]))
 }
 
@@ -198,6 +201,7 @@ pub fn expr(e: &Expr) -> S {
         ExprKind::MethodCall { recv, name, args: a } => list(&format!(".{}", name.name), [expr(recv)].into_iter().chain(args(a))),
         ExprKind::Field { recv, name } => list("field", [expr(recv), atom(&name.name)]),
         ExprKind::Tuple(items) => list("tuple", items.iter().map(expr)),
+        ExprKind::Lend(id) => list("lend", [atom(&id.name)]),
         ExprKind::Array(items) => list("array", items.iter().map(expr)),
         ExprKind::Index { recv, index } => list("index", [expr(recv), expr(index)]),
         ExprKind::Record { name, fields } => list("record", [atom(&name.name)].into_iter().chain(fields.iter().map(|f| list(&format!("{}:", f.name.name), [expr(&f.value)])))),

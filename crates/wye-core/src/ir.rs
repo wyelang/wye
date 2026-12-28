@@ -60,6 +60,9 @@ pub struct Program {
     pub at: At,
     /// 探针的参数，都是一段文字，写的是最长多少字节。第 i 个参数就是变量 `$i`。检查没有参数。
     pub params: Vec<u64>,
+    /// 探针往几个外面给的缓冲区里写（S26）。它们的变量紧接在文字参数后面，都是可变的数组：进来的时候总是空的，
+    /// 探针跑完以后里面有什么，就是交出去的东西。没有结果的那一次，里面的东西不作数。检查和修复没有。
+    pub outs: u32,
     /// 交出来的是什么。检查是 `Finding`；探针是一份数据（[`Ty::is_data`]）。
     pub ret: Ty,
     pub contract: Contract,
@@ -95,7 +98,7 @@ pub struct Function {
     pub at: At,
     /// 它一共有几个变量（参数也算）。
     pub locals: u32,
-    /// 头几个变量是参数。
+    /// 头几个变量是参数。放数组的可变变量当参数，是借来的缓冲区（S26）：东西在调用的一方那里。
     pub params: u32,
     pub ret: Ty,
     /// 它自己的契约。有的话，这个函数单独核对一次，调用的地方只看契约；没有的话，每个调用的地方照着给的参数把函数体走一遍。
@@ -282,6 +285,9 @@ pub enum Need {
     Within(i64, i64),
     /// 参数里的每一段文字最长这么多字节。类型里有文字的参数必须写。
     Max(u64),
+    /// 这个参数是借来的缓冲区（S26）：`xs: &mut [T; max N]`。类型就说完了，没有别的要求；
+    /// 函数里面只知道它现在有 0 到 N 个成员。收缓冲区的函数总是带着契约的，所以它只单独核对一次。
+    Buffer,
 }
 
 /// 交出来的数在 `lo` 到 `hi` 之间，两头都含。
@@ -320,6 +326,12 @@ impl Program {
             }
         });
         found
+    }
+
+    /// 外面给的、往里写的缓冲区是哪几个变量。
+    pub fn out_ids(&self) -> std::ops::Range<LocalId> {
+        let first = u32::try_from(self.params.len()).unwrap_or(u32::MAX);
+        first..first.saturating_add(self.outs)
     }
 
     /// 程序有没有缓冲区（S24）：放数组的可变变量。只有探针能用；程序包里装不下。
@@ -492,6 +504,9 @@ pub enum ExprKind {
     Call(Func, Vec<Expr>),
     /// 调用程序自己定义的第几个函数。
     Invoke(u32, Vec<Expr>),
+    /// 把一个缓冲区借给这一次调用（S26）：`add(&mut nodes, …)`。只能是 `Invoke` 的参数，不是一个值；
+    /// 同一次调用里一个缓冲区只能借一次。类型是缓冲区的类型。调用回来，它只会变长：函数能往里加、能改成员，不能拿走。
+    Lend(LocalId),
     /// 造一个变体的值：`Some(x)`、`None`、`FsError::NotFound`。
     Make(Variant, Vec<Expr>),
     Field(Box<Expr>, Field),

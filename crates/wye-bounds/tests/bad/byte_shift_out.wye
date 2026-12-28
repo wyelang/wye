@@ -1,0 +1,6 @@
+// 期望 4:14 缓冲区 `out` 的成员是 Byte，放进去的数要在 0 到 255 里
+probe t(line: Str max 300, out: &mut [Byte; max 4]) -> Int budget steps 1000, bytes 4 total {
+    if line.len() < 1 { return 0; }
+    out.push(line[0] * 2);
+    out.len()
+}

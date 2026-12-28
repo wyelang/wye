@@ -1,0 +1,163 @@
+// 把一段源程序切成词，照固定的格式一个字节一个字节写进外面给的缓冲区；给出一共几个词。
+// 一个词一行：是哪一种、从第几个字节开始、原文，各隔一个空格。`let x = 42;` 写出来是：
+//     word 0 let
+//     word 4 x
+//     mark 6 =
+//     number 8 42
+//     mark 10 ;
+// 空白和 // 开头的注释不写。双引号里的文字连引号照原样写。
+//
+// 参数 out 是外面给的缓冲区：一进来总是空的，探针跑完以后里面有什么，就是交出去的东西。
+// 它的成员是 Byte：放进去的是 0 到 255 的 Int，一个只占一个字节。
+// 给出 Err 的时候，已经写进去的也还在里面：要不要用，用它的程序先看结果。
+
+// 正切到哪一种词的中间。Text 带着的：前一个字节是不是一个还没有用掉的反斜杠。
+enum State { Between, Word, Number, Text(Bool), Comment }
+
+// 带着的数：在第几个字节上。
+enum LexError {
+    BadByte(Int),     // 引号外面有一个认不得的字节
+    Unclosed(Int),    // 从这里开始的引号没有合上
+    Full(Int),        // 切到这里的时候 out 满了（一个字节最多写出 13 个，64K 写不满 1M；检查器看不出这一点，所以每次写都要看）
+}
+
+// 写一个字节。满了就不写，给出 false。
+fn put(out: &mut [Byte; max 1M], b: Int) -> Bool
+    requires b >= 0 && b <= 255
+{
+    if out.len() >= 1_048_576 {
+        return false;
+    }
+    out.push(b);
+    true
+}
+
+// 写一段文字。
+fn put_text(out: &mut [Byte; max 1M], text: Str max 16) -> Bool {
+    for i in 0..text.len() {
+        if !put(&mut out, text[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+// 写一个数的十进制写法：从个位起一位一位存下来，再倒着写出去。
+// 余数的符号跟着被除数，所以负数不用先取相反数——最小的那个 Int 没有相反数。
+fn put_int(out: &mut [Byte; max 1M], n: Int) -> Bool {
+    let mut digits: [Byte; max 19] = [];
+    let mut rest = n;
+    for _ in 0..19 {
+        let digit = rest % 10;
+        if digits.len() < 19 {
+            digits.push(if digit < 0 { b'0' - digit } else { b'0' + digit });
+        }
+        rest = rest / 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    if n < 0 && !put(&mut out, b'-') {
+        return false;
+    }
+    let count = digits.len();
+    for i in 0..count {
+        let at = count - 1 - i;
+        if at >= 0 && !put(&mut out, digits[at]) {
+            return false;
+        }
+    }
+    true
+}
+
+// 一个词的开头：哪一种、从第几个字节开始。
+fn open(out: &mut [Byte; max 1M], kind: Str max 16, at: Int) -> Bool {
+    put_text(&mut out, kind) && put(&mut out, b' ') && put_int(&mut out, at) && put(&mut out, b' ')
+}
+
+fn letter(b: Int) -> Bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_'
+}
+
+fn digit(b: Int) -> Bool {
+    b >= b'0' && b <= b'9'
+}
+
+probe tokens(src: Str max 64K, out: &mut [Byte; max 1M]) -> Result<Int, LexError>
+    budget steps 200_000_000, bytes 2M
+    total
+{
+    let mut state = State::Between;
+    let mut start = 0;
+    let mut count = 0;
+    for i in 0..src.len() {
+        let b = src[i];
+        // 这个字节还在正切着的那个词里：接着写，看下一个。
+        let ended = match state {
+            State::Between => false,
+            State::Comment => {
+                if b == b'\n' {
+                    state = State::Between;
+                }
+                continue;
+            }
+            State::Text(escaped) => {
+                let closed = b == b'"' && !escaped;
+                if !put(&mut out, b) || (closed && !put(&mut out, b'\n')) {
+                    return Err(LexError::Full(i));
+                }
+                state = if closed { State::Between } else { State::Text(b == b'\\' && !escaped) };
+                continue;
+            }
+            State::Word => !letter(b) && !digit(b),
+            State::Number => !digit(b) && b != b'_',
+        };
+        match state {
+            State::Word | State::Number => {
+                if !put(&mut out, if ended { b'\n' } else { b }) {
+                    return Err(LexError::Full(i));
+                }
+                if !ended {
+                    continue;
+                }
+                state = State::Between;
+            }
+            _ => {}
+        }
+        // 一个新的词从这里开始，或者什么都不是。
+        if b == b' ' || b == b'\n' || b == b'\t' || b == b'\r' {
+            continue;
+        }
+        let next = i + 1;
+        if b == b'/' && next < src.len() && src[next] == b'/' {
+            state = State::Comment;
+            continue;
+        }
+        if b < 33 || b > 126 {
+            return Err(LexError::BadByte(i));
+        }
+        let kind = if letter(b) { "word" } else if digit(b) { "number" } else if b == b'"' { "text" } else { "mark" };
+        state = if letter(b) { State::Word } else if digit(b) { State::Number } else if b == b'"' { State::Text(false) } else { State::Between };
+        start = i;
+        count += 1;
+        if !open(&mut out, kind, i) || !put(&mut out, b) {
+            return Err(LexError::Full(i));
+        }
+        // 标点就是一个字节：到这里就完了。
+        if kind == "mark" && !put(&mut out, b'\n') {
+            return Err(LexError::Full(i));
+        }
+    }
+    match state {
+        State::Text(_) => {
+            return Err(LexError::Unclosed(start));
+        }
+        State::Word | State::Number => {
+            if !put(&mut out, b'\n') {
+                return Err(LexError::Full(src.len()));
+            }
+        }
+        State::Between | State::Comment => {}
+    }
+    Ok(count)
+}

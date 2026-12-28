@@ -1,0 +1,6 @@
+// 期望 5:17 同一次调用里，缓冲区 `out` 借了两次
+fn f(a: &mut [Byte; max 4], b: &mut [Byte; max 4]) -> Int { a.len() + b.len() }
+probe t(line: Str max 64, out: &mut [Byte; max 4]) -> Int budget steps 1000, bytes 64 total {
+    if line.is_empty() { return 0; }
+    f(&mut out, &mut out)
+}

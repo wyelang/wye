@@ -160,7 +160,7 @@ impl Measure<'_> {
     fn expr(&mut self, e: &Expr) -> Deep {
         self.nodes = self.nodes.saturating_add(1);
         let inner = match &e.kind {
-            ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Local(_) | ExprKind::Break | ExprKind::Continue => Deep::default(),
+            ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Local(_) | ExprKind::Lend(_) | ExprKind::Break | ExprKind::Continue => Deep::default(),
             ExprKind::Call(_, items) | ExprKind::Make(_, items) | ExprKind::Tuple(items) | ExprKind::Array(items) => self.all(items),
             // 调用一次，函数体就接在这里。带契约的函数核对时不接（它单独核对过了），执行时还是要走进去：个数不加，层数照加。
             ExprKind::Invoke(k, args) => {

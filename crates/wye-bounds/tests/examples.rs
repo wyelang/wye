@@ -296,6 +296,27 @@ fn a_probe_with_a_function_that_calls_itself_says_why_it_stops() {
     }
 }
 
+/// 往外面给的缓冲区里写字节的探针 `examples/probes/tokens.wye`（S26）：卡片说得出它往哪里写、写的是什么、最多多少，
+/// 清单说得出哪一样是用它的程序自己的事。
+#[test]
+fn a_probe_that_writes_into_a_buffer_from_outside_says_so() {
+    let text = std::fs::read_to_string(dir().join("probes").join("tokens.wye")).unwrap();
+    let (program, card, bounds) = check_source(&text, None).unwrap_or_else(|d| panic!("{}", d.msg));
+    // 一个 Byte 占 1 个字节：1M 个是 1,048,576；另外 19 个是写数的时候一位一位存着的那个缓冲区。
+    assert_eq!((bounds.steps(), bounds.bytes(), program.proofs.len(), program.outs), (132_916_274, 1_048_576 + 19, 6, 1));
+    let full = wye_bounds::card(&card, &bounds);
+    assert!(full.starts_with("探针 tokens\n\n给它\n  一段文字，最长 64 KB\n\n还你\n  Result<Int, LexError>（里面的文字都是从给它的文字里切出来的，或者写在程序里的）\n  往你给的缓冲区 out 里写：Byte，最多 1,048,576 个（进来的时候先清空；没有结果的那一次，里面的东西不作数）\n\n碰不了的东西\n"), "{full}");
+    assert!(full.contains("\n  内存：不读文件，数组最多占 1,048,595 字节，预算 2 MB\n"), "{full}");
+    assert!(wye_bounds::line(&card, &bounds).starts_with("探针，输入最长 64 KB，给出 Result<Int, LexError>，往缓冲区 out 里写最多 1,048,576 个 Byte；什么都不碰；"));
+    let listed = wye_bounds::trust(&program, &card, &bounds);
+    assert!(listed.contains("\n    （外面给的、往里写的缓冲区也照最多几个成员记在这个账里）\n"), "{listed}");
+    assert!(listed.contains("；没有结果的那一次，不去用缓冲区里的东西，也是它的事\n"), "{listed}");
+    // 不往外写的探针，卡片和清单上一个字也不提。
+    let text = std::fs::read_to_string(dir().join("probes").join("outline.wye")).unwrap();
+    let (program, card, bounds) = check_source(&text, None).unwrap();
+    assert!(!wye_bounds::card(&card, &bounds).contains("往你给的") && !wye_bounds::trust(&program, &card, &bounds).contains("外面给的"));
+}
+
 /// 数字每三位一个逗号，和卡片上印的一样。
 fn group(n: u64) -> String {
     let digits = n.to_string();

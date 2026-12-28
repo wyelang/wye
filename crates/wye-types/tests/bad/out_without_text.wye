@@ -1,0 +1,5 @@
+// 期望 2:9 探针至少要收一段文字
+probe t(out: &mut [Int; max 4]) -> Int budget steps 1000, bytes 64 total {
+    out.push(1);
+    out.len()
+}

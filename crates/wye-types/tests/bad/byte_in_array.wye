@@ -1,0 +1,5 @@
+// 期望 3:14 Byte 不是一种值，只能当缓冲区的成员
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 64 total {
+    let xs: [Byte; max 4] = [1, 2];
+    line.len() + xs.len()
+}

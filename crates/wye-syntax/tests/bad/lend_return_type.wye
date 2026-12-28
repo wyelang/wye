@@ -1,0 +1,5 @@
+// 期望 2:17 这里应该是一个类型，却是 `&`
+fn f(n: Int) -> &mut [Int; max 4] { n }
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 32 total {
+    line.len()
+}

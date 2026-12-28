@@ -1,0 +1,7 @@
+// 期望 2:32 缓冲区后面不写 max
+fn f(xs: &mut [Str; max 4] max 64) -> Int { xs.len() }
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 32 total {
+    let mut xs: [Str; max 4] = [];
+    xs.push(line);
+    f(&mut xs)
+}

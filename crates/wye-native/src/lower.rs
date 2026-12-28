@@ -16,7 +16,9 @@
 //! - `Result<T, E>`：一个字的标记（0 是 `Ok`，1 是 `Err`），后面留出 `T` 和 `E` 里宽的那个。
 //! - 元组：成员一个挨一个。`()` 不占地方。
 //! - 数组 `[T; max N]`：一个字的个数，后面留出 N 个 `T`。缓冲区（放在可变变量里的数组）也是这样摆，
-//!   只是那个“个数”会变：往里加一个，先把成员写进去，再把个数加一。
+//!   只是那个“个数”会变：往里加一个，先把成员写进去，再把个数加一。借给函数的时候东西不动，
+//!   函数的那个参数只有一个字：缓冲区的地址。外面给的、探针往里写的缓冲区（S26）也一样，帧里只有它的地址。
+//!   成员是字节的缓冲区，个数后面是一个挨一个的字节，凑满整数个字。
 //! - 一串值（只有从文字里切出来的）：五个字，见 [`SEQ`]。
 //!
 //! 每次往帧里写，写的是哪一格、那一格有几个字都在手上（[`Slot`]），写之前比过：
@@ -67,7 +69,7 @@ pub fn words(ty: &Ty) -> R<u64> {
         Ty::Option(t) => words(t)?.checked_add(1).ok_or_else(big)?,
         Ty::Result(t, e) => words(t)?.max(words(e)?).checked_add(1).ok_or_else(big)?,
         Ty::Tuple(items) => items.iter().try_fold(0u64, |sum, t| sum.checked_add(words(t)?).ok_or_else(big))?,
-        Ty::Array(t, max) => words(t)?.checked_mul(u64::from(*max)).and_then(|n| n.checked_add(1)).ok_or_else(big)?,
+        Ty::Array(t, max) => Cell::of(t)?.all(*max)?,
         Ty::Seq(t) if **t == Ty::Str => SEQ,
         // 自己定义的类型：只有一种情况的（struct）是成员一个挨一个；不止一种情况的，前面多一个字的标记（是第几种），
         // 后面留出各种情况里最宽的那一个。
@@ -81,6 +83,37 @@ pub fn words(ty: &Ty) -> R<u64> {
         }
         other => return Err(format!("直接出机器码的后端里没有 {other} 这种值")),
     })
+}
+
+/// 数组的一个成员怎么摆：几个字，或者就一个字节（只有缓冲区有）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cell {
+    Words(u64),
+    Byte,
+}
+
+impl Cell {
+    fn of(member: &Ty) -> R<Cell> {
+        Ok(if *member == Ty::Byte { Cell::Byte } else { Cell::Words(words(member)?) })
+    }
+
+    /// 取出来、放进去的那个值，在帧里占几个字。
+    fn value(self) -> u64 {
+        match self {
+            Cell::Words(n) => n,
+            Cell::Byte => 1,
+        }
+    }
+
+    /// 最多放 `max` 个的数组一共占几个字：一个字的个数，后面是各个成员。
+    fn all(self, max: u32) -> R<u64> {
+        match self {
+            Cell::Words(n) => n.checked_mul(u64::from(max)),
+            Cell::Byte => Some(u64::from(max).div_ceil(8)),
+        }
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(|| TOO_BIG.into())
+    }
 }
 
 /// 自己定义的类型的第 `k` 种情况怎么摆：成员从第几个字开始（有标记就是 1，没有是 0），各是什么类型。
@@ -113,6 +146,36 @@ impl Slot {
             return odd();
         }
         Ok(at(Rbp, (self.off + 8 * i as u32) as i32))
+    }
+}
+
+/// 一个数组在哪里：从哪个寄存器指着的地方起跳过几个字节，一共几个字。多半就是帧里的一格；借来的缓冲区不在自己这里，
+/// 帧里只放着它的地址，用之前先把地址读进 Rdx（[`Cx::reach`]）。
+#[derive(Clone, Copy)]
+struct Place {
+    base: Reg,
+    off: i32,
+    words: u64,
+}
+
+impl Place {
+    /// 头一个字：现在有几个成员。
+    fn count(self) -> R<Mem> {
+        if self.words == 0 {
+            return odd();
+        }
+        Ok(at(self.base, self.off))
+    }
+
+    /// 从第一个成员起第 Rax 个字节。
+    fn member(self) -> Mem {
+        at2(self.base, Rax, self.off + 8)
+    }
+}
+
+impl From<Slot> for Place {
+    fn from(slot: Slot) -> Place {
+        Place { base: Rbp, off: slot.off as i32, words: slot.words }
     }
 }
 
@@ -200,8 +263,12 @@ pub fn compile(p: &Program) -> R<Made> {
     // 帧的前半段：每个变量一格，交结果的地方的地址一格，每个函数（和程序体）交出来的值各一格。
     let mut next = 0;
     let mut locals = Vec::with_capacity(p.locals.len());
-    for l in &p.locals {
-        locals.push(take(&mut next, words(&l.ty)?)?);
+    for (id, l) in (0..).zip(&p.locals) {
+        // 借来的缓冲区不在自己这里：只放它的地址。
+        locals.push(take(&mut next, if borrowed(p, &starts, id) { 1 } else { words(&l.ty)? })?);
+    }
+    if p.outs != 0 && p.out_ids().any(|id| p.buffer(id).is_none()) {
+        return odd();
     }
     if p.params.len() > p.locals.len() || p.locals.iter().take(p.params.len()).any(|l| l.ty != Ty::Str) {
         return odd();
@@ -261,6 +328,7 @@ pub fn compile(p: &Program) -> R<Made> {
 
     // 入口：两个参数，照 System V 的约定在 Rdi、Rsi 里。
     // Rdi 指着各段文字（每段两个字：地址、字节数），Rsi 指着放结果的地方。
+    // 往外面给的缓冲区里写的探针多一个，在 Rdx 里：指着各个缓冲区的地址，一个挨一个。
     let Cx { mut a, locals, high: frame, lits, saved, .. } = cx;
     let outside = std::mem::take(&mut a.outside);
     a.bind(prologue);
@@ -273,6 +341,13 @@ pub fn compile(p: &Program) -> R<Made> {
     a.jcc(Cc::Ne, zero);
     a.mov(Rbp, Rsp);
     a.store(out.word(0)?, Rsi);
+    // 外面给的缓冲区：先把个数清成零，不管里面原来有什么。
+    for (i, id) in (0..).zip(p.out_ids()) {
+        let slot = locals.get(id as usize).copied().ok_or(ODD)?;
+        a.load(Rax, at(Rdx, 8 * i));
+        a.store(slot.word(0)?, Rax);
+        a.storei(at(Rax, 0), 0);
+    }
     let too_long = a.label();
     for (i, max) in p.params.iter().enumerate() {
         let (slot, from) = (locals[i], 16 * i as i32);
@@ -324,6 +399,11 @@ pub fn compile(p: &Program) -> R<Made> {
         return Err(format!("{} 里调用自己的函数要的栈太大了：每多跑一层，它的变量和算到一半的值就要在栈上另存一份，最深的时候加起来超过了 64 MB", p.name));
     }
     Ok(Made { code: a.finish()?, frame, stack, out_words: main.ret.words, outside })
+}
+
+/// 变量 `id` 是不是别人的缓冲区：放数组的可变变量，又是参数——函数借来的，或者外面给探针的。帧里只有它的地址。
+fn borrowed(p: &Program, starts: &[LocalId], id: LocalId) -> bool {
+    p.buffer(id).is_some() && (p.out_ids().contains(&id) || p.funcs.iter().zip(starts).any(|(f, start)| (*start..start.saturating_add(f.params)).contains(&id)))
 }
 
 /// 交出一个字、直接留在 Rax 里的那几个函数。
@@ -463,31 +543,33 @@ impl Cx<'_> {
             }
             // 往缓冲区里加一个。要加的值先算好：它里面可能也在动这个缓冲区，个数要等它算完再读。
             Stmt::Push { local, value } => {
-                let (buffer, width, max) = self.buffer(*local)?;
-                let got = self.temp(width)?;
+                let (cell, max) = self.buffer(*local)?;
+                let got = self.temp(cell.value())?;
                 self.value(value, got)?;
-                self.a.load(Rax, buffer.word(0)?);
+                let buffer = self.reach(*local)?;
+                self.a.load(Rax, buffer.count()?);
                 // 几丁核对过这时候还没满；这里照类型上写的最多几个再比一遍，写的只会是这个缓冲区自己的那一格。
                 self.a.alui(Alu::Cmp, Rax, max as i32);
                 self.a.jcc(Cc::Ae, self.broken);
-                self.put(buffer, width, max, got)?;
-                self.a.alui_m(Alu::Add, buffer.word(0)?, 1);
+                self.put(buffer, cell, max, got)?;
+                self.a.alui_m(Alu::Add, buffer.count()?, 1);
             }
             // 改缓冲区里的一个成员。下标先算、值后算；下标算出来先放着，值算完再拿它去比。
             Stmt::Put { local, index, value } => {
-                let (buffer, width, max) = self.buffer(*local)?;
-                let (i, got) = (self.temp(1)?, self.temp(width)?);
+                let (cell, max) = self.buffer(*local)?;
+                let (i, got) = (self.temp(1)?, self.temp(cell.value())?);
                 self.scalar(index)?;
                 self.a.store(i.word(0)?, Rax);
                 self.value(value, got)?;
+                let buffer = self.reach(*local)?;
                 self.a.load(Rax, i.word(0)?);
                 // 改的只能是已经放进去的成员：照现在的个数比一遍（负数当成没有符号的数来比是个极大的数，一样过不去），
                 // 又照类型上写的最多几个比一遍——和取成员时一样，后一道是多余的，故意留着。
-                self.a.alu_m(Alu::Cmp, Rax, buffer.word(0)?);
+                self.a.alu_m(Alu::Cmp, Rax, buffer.count()?);
                 self.a.jcc(Cc::Ae, self.broken);
                 self.a.alui(Alu::Cmp, Rax, max as i32);
                 self.a.jcc(Cc::Ae, self.broken);
-                self.put(buffer, width, max, got)?;
+                self.put(buffer, cell, max, got)?;
             }
             Stmt::Expr(e) => {
                 let nothing = self.temp(words(&e.ty)?)?;
@@ -525,15 +607,15 @@ impl Cx<'_> {
                             got
                         }
                     };
-                    let width = words(member)?;
-                    let (i, item) = (self.temp(1)?, self.temp(width)?);
+                    let cell = Cell::of(member)?;
+                    let (i, item) = (self.temp(1)?, self.temp(cell.value())?);
                     self.a.storei(i.word(0)?, 0);
                     let (next, out) = (self.a.label(), self.a.label());
                     let again = self.a.here();
                     self.a.load(Rax, i.word(0)?);
                     self.a.alu_m(Alu::Cmp, Rax, array.word(0)?);
                     self.a.jcc(Cc::Ae, out);
-                    self.member(array, width, *max, item)?;
+                    self.member(array.into(), cell, *max, item)?;
                     self.pat(pat, member, item, self.broken)?;
                     self.round(body, next, out)?;
                     self.a.bind(next);
@@ -586,34 +668,81 @@ impl Cx<'_> {
     ///
     /// 几丁核对过下标不会越界；这里照数组里记的个数再比一遍，又照类型上写的最多几个比一遍——
     /// 后一道是为了不管个数那个字里是什么，读的都是这个数组自己的那一格。
-    fn member(&mut self, array: Slot, width: u64, max: u32, to: Slot) -> R<()> {
-        if array.words != width.checked_mul(u64::from(max)).and_then(|n| n.checked_add(1)).ok_or(TOO_BIG)? {
+    fn member(&mut self, array: Place, cell: Cell, max: u32, to: Slot) -> R<()> {
+        if array.words != cell.all(max)? {
             return odd();
         }
-        self.a.alu_m(Alu::Cmp, Rax, array.word(0)?);
+        self.a.alu_m(Alu::Cmp, Rax, array.count()?);
         self.a.jcc(Cc::Ae, self.broken);
         self.a.alui(Alu::Cmp, Rax, max as i32);
         self.a.jcc(Cc::Ae, self.broken);
-        self.a.imuli(Rax, Rax, (8 * width) as i32);
-        self.a.lea(Rsi, at2(Rbp, Rax, array.off as i32 + 8));
-        self.copy_in(to, width)
+        match cell {
+            Cell::Words(width) => {
+                self.a.imuli(Rax, Rax, (8 * width) as i32);
+                self.a.lea(Rsi, array.member());
+                self.copy_in(to, width)
+            }
+            // 一个字节，高位补零。
+            Cell::Byte => {
+                self.a.loadb(Rax, array.member());
+                self.a.store(to.word(0)?, Rax);
+                Ok(())
+            }
+        }
     }
 
-    /// 缓冲区在帧里的那一格，一个成员几个字，最多放几个。
-    fn buffer(&self, id: LocalId) -> R<(Slot, u64, u32)> {
+    /// 缓冲区的一个成员怎么摆，最多放几个。
+    fn buffer(&self, id: LocalId) -> R<(Cell, u32)> {
         match self.p.buffer(id) {
-            Some((member, max)) => Ok((self.local(id)?, words(member)?, max)),
+            Some((member, max)) => Ok((Cell::of(member)?, max)),
             None => odd(),
         }
     }
 
+    /// 放数组的变量在哪里。借来的缓冲区：把它的地址从帧里读进 Rdx。
+    /// 要在用它的前一刻才叫：算别的值的时候 Rdx 会被用掉，那个地址也只有自己的这一格里有。
+    fn reach(&mut self, id: LocalId) -> R<Place> {
+        let slot = self.local(id)?;
+        if !borrowed(self.p, &self.starts, id) {
+            return Ok(slot.into());
+        }
+        let Some(local) = self.p.locals.get(id as usize) else { return odd() };
+        self.a.load(Rdx, slot.word(0)?);
+        Ok(Place { base: Rdx, off: 0, words: words(&local.ty)? })
+    }
+
+    /// 把缓冲区 `id` 的地址放进 `to`：借给一次调用的就是这个。
+    fn lend(&mut self, id: LocalId, to: Slot) -> R<()> {
+        self.buffer(id)?;
+        let from = self.local(id)?.word(0)?;
+        if borrowed(self.p, &self.starts, id) {
+            self.a.load(Rax, from);
+        } else {
+            self.a.lea(Rax, from);
+        }
+        self.a.store(to.word(0)?, Rax);
+        Ok(())
+    }
+
     /// 把帧里的 `from` 搬进数组的第 Rax 个成员。Rax 在不在范围里，调用的一方比过了。
-    fn put(&mut self, array: Slot, width: u64, max: u32, from: Slot) -> R<()> {
-        if array.words != width.checked_mul(u64::from(max)).and_then(|n| n.checked_add(1)).ok_or(TOO_BIG)? || from.words < width {
+    ///
+    /// 成员是字节的：几丁核对过那个数在 0 到 255 里，这里再比一遍（负数当成没有符号的数来比是个极大的数，一样过不去）。
+    fn put(&mut self, array: Place, cell: Cell, max: u32, from: Slot) -> R<()> {
+        if array.words != cell.all(max)? || from.words < cell.value() {
             return odd();
         }
+        let width = match cell {
+            Cell::Words(width) => width,
+            Cell::Byte => {
+                self.a.load(Rcx, from.word(0)?);
+                self.a.alui(Alu::Cmp, Rcx, 255);
+                self.a.jcc(Cc::A, self.broken);
+                self.a.storeb(array.member(), Rcx);
+                return Ok(());
+            }
+        };
         self.a.imuli(Rax, Rax, (8 * width) as i32);
-        self.a.lea(Rdi, at2(Rbp, Rax, array.off as i32 + 8));
+        self.a.lea(Rdi, array.member());
         if width <= 4 {
             for i in 0..width {
                 self.a.load(Rcx, from.word(i)?);
@@ -743,6 +872,8 @@ impl Cx<'_> {
                 }
                 self.copy(from, to, width)?;
             }
+            // 借出去的缓冲区不是值：地址由调用那里放（[`Cx::lend`]）。
+            ExprKind::Lend(_) => return odd(),
             ExprKind::Call(f, args) => self.call(*f, args, &e.ty, to)?,
             ExprKind::Invoke(k, args) => self.invoke(*k as usize, args, to)?,
             ExprKind::Make(Variant::Of(k), args) => {
@@ -804,22 +935,30 @@ impl Cx<'_> {
                 if items.len() as u64 > u64::from(*max) {
                     return odd();
                 }
-                let item_width = words(member)?;
-                for (i, item) in items.iter().enumerate() {
-                    self.value(item, to.part(1 + i as u64 * item_width, item_width)?)?;
+                match Cell::of(member)? {
+                    Cell::Words(width) => {
+                        for (i, item) in items.iter().enumerate() {
+                            self.value(item, to.part(1 + i as u64 * width, width)?)?;
+                        }
+                    }
+                    // 成员是字节的只有缓冲区，缓冲区开始总是空的。
+                    Cell::Byte if items.is_empty() => {}
+                    Cell::Byte => return odd(),
                 }
                 self.a.storei(to.word(0)?, items.len() as i32);
             }
             ExprKind::Index(id, index) => {
-                let from = self.local(*id)?;
-                match self.p.locals.get(*id as usize).map(|l| &l.ty) {
+                let p = self.p;
+                match p.locals.get(*id as usize).map(|l| &l.ty) {
                     Some(Ty::Array(member, max)) => {
                         self.scalar(index)?;
-                        self.member(from, words(member)?, *max, to)?;
+                        let from = self.reach(*id)?;
+                        self.member(from, Cell::of(member)?, *max, to)?;
                     }
                     // 文字的第几个字节。几丁核对过不会越界；这里照这段文字现在有多少字节再比一遍
                     // （下标是负数的话，当成没有符号的数来比就是个极大的数，一样过不去）。
                     Some(Ty::Str) => {
+                        let from = self.local(*id)?;
                         if from.words != 2 {
                             return odd();
                         }
@@ -1083,8 +1222,8 @@ impl Cx<'_> {
             Func::ArrayLen => match args {
                 // 问数组有几个成员，不用把它抄一份。
                 [Expr { kind: ExprKind::Local(id), ty: Ty::Array(..), .. }] => {
-                    let array = self.local(*id)?;
-                    self.a.load(Rax, array.word(0)?);
+                    let array = self.reach(*id)?;
+                    self.a.load(Rax, array.count()?);
                 }
                 [other] if matches!(other.ty, Ty::Array(..)) => {
                     let got = self.temp(words(&other.ty)?)?;
@@ -1279,10 +1418,21 @@ impl Cx<'_> {
         let mark = self.top;
         // 参数先各算进借来的一格，都算完了再放进函数的变量里：算后一个参数的时候可能又调用了这个函数。
         let mut given = Vec::with_capacity(args.len());
+        // 借出去的、又是这一段代码自己的缓冲区：（地址放在哪一格，缓冲区在帧里的哪一格）。
+        let mut own = Vec::new();
         for (id, arg) in (start..).zip(args) {
             let param = self.local(id)?;
             let got = self.temp(param.words)?;
-            self.value(arg, got)?;
+            match arg.kind {
+                ExprKind::Lend(from) if self.p.buffer(id).is_some() && self.p.buffer(id) == self.p.buffer(from) => {
+                    self.lend(from, got)?;
+                    if !borrowed(self.p, &self.starts, from) {
+                        own.push((got, self.local(from)?));
+                    }
+                }
+                _ if self.p.buffer(id).is_some() => return odd(),
+                _ => self.value(arg, got)?,
+            }
             given.push((got, param));
         }
         if let Some(recur) = &f.recur {
@@ -1304,7 +1454,7 @@ impl Cx<'_> {
             self.a.alui(Alu::Cmp, Rax, lo);
             self.a.jcc(Cc::L, self.broken);
             if again {
-                return self.again(k, start, f, unit, given, mark, to);
+                return self.again(k, start, f, unit, given, own, mark, to);
             }
             // 从外面进来：次数给足。
             self.a.storei(left.word(0)?, calls);
@@ -1326,8 +1476,11 @@ impl Cx<'_> {
     /// 帧里这个函数的东西只有一份，里面那一层会把它们都用掉。所以先把这一层回来以后还要用的压到栈上：
     /// 它的变量、到 `mark` 为止算到一半的值（再往上的此刻都是空的）、它交出值的那一格（这一层可能已经往里写了一半）。
     /// 里面那一层交出来的值先挪到一格借来的地方，东西都放回去了，再搬到要它的地方——那个地方多半就在刚放回去的东西里面。
+    ///
+    /// 借给里面那一层的要是这一层自己的缓冲区（`lent`）：帧里那一格里面那一层也要用，所以借出去的是压在栈上的那一份，
+    /// 里面那一层往那里加；回来放回帧里的，就是加过以后的样子。
     #[allow(clippy::too_many_arguments)]
-    fn again(&mut self, k: usize, start: LocalId, f: &Function, unit: Unit, given: Vec<(Slot, Slot)>, mark: u64, to: Slot) -> R<()> {
+    fn again(&mut self, k: usize, start: LocalId, f: &Function, unit: Unit, given: Vec<(Slot, Slot)>, lent: Vec<(Slot, Slot)>, mark: u64, to: Slot) -> R<()> {
         let got = self.temp(unit.ret.words)?;
         // 这个函数的变量在帧里是挨着的。
         let own = match f.locals {
@@ -1347,6 +1500,14 @@ impl Cx<'_> {
         }
         for (off, words) in regions {
             self.save(off, words)?;
+        }
+        for (address, buffer) in lent {
+            // 变量那一段是最先压的，在最高处：它的上面（更低的地方）压着另外两段。
+            let skip = u64::from(buffer.off).checked_sub(own.0).filter(|skip| skip + 8 * buffer.words <= 8 * own.1).ok_or(ODD)?;
+            let above = 8 * (total - own.1);
+            self.a.mov(Rsi, Rsp);
+            self.a.lea(Rax, at(Rsi, i32::try_from(above + skip).map_err(|_| TOO_BIG)?));
+            self.a.store(address.word(0)?, Rax);
         }
         for (got, param) in given {
             self.copy(got, param, param.words)?;

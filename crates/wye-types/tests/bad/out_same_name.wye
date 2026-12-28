@@ -1,0 +1,4 @@
+// 期望 2:27 参数 `line` 写了两次
+probe t(line: Str max 64, line: &mut [Int; max 4]) -> Int budget steps 1000, bytes 64 total {
+    line.len()
+}

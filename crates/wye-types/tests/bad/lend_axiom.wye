@@ -1,0 +1,7 @@
+// 期望 2:19 公理收不了缓冲区
+axiom fn sort(xs: &mut [Int; max 4]) -> Int budget steps 100;
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 32 total {
+    let mut xs: [Int; max 4] = [];
+    xs.push(line.len());
+    sort(&mut xs)
+}

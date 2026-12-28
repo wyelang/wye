@@ -1,0 +1,6 @@
+// 期望 5:25 缓冲区只能借给自己写的函数
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 32 total {
+    let mut xs: [Int; max 4] = [];
+    xs.push(1);
+    if line.starts_with(&mut xs) { xs[0] } else { 0 }
+}

@@ -1,4 +1,4 @@
-//! 嵌套到上限的程序，35 种写法。前端和几丁、解释器的栈测试共用。
+//! 嵌套到上限的程序，36 种写法。前端和几丁、解释器的栈测试共用。
 
 const PASS: &str = "Finding::pass()";
 
@@ -23,6 +23,12 @@ pub fn shape(name: &str, n: usize) -> String {
             let ensures = |k: usize| if name == "contract" && k + 1 == n { " ensures result >= -1 && result <= 1" } else { "" };
             let funcs: String = (0..n).map(|k| format!(" fn f{k}() -> Int{} {{ {open}{}{close} }}", ensures(k), if k == 0 { "1".to_string() } else { format!("f{}()", k - 1) })).collect();
             return format!("check t() -> Finding budget steps 100_000 total {{ if f{}() > 0 {{ }} {PASS} }}{funcs}", n - 1);
+        }
+        // 又是同一串函数，每个都把缓冲区接着借给下一个，最里面那个往里加：执行的一方要顺着“借的是谁的”一路找回去。
+        "lend" => {
+            let (open, close) = ("(match !(1 > 0) { _ => { if false { 9 } else { 0 + (".repeat(INSIDE), ") } } })".repeat(INSIDE));
+            let funcs: String = (0..n).map(|k| format!(" fn f{k}(xs: &mut [Int; max 4]) -> Int {{ {open}{}{close} }}", if k == 0 { "{ if xs.len() < 4 { xs.push(1); } xs.len() }".to_string() } else { format!("f{}(&mut xs)", k - 1) })).collect();
+            return format!("probe t(line: Str max 1) -> Int budget steps 100_000, bytes 2K total {{ let mut xs: [Int; max 4] = []; if line.is_empty() {{ }} if f{}(&mut xs) == xs.len() {{ xs.len() }} else {{ 0 }} }}{funcs}", n - 1);
         }
         // 同一串函数写成泛型的，每往下一层类型多包一层：类型检查要照着越来越深的类型一份份出下去，
         // 出来的还是 n 个一个调用一个的普通函数。
@@ -129,7 +135,7 @@ pub fn shape(name: &str, n: usize) -> String {
     format!("check t() -> Finding {grants}budget steps 100_000{bytes} total {{ {body} }}{types}")
 }
 
-pub const SHAPES: [&str; 35] = ["recur", "buffer", "own", "defs", "owngap", "fix", "receipt", "counter", "byte", "index", "array", "rel", "fn", "generic", "contract", "lets", "paren", "block", "not", "chain", "sum", "type", "some", "gap", "tuple", "if", "ifelse", "match", "for", "letelse", "mixed", "call", "lines", "cond", "narrow"];
+pub const SHAPES: [&str; 36] = ["lend", "recur", "buffer", "own", "defs", "owngap", "fix", "receipt", "counter", "byte", "index", "array", "rel", "fn", "generic", "contract", "lets", "paren", "block", "not", "chain", "sum", "type", "some", "gap", "tuple", "if", "ifelse", "match", "for", "letelse", "mixed", "call", "lines", "cond", "narrow"];
 
 /// 这种形状最深能写到几层（再深就被“太深了”拒掉）。
 pub fn deepest(name: &str) -> usize {
@@ -149,7 +155,7 @@ pub fn deepest(name: &str) -> usize {
         return deepest;
     }
     // 这一种是被“展开以后套得太深”拦住的：最多能写几个函数。
-    if name == "fn" || name == "contract" || name == "generic" {
+    if name == "fn" || name == "contract" || name == "generic" || name == "lend" {
         let why = |n: usize| wye_types::check_source(&shape(name, n)).err().map(|d| d.msg).filter(|m| m.contains("太深"));
         let deepest = (1..30).rev().find(|&n| why(n).is_none()).unwrap();
         assert!(why(deepest + 1).is_some_and(|m| m.contains("展开以后套得太深")) && deepest >= 4, "{name}: {deepest}");

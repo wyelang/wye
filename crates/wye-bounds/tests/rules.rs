@@ -1783,3 +1783,147 @@ fn arrays_in_a_function_that_calls_itself_count_once_per_level() {
     assert_eq!(bytes(64, 64), 65 * 32);
     assert_eq!(bytes(1, 1), 2 * 32);
 }
+
+/// 把缓冲区借给函数（S26）。价钱：`&mut xs` 是一个节点，1 步；别的和普通的调用一样。
+///
+/// 收缓冲区的函数单独核对一次：进来的时候只知道里面有 0 到最多几个。调用回来，调用的一方只知道它没有变短——
+/// “至少有几个”那一类的关系接着算数，“最多有几个”的作废。
+#[test]
+fn a_lent_buffer_comes_back_no_shorter() {
+    let probe = |fns: &str, body: &str| {
+        // 参数一定要用到；用不着它的那几条不比步数。
+        let used = if body.contains("line") { "" } else { "let _ = line;" };
+        let text = format!("{fns} probe t(line: Str max 64) -> Int {{ {used} {body} }}");
+        let mut core = wye_types::check_source(&text).unwrap_or_else(|d| panic!("{text}\n前两层就没过：{}", d.msg));
+        wye_perms::check(&core).unwrap_or_else(|d| panic!("{text}\n权限没过：{}", d.msg));
+        wye_bounds::prove(&mut core)?;
+        Ok::<_, Diag>((measure(&core)?, core))
+    };
+    const XS: &str = "let mut xs: [Int; max 4] = [];";
+    const ADD: &str = "fn add(xs: &mut [Int; max 4], n: Int) -> Bool { if xs.len() >= 4 { return false; } xs.push(n); true }";
+    const FULL: &str = "往缓冲区 `xs` 里加的时候，看不出它还没满：它最多放 4 个";
+    const BEYOND: &str = "下标可能超出缓冲区 `xs` 现在的长度：取的只能是已经放进去的成员";
+    let ok = |body: &str| probe(ADD, body).unwrap_or_else(|d| panic!("{body}\n{}", d.msg)).0;
+    let no = |body: &str| match probe(ADD, body) {
+        Ok((m, _)) => panic!("{body}\n应该被拒，却算出了 {} 步", m.steps),
+        Err(d) => d.msg,
+    };
+
+    // 函数体走一遍：头一句 语句 1、if 1、比较 1、问长度 2、4 是 1、那一支 语句 1、return 1、false 1，9 步；push(n) 2 步；true 1 步。12 步。
+    // 探针：声明 3；if 1、&& 1；头一次调用 1、&mut xs 1、line.len() 2、函数体 12；第二次 1、1、1、12；贵的那一支 2。
+    // 内存只算主人那里的一份：4 × 8。
+    assert_eq!(ok(&format!("{XS} if add(&mut xs, line.len()) && add(&mut xs, 7) {{ xs.len() }} else {{ 0 }}")), Measured { steps: 3 + 2 + 16 + 15 + 2, bytes: 32 });
+
+    // 借出去以前知道“至少有一个”，回来还是。以前记下的长度，回来以后不会比现在的大。
+    ok(&format!("{XS} xs.push(1); if add(&mut xs, 2) {{ xs[0] }} else {{ 0 }}"));
+    ok(&format!("{XS} xs.push(1); xs.push(2); let n = xs.len(); let _ = add(&mut xs, 2); if n > 0 {{ xs[n - 1] = 7; }} 0"));
+    // 刚好有几个就说不准了：加了一个还是没加，不知道。
+    assert_eq!(no(&format!("{XS} if add(&mut xs, 2) {{ xs[0] }} else {{ 0 }}")), BEYOND);
+    // 借出去以前知道“还没满”，回来就不知道了；再问一遍才行。
+    assert_eq!(no(&format!("{XS} let _ = add(&mut xs, 1); xs.push(2); 0")), FULL);
+    assert_eq!(no(&format!("{XS} if xs.len() < 3 {{ let _ = add(&mut xs, 1); xs.push(2); }} 0")), FULL);
+    ok(&format!("{XS} let _ = add(&mut xs, 1); if xs.len() < 4 {{ xs.push(2); }} 0"));
+    // 条件里借出去的也一样：`&&` 左边说的，右边调用完就作废。
+    assert_eq!(no(&format!("{XS} if xs.len() < 4 && add(&mut xs, 1) {{ xs.push(2); }} 0")), FULL);
+    // 只在一支里借出去，出了分岔照样作废。排在它后面的那几支里也作废（和给变量赋值一样，从严）；排在前面的不受影响。
+    assert_eq!(no(&format!("{XS} if line.is_empty() {{ let _ = add(&mut xs, 1); }} xs.push(2); 0")), FULL);
+    assert_eq!(no(&format!("{XS} if line.is_empty() {{ let _ = add(&mut xs, 1); }} else {{ xs.push(2); }} 0")), FULL);
+    ok(&format!("{XS} if line.is_empty() {{ xs.push(2); }} else {{ let _ = add(&mut xs, 1); }} 0"));
+    // 在别的式子里面借出去：加进去的那个值里、下标里、match 的条件里。
+    assert_eq!(no(&format!("{XS} xs.push(1); xs.push(2); xs.push(3); xs.push(if add(&mut xs, 1) {{ 1 }} else {{ 2 }}); 0")), FULL);
+    ok(&format!("{XS} xs.push(1); xs[if add(&mut xs, 1) {{ 0 }} else {{ 0 }}]").replace("xs[if add(&mut xs, 1) { 0 } else { 0 }]", "let k = if add(&mut xs, 1) { 0 } else { 0 }; xs[0] = k; 0"));
+    assert_eq!(no(&format!("{XS} match line.len() {{ n if n > 3 && add(&mut xs, n) => {{ return 1; }} _ => {{ xs.push(2); }} }} 0")), FULL);
+
+    // 循环：借出去的那一句，一圈让长度多 0 到 4 个。“至少有一个”带得过循环，“最多有几个”带不过去。
+    ok(&format!("{XS} xs.push(1); for i in 0..9 {{ let _ = add(&mut xs, i); xs[0] = i; }} xs[0]"));
+    assert_eq!(no(&format!("{XS} for i in 0..3 {{ let _ = add(&mut xs, i); xs.push(i); }} 0")), FULL);
+    ok(&format!("{XS} for i in 0..3 {{ xs.push(i); }} let _ = add(&mut xs, 1); 0"));
+    assert_eq!(no(&format!("{XS} for i in 0..3 {{ xs.push(i); if i > 1 {{ let _ = add(&mut xs, i); }} }} 0")), FULL);
+
+    // 函数那一侧：进来的时候什么都不知道，加之前、取之前都要先看。
+    let alone = |body: &str| probe(&format!("fn f(xs: &mut [Int; max 4]) -> Int {{ {body} }}"), &format!("{XS} f(&mut xs)")).map(|_| ()).map_err(|d| d.msg);
+    assert_eq!(alone("xs.push(1); 0"), Err(FULL.into()));
+    assert_eq!(alone("xs[0]"), Err(BEYOND.into()));
+    assert_eq!(alone("if xs.len() > 0 { xs[0] = 3; } if xs.len() < 4 { xs.push(1); } xs.len()"), Ok(()));
+    // 再借给别的函数，也是只会变长。
+    let relay = format!("{ADD} fn relay(xs: &mut [Int; max 4], n: Int) -> Int {{ if xs.len() < 1 {{ return 0; }} let _ = add(&mut xs, n); xs[0] }}");
+    probe(&relay, &format!("{XS} xs.push(1); relay(&mut xs, 2)")).unwrap();
+
+    // 结果和参数的关系，说的是调用**以前**的长度：回来以后长度也许变了，不能当成说现在的。
+    let echo = "fn echo(xs: &mut [Int; max 4], k: Int) -> Int requires k >= 0 && k <= 4 ensures result >= k && result <= k { if xs.len() < 4 { xs.push(k); } k }";
+    let d = probe(echo, &format!("{XS} let n = echo(&mut xs, xs.len()); if n < 4 {{ xs.push(1); }} 0")).unwrap_err();
+    assert_eq!(d.msg, FULL);
+    // 先记在变量里的，关系照旧：n 就是 k，k 不比现在的长度大。
+    probe(echo, &format!("{XS} xs.push(5); let k = xs.len(); let n = echo(&mut xs, k); if n > 0 {{ xs[n - 1] }} else {{ 0 }}")).unwrap();
+    // 对参数的要求是在函数跑之前看的：这时候的长度就是给的那个。
+    let set = "fn set(xs: &mut [Int; max 4], i: Int, n: Int) -> Bool requires i >= 0 && i < n { if i < xs.len() { xs[i] = n; } true }";
+    probe(set, &format!("{XS} xs.push(5); if set(&mut xs, 0, xs.len()) {{ 1 }} else {{ 0 }}")).unwrap();
+    // 算后面的参数时缓冲区又变过的不行：前面那个长度是变长以前算的，拿现在的长度说它不作数。
+    let nested = "fn one(xs: &mut [Int; max 4]) -> Int { if xs.len() < 4 { xs.push(1); } 4 } fn under(a: Int, b: Int, c: Int) -> Int requires a < b { if a > 0 || b > 0 { c } else { 0 } }";
+    probe(nested, &format!("{XS} xs.push(5); let c = one(&mut xs); under(0, xs.len(), c)")).unwrap();
+    let d = probe(nested, &format!("{XS} xs.push(5); under(0, xs.len(), one(&mut xs))")).unwrap_err();
+    assert!(d.msg.contains("under"), "{}", d.msg);
+
+    // 缓冲区里放着的文字是别处放进去的：函数里照整个程序最长的那一段算，不照函数自己看得见的。
+    // `s == "x"` 扫两段文字：最长 max 字节、和 1 字节。max 多 6,400 字节，正好多 100 步。
+    let first = |max: u32| {
+        let text = format!("fn first(xs: &mut [Str; max 2]) -> Int {{ if xs.len() < 1 {{ return 0; }} let s = xs[0]; if s == \"x\" {{ 1 }} else {{ 0 }} }} probe t(line: Str max {max}) -> Int {{ let mut xs: [Str; max 2] = []; xs.push(line); first(&mut xs) }}");
+        let mut core = wye_types::check_source(&text).unwrap();
+        wye_bounds::prove(&mut core).unwrap();
+        measure(&core).unwrap().steps
+    };
+    assert_eq!(first(6_464) - first(64), 100);
+
+    // 调用自己的函数借着同一个缓冲区一层层走进去：内存还是一份。
+    let deep = "fn deep(xs: &mut [Int; max 4], depth: Int) -> Int requires depth >= 0 && depth <= 8 decreases depth calls 16 else 0 { if depth <= 0 { return 1; } if xs.len() < 4 { xs.push(depth); } deep(&mut xs, depth - 1) }";
+    let (measured, _) = probe(deep, &format!("{XS} deep(&mut xs, 8)")).unwrap();
+    // 函数体：头一句 语句 1、if 1、比较 3、那一支 3，8 步；第二句 语句 1、if 1、比较 1、长度 2、4 是 1、push 2，8 步；
+    // 调用自己：调用 1、&mut xs 1、depth - 1 是 3、次数用完时的 0 是 1，6 步。22 步，16 遍。探针：补上的 `let _ = line;` 3、声明 3、调用 1、&mut 1、8 是 1。
+    assert_eq!(measured, Measured { steps: 9 + 16 * 22, bytes: 32 });
+}
+
+/// 往外面给的缓冲区里写（S26）：进来总是空的，不算步数，内存照放满记；成员是 Byte 的，一个记一个字节，
+/// 放进去的数看范围，取出来的数知道在 0 到 255 里。步数是对着价目表手算的。
+#[test]
+fn what_a_probe_hands_out_starts_empty_and_bytes_stay_bytes() {
+    let probe = |outs: &str, body: &str| {
+        let text = format!("probe t(line: Str max 300, {outs}) -> Int {{ {body} }}");
+        let mut core = wye_types::check_source(&text).unwrap_or_else(|d| panic!("{text}\n前两层就没过：{}", d.msg));
+        wye_perms::check(&core).unwrap_or_else(|d| panic!("{text}\n权限没过：{}", d.msg));
+        wye_bounds::prove(&mut core)?;
+        measure(&core)
+    };
+    const OUT: &str = "out: &mut [Byte; max 4]";
+    let ok = |body: &str| probe(OUT, body).unwrap_or_else(|d| panic!("{body}\n{}", d.msg));
+    let no = |body: &str| probe(OUT, body).map(|m| panic!("{body}\n应该被拒，却算出了 {} 步", m.steps)).unwrap_err().msg;
+
+    // push(7) 2 步；let b = out[0]：语句 1、取 1、下标 1、模式 1；b + line.len()：加 1、变量 1、问长度 2。
+    assert_eq!(ok("out.push(7); let b = out[0]; b + line.len()"), Measured { steps: 2 + 4 + 4, bytes: 4 });
+    // 一百万个字节就是 1 MB；整数一个 8 个字节；几个一起加起来，自己声明的也加上（声明 3 步）。
+    assert_eq!(probe("out: &mut [Byte; max 1M]", "out.push(7); line.len()"), Ok(Measured { steps: 2 + 2, bytes: 1 << 20 }));
+    assert_eq!(probe("a: &mut [Byte; max 3], b: &mut [Int; max 2]", "let mut c: [Byte; max 9] = []; a.push(1); b.push(300); c.push(2); c.len() + line.len()"), Ok(Measured { steps: 3 + 2 + 2 + 2 + 5, bytes: 3 + 16 + 9 }));
+
+    // 进来是空的：不看就加得下 4 个，第 5 个不行；没有加过的时候，不看就取不行。
+    ok("out.push(1); out.push(2); out.push(3); out.push(4); line.len()");
+    assert_eq!(no("out.push(1); out.push(2); out.push(3); out.push(4); out.push(5); line.len()"), "往缓冲区 `out` 里加的时候，看不出它还没满：它最多放 4 个");
+    assert_eq!(no("out[0] + line.len()"), "下标可能超出缓冲区 `out` 现在的长度：取的只能是已经放进去的成员");
+
+    // 取出来的在 0 到 255 里：乘大数不会溢出；拿来当 256 个成员的下标，还差一头（长度）要看。
+    ok("out.push(7); let b = out[0]; if b * 36170086419038336 > 0 { 1 } else { line.len() }");
+    assert_eq!(no("out.push(7); let b = out[0]; if b * 36170086419038337 > 0 { 1 } else { line.len() }"), "这里可能算出超出 Int 范围的数");
+    // 放进去的数只看范围：文字的一个字节、余数、按位与，都看得出来。长度可能到 300，看不出来，挡一下就行。
+    ok("if line.len() > 0 { out.push(line[0]); } 0");
+    ok("let n = line.len(); out.push(b'0' + n % 10); out.push(n & 255); out[0] = n & 0x7f; 0");
+    let said = no("out.push(line.len()); 0");
+    assert_eq!(said, "缓冲区 `out` 的成员是 Byte，放进去的数要在 0 到 255 里：这里可能是 0 到 300");
+    ok("let n = line.len(); if n < 256 { out.push(n); } 0");
+    assert_eq!(no("out.push(1); out[0] = 0 - 1; line.len()"), "缓冲区 `out` 的成员是 Byte，放进去的数要在 0 到 255 里：这里可能是 -1 到 -1");
+    // 借给函数：回来以后只知道没有变短，取出来的照旧是一个字节。
+    let lent = |body: &str| {
+        let text = format!("fn add(to: &mut [Byte; max 4], b: Int) -> Bool requires b >= 0 && b <= 255 {{ if to.len() >= 4 {{ return false; }} to.push(b); true }} probe t(line: Str max 300, {OUT}) -> Int {{ {body} }}");
+        let mut core = wye_types::check_source(&text).unwrap_or_else(|d| panic!("{text}\n{}", d.msg));
+        wye_bounds::prove(&mut core).and_then(|()| measure(&core)).map(|_| ()).map_err(|d| d.msg)
+    };
+    assert_eq!(lent("out.push(1); if add(&mut out, 200) { out[0] * 36170086419038336 } else { line.len() }"), Ok(()));
+    assert!(lent("if add(&mut out, line.len()) { 1 } else { 0 }").unwrap_err().contains("`add`"));
+}

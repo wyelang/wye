@@ -1,0 +1,6 @@
+// 期望 4:14 缓冲区 `out` 不能直接遍历
+probe t(line: Str max 64, out: &mut [Int; max 4]) -> Int budget steps 1000, bytes 64 total {
+    out.push(line.len());
+    for x in out { if x > 3 { return x; } }
+    0
+}

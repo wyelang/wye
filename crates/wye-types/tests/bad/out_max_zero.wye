@@ -1,0 +1,4 @@
+// 期望 2:48 要写 1 到 1048576 之间的数
+probe t(line: Str max 64, out: &mut [Byte; max 0]) -> Int budget steps 1000, bytes 64 total {
+    out.len()
+}

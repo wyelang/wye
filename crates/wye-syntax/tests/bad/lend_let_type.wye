@@ -1,0 +1,5 @@
+// 期望 3:13 这里应该是一个类型，却是 `&`
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 32 total {
+    let xs: &mut [Int; max 4] = [];
+    line.len()
+}

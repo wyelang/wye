@@ -1,0 +1,4 @@
+// 期望 2:38 缓冲区里放不了 Finding
+probe t(line: Str max 64, out: &mut [Finding; max 4]) -> Int budget steps 1000, bytes 64 total {
+    out.len()
+}

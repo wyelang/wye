@@ -1,0 +1,7 @@
+// 期望 2:13 泛型函数收不了缓冲区
+fn f<T>(xs: &mut [T; max 4], n: T) -> Int { xs.len() }
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 32 total {
+    let mut xs: [Int; max 4] = [];
+    xs.push(line.len());
+    f(&mut xs, 1)
+}

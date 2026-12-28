@@ -1,0 +1,5 @@
+// 期望 2:33 收的文字要写在缓冲区前面
+probe t(out: &mut [Int; max 4], line: Str max 64) -> Int budget steps 1000, bytes 64 total {
+    if out.len() < 4 { out.push(line.len()); }
+    out.len()
+}

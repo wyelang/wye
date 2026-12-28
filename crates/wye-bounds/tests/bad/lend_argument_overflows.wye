@@ -1,0 +1,9 @@
+// 期望 3:31 这里可能算出超出 Int 范围的数
+fn f(xs: &mut [Int; max 4], n: Int) -> Int {
+    if xs.len() < 4 { xs.push(n + 1); }
+    0
+}
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 32 total {
+    let mut xs: [Int; max 4] = [];
+    f(&mut xs, line.len())
+}

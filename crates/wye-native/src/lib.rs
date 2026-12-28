@@ -57,6 +57,19 @@ pub struct Called {
     pub sites: Vec<usize>,
 }
 
+/// 外面给的、探针往里写的一个缓冲区。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Out {
+    /// 程序里它叫什么。
+    pub name: String,
+    /// 成员是什么。`Byte` 是一个字节，别的都是整数个字。
+    pub item: Ty,
+    /// 最多几个。
+    pub max: u32,
+    /// 一共要占几个 8 字节：一个是个数，后面是成员。
+    pub words: u64,
+}
+
 /// 一个探针的机器码。
 ///
 /// 入口就是 `code` 的第一个字节，照 System V 的调用约定（Linux、macOS、BSD 上 C 的那一种）：
@@ -67,6 +80,16 @@ pub struct Called {
 ///
 /// `texts` 是探针的各段文字，和参数一样多；`out` 指着放结果的地方，至少 `out_words` 个 8 字节。
 /// 交回来的是 [`OK`]（结果写在 `out` 里）、[`TOO_LONG`]（有一段文字比契约里写的长）、[`BROKEN`]（没有结果）。
+///
+/// 往外面给的缓冲区里写的探针（[`Native::outs`] 不是空的）多收一个参数：
+///
+/// ```c
+/// uint64_t probe(texts, out, void *const *buffers);
+/// ```
+///
+/// `buffers` 指着各个缓冲区的地址，和参数一样的先后；每个缓冲区从 8 的倍数开始，至少 [`Out::words`] 个 8 字节，
+/// 互相不能重叠，也不能和 `out`、`texts` 重叠。头一个字是现在有几个成员，探针一进来先把它清成零；后面是成员，一个挨一个——
+/// 成员是 `Byte` 的就是一个挨一个的字节。探针没有结果的那一次，里面的东西不作数。
 ///
 /// 结果怎么摆（一个“字”是 8 个字节）：`Int`、`Bool` 一个字；`Str` 两个字，地址和字节数——
 /// 地址指着给进来的文字里的一截，或者机器码后面写在程序里的文字；
@@ -84,6 +107,8 @@ pub struct Native {
     pub code: Vec<u8>,
     /// 每段文字最长多少字节。
     pub params: Vec<u64>,
+    /// 外面给的、它往里写的缓冲区。多数探针没有。
+    pub outs: Vec<Out>,
     /// 交出来的是什么。
     pub ret: Ty,
     pub out_words: u64,
@@ -119,7 +144,12 @@ pub fn compile_typed(program: &Program) -> Result<Native, String> {
         let sites = made.outside.iter().filter(|(_, func)| *func == k).map(|(at, _)| *at).collect();
         outside.push(Called { name: axiom.name.clone(), params, out_words: words(&axiom.ret)?, ret: axiom.ret.clone(), arg_words, sites });
     }
-    Ok(Native { name: program.name.clone(), code: made.code, params: program.params.clone(), ret: program.ret.clone(), out_words: made.out_words, frame: made.frame, stack: made.stack, outside })
+    let mut outs = Vec::new();
+    for id in program.out_ids() {
+        let (Some(local), Some((item, max))) = (program.locals.get(id as usize), program.buffer(id)) else { return Err("外面给的缓冲区不在变量表里".into()) };
+        outs.push(Out { name: local.name.clone(), item: item.clone(), max, words: words(&local.ty)? });
+    }
+    Ok(Native { name: program.name.clone(), code: made.code, params: program.params.clone(), outs, ret: program.ret.clone(), out_words: made.out_words, frame: made.frame, stack: made.stack, outside })
 }
 
 fn lay(ty: &Ty, at: &mut u64, what: &str, out: &mut String) -> Result<(), String> {
@@ -183,6 +213,20 @@ pub fn layout(ty: &Ty) -> Result<String, String> {
     let mut out = String::new();
     lay(ty, &mut 0, "结果", &mut out)?;
     Ok(out)
+}
+
+/// 外面给的一个缓冲区怎么摆。
+pub fn layout_out(out: &Out) -> Result<String, String> {
+    let mut text = "  第 0 个字：现在有几个成员（探针一进来清成零）\n".to_string();
+    if out.item == Ty::Byte {
+        text += &format!("  从第 1 个字起：最多 {} 个字节，一个挨一个\n", out.max);
+        return Ok(text);
+    }
+    text += &format!("  从第 1 个字起：最多 {} 个成员，每个 {} 个字：\n", out.max, words(&out.item)?);
+    let mut member = String::new();
+    lay(&out.item, &mut 0, "成员", &mut member)?;
+    text += &member.lines().map(|l| format!("  {l}\n")).collect::<String>();
+    Ok(text)
 }
 
 /// 给外面的函数的那一块（`args`）怎么摆：各个参数一个挨一个。

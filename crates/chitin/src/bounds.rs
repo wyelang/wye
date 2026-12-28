@@ -85,7 +85,7 @@ fn worst(p: &Program) -> R<(u128, u128)> {
         _ => {}
     });
     let notes = Notes::read(p)?;
-    let once = once(p, &notes)?;
+    let once = once(p, &notes, longest)?;
     // 可变整数的范围：先什么都不假设，预跑三遍，一遍比一遍窄。每一遍的结论单独都成立。
     let mut spans = vec![Span::ANY; p.locals.len()];
     for _ in 0..3 {
@@ -120,7 +120,8 @@ struct Once {
 }
 
 /// 带契约的函数各自单独走一遍，排在前面的先走（后面的会调用它们）。不带契约的那几项是 `None`。
-fn once(p: &Program, notes: &Notes) -> R<Vec<Option<Once>>> {
+/// `anywhere` 是整个程序里最长的一段文字。
+fn once(p: &Program, notes: &Notes, anywhere: u64) -> R<Vec<Option<Once>>> {
     let mut done: Vec<Option<Once>> = Vec::new();
     // 每个函数里，连同它调用下去的，写着的最长的一段文字。
     let mut written: Vec<u64> = Vec::new();
@@ -157,7 +158,10 @@ fn once(p: &Program, notes: &Notes) -> R<Vec<Option<Once>>> {
         }
         // 函数里的文字只能来自参数和写在函数里的字面量，而且只能切短：不会比这更长。
         // （函数碰不了系统，读不进别的文字：第二层在这之前核对过。）
-        let longest = c.needs.iter().fold(most, |m, need| if let Need::Max(max) = need { m.max(*max) } else { m });
+        // 借来的缓冲区是个例外：里面放着的文字是别处放进去的，程序里哪一段都有可能。
+        let start = p.starts().and_then(|s| s.get(k).copied()).unwrap_or(0);
+        let borrows = (start..start.saturating_add(f.params)).any(|id| p.buffer(id).is_some_and(|(item, _)| item.has_text()));
+        let longest = c.needs.iter().fold(if borrows { most.max(anywhere) } else { most }, |m, need| if let Need::Max(max) = need { m.max(*max) } else { m });
         let mut spans = vec![Span::ANY; p.locals.len()];
         for _ in 0..3 {
             let mut run = Run::new(p, longest, spans, false, &done, notes);
@@ -631,6 +635,30 @@ impl<'a> Run<'a> {
         self.mentions[id as usize] = places;
     }
 
+    /// 参数 `e` 要是一个借出去的缓冲区：调用回来，它只会变长，变长了多少不知道（函数能往里加、能改成员，不能往外拿；
+    /// 函数自己再借给别人也一样）。所以“个数至少有多少”那一类的——个数前面的系数是负的——关系和不变式接着算数；
+    /// 系数是正的，说的是“个数最多有多少”，从这里起不算数了。外面各层循环记一笔：这一句让它多了 0 到最多几个。
+    fn lent(&mut self, e: &Expr) {
+        let ExprKind::Lend(id) = e.kind else { return };
+        let Some((_, max)) = self.program.buffer(id) else { return };
+        let mut times: u128 = 1;
+        for ring in self.loops[self.loops_frame..].iter_mut().rev() {
+            ring.moved.entry(id).or_default().more(Some((0, i128::from(max))), i128::try_from(times).unwrap_or(i128::MAX));
+            times = times.saturating_mul(ring.rounds);
+        }
+        for (held, at) in self.mentions.get(id as usize).cloned().unwrap_or_default() {
+            // 那个位置上现在也许已经是别的关系了：看它现在的系数。
+            let up = |form: &Form| form.parts.get(&id).is_some_and(|c| *c > 0);
+            if held {
+                if self.held.get(at).is_some_and(|h| up(&h.form)) {
+                    self.turn(at, true);
+                }
+            } else if let Some(fact) = self.known.get_mut(at) {
+                fact.dead |= up(&fact.form);
+            }
+        }
+    }
+
     /// 说不清走没走的一段代码里（条件里有赋值的 `match` 的一支）跟着缓冲区挪过的关系：摆回原样，并且作废。
     /// `from` 是进去之前 `shifts` 记到第几笔。
     fn scrap(&mut self, from: usize) {
@@ -814,15 +842,20 @@ impl<'a> Run<'a> {
         }
     }
 
+    /// 缓冲区 `id` 现在是空的：刚声明的，或者外面给的、刚进来的。个数不超过 0，也不小于 0。
+    /// 两条的先后和前端记的一样——理由里说的是“第几条关系”。
+    fn empty(&mut self, id: LocalId) {
+        self.note(Some(Form::variable(id)));
+        self.note(Form::variable(id).scaled(-1));
+    }
+
     /// `let x = 式子`：x 等于这个式子。式子是对带契约的函数的调用时，记的是契约里对结果的那几条保证。
     /// 可变的变量只在程序写明关系里算上它们的时候才记。
     fn define(&mut self, id: LocalId, init: &Expr) -> R<()> {
         let l = self.local(id)?;
         // 缓冲区一开始是空的（第一层核对过它的右边是 `[]`）：个数 ≤ 0；不小于 0 是它的范围说的。
         if l.is_buffer() {
-            // 刚声明的缓冲区是空的：长度不超过 0，也不小于 0。两条的先后和前端记的一样——理由里说的是“第几条关系”。
-            self.note(Some(Form::variable(id)));
-            self.note(Form::variable(id).scaled(-1));
+            self.empty(id);
             return Ok(());
         }
         if l.ty != Ty::Int || (l.mutable && !self.program.moving) {
@@ -936,6 +969,8 @@ impl<'a> Run<'a> {
         for (id, need) in params.clone().zip(&c.needs) {
             let ty = &self.local(id)?.ty;
             let v = match need {
+                // 借来的缓冲区：现在有 0 到最多几个成员，别的什么都不知道。它是可变的变量，里面有什么不记。
+                Need::Buffer => Val::Any,
                 Need::Any => self.any(ty),
                 Need::Within(lo, hi) if *ty == Ty::Int => Val::Int(Span(*lo, *hi)),
                 Need::Within(..) => return Err(SHAPE.into()),
@@ -1033,7 +1068,8 @@ impl<'a> Run<'a> {
                 top = top.zip(proof::edge(i128::from(*coef), span)).and_then(|(a, b)| a.checked_add(b));
             }
             let by_span = top.is_some_and(|top| top <= 0);
-            let given = self.fill(rel, args, None).filter(|f| self.steady(f, args));
+            // 借给这一次调用的缓冲区不算“赋过值”：看这条关系的时候，函数还没有开始跑，它还没变长。
+            let given = self.fill(rel, args, None).filter(|f| args.iter().all(|a| matches!(a.kind, ExprKind::Lend(_)) || self.steady(f, std::slice::from_ref(a))));
             if !self.shown(call, What::Requires(j as u32), given.as_ref())? && !by_span {
                 self.refuse("调用带契约的函数时，给的参数可能不满足它要求的关系", ())?;
             }
@@ -1060,9 +1096,16 @@ impl<'a> Run<'a> {
         Ok((out, bill))
     }
 
-    /// 探针的参数一开始就有值，最长多少写在参数上。
+    /// 探针的参数一开始就有值，最长多少写在参数上；外面给的、往里写的缓冲区一开始总是空的（执行的一方保证）。
     fn params(&mut self) -> R<()> {
-        (0..).zip(&self.program.params).try_for_each(|(i, max)| self.bind(i, Val::Str(Text { from: None, max: *max })))
+        (0..).zip(&self.program.params).try_for_each(|(i, max)| self.bind(i, Val::Str(Text { from: None, max: *max })))?;
+        for id in self.program.out_ids() {
+            self.bind(id, Val::Any)?;
+            if self.notes.on() {
+                self.empty(id);
+            }
+        }
+        Ok(())
     }
 
     /// 预跑完，可变整数各在什么范围里。
@@ -1107,6 +1150,8 @@ impl<'a> Run<'a> {
             Ty::Array(item, max) => Val::Arr(Box::new(self.any(item)), Span(0, i64::from(*max))),
             Ty::Def(d) => Val::Form(d.variants().iter().map(|v| v.fields.iter().map(|t| self.any(t)).collect()).collect()),
             Ty::Bool | Ty::Unit | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => Val::Any,
+            // 从缓冲区里取出来的字节：放进去的时候每一处都核对过在 0 到 255 里。
+            Ty::Byte => Val::Int(Span(0, 255)),
         }
     }
 
@@ -1247,8 +1292,9 @@ impl<'a> Run<'a> {
     /// 光看范围从来看不出来：每一处都得有理由，挂在那个值上。放进去以后个数多了 1：对不变式来说就是一句 `个数 += 1`
     /// （[`Run::keep`]、[`Run::changed`]）；记下的关系不作废，跟着挪一下（[`Run::grow`]）。放进去的是什么不记。
     fn push(&mut self, id: LocalId, value: &Expr) -> R<Bill> {
-        let (_, bill) = self.expr(value)?;
-        let Some((_, max)) = self.program.buffer(id) else { return Err(SHAPE.into()) };
+        let (v, bill) = self.expr(value)?;
+        let Some((item, max)) = self.program.buffer(id) else { return Err(SHAPE.into()) };
+        self.fits(item, &v)?;
         let room = Form::variable(id).moved(1 - i128::from(max));
         if !self.shown(value, What::Room, room.as_ref())? {
             self.refuse("往缓冲区里加的时候，看不出它还没满", ())?;
@@ -1263,6 +1309,17 @@ impl<'a> Run<'a> {
         Ok(bill)
     }
 
+    /// 往成员是字节的缓冲区里放的数，得从范围就看得出来在 0 到 255 里。
+    fn fits(&self, item: &Ty, v: &Val) -> R<()> {
+        if *item == Ty::Byte {
+            let Span(lo, hi) = int(v)?;
+            if lo < 0 || hi > 255 {
+                return self.refuse("往字节的缓冲区里放的数可能不在 0 到 255 里", ());
+            }
+        }
+        Ok(())
+    }
+
     /// `xs[下标] = 值;`：先算下标，再算值，然后看下标是不是比缓冲区现在的个数小——下标 − 个数 + 1 ≤ 0，
     /// 得有理由，挂在那个值上。个数没有变，记下的关系都照旧。
     fn replace(&mut self, id: LocalId, index: &Expr, value: &Expr) -> R<Bill> {
@@ -1270,11 +1327,10 @@ impl<'a> Run<'a> {
         if int(&i)?.0 < 0 {
             self.refuse("下标可能是负数", ())?;
         }
-        let (_, c) = self.expr(value)?;
+        let (v, c) = self.expr(value)?;
         bill.add(c);
-        if self.program.buffer(id).is_none() {
-            return Err(SHAPE.into());
-        }
+        let Some((item, _)) = self.program.buffer(id) else { return Err(SHAPE.into()) };
+        self.fits(item, &v)?;
         // 下标的式子读的是变量现在的值：算那个值的时候要是给它里面的变量赋过值，就和刚才算出来的下标对不上了。
         let f = proof::form(self.program, index).filter(|f| self.steady(f, std::slice::from_ref(value))).and_then(|f| f.add(&Form::variable(id), -1)).and_then(|f| f.moved(1));
         if !self.shown(value, What::Place, f.as_ref())? {
@@ -1680,6 +1736,8 @@ impl<'a> Run<'a> {
             ExprKind::Str(s) => (Val::Str(Text { from: None, max: s.len() as u64 }), Bill::default()),
             ExprKind::Bool(_) => (Val::Any, Bill::default()),
             ExprKind::Break | ExprKind::Continue => (Val::Void, Bill::default()),
+            // 借出去的缓冲区：不是值。它变长了多少，在调用那里记（[`Run::lent`]）。
+            ExprKind::Lend(_) => (Val::Any, Bill::default()),
             ExprKind::Local(id) => {
                 let l = self.local(*id)?;
                 let v = match &self.vals[*id as usize] {
@@ -1875,6 +1933,7 @@ impl<'a> Run<'a> {
         // 正在单独走的函数调用它自己。
         if let (Some(c), Some((_, once))) = (&f.contract, self.inside.clone().filter(|(me, _)| *me == k as usize)) {
             let (val, inside) = self.by_contract(f, start, c, &once, &vals, (call, args))?;
+            args.iter().for_each(|a| self.lent(a));
             bill.add(inside);
             return Ok((val, bill));
         }
@@ -1882,6 +1941,7 @@ impl<'a> Run<'a> {
             // 带契约的函数排在前面，已经单独走过了。
             let Some(Some(once)) = self.once.get(k as usize) else { return Err(format!("第 {k} 个函数还没有核对过")) };
             let (val, inside) = self.by_contract(f, start, c, once, &vals, (call, args))?;
+            args.iter().for_each(|a| self.lent(a));
             bill.add(inside);
             return Ok((val, bill));
         }

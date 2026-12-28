@@ -1,0 +1,4 @@
+// 期望 2:42 这里应该是 `;`，却是 `]`
+probe t(line: Str max 64, out: &mut [Byte]) -> Int budget steps 1000, bytes 64 total {
+    out.len()
+}

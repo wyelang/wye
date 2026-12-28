@@ -11,7 +11,7 @@ use std::sync::Arc;
 use wye_core::cost::MAX_PARAMS;
 use wye_core::expand;
 use wye_core::ir::{self, At, LocalId};
-use wye_core::rules::{self, MAX_ARRAY, MAX_AXIOMS, MAX_AXIOM_STEPS, MAX_BUFFER, MAX_FUNCS, MAX_RECUR_DEPTH, MAX_RELS};
+use wye_core::rules::{self, MAX_ARRAY, MAX_AXIOMS, MAX_AXIOM_STEPS, MAX_BUFFER, MAX_FUNCS, MAX_OUTS, MAX_RECUR_DEPTH, MAX_RELS};
 use wye_core::stdlib::{self, Field, Func, Variant};
 use wye_core::ty::{DefError, Ty, TypeDef, VariantDef, MAX_FIELDS, MAX_TUPLE, MAX_TYPES, MAX_TY_DEPTH, MAX_TY_NODES, MAX_VARIANTS};
 use wye_core::walk;
@@ -35,7 +35,7 @@ fn callable() -> String {
 const TYPES: &str = "类型有：Int、Bool、Str、Option<T>、Result<T, E>、Seq<T>、Finding、FsError、Listener、Proc，元组，和数组 [T; max N]。自己的类型要先定义，写在最外层：struct 名字 { 成员: 类型 } 或 enum 名字 { 变体, 变体(类型) }";
 
 /// 自己定义的类型不能叫这些名字：自带的类型，和不带类型名就能写的那几个变体。
-const RESERVED_TYPES: [&str; 16] = ["Int", "Bool", "Str", "Option", "Result", "Seq", "Finding", "Outcome", "Change", "FsError", "Listener", "Proc", "Some", "None", "Ok", "Err"];
+const RESERVED_TYPES: [&str; 17] = ["Int", "Bool", "Str", "Byte", "Option", "Result", "Seq", "Finding", "Outcome", "Change", "FsError", "Listener", "Proc", "Some", "None", "Ok", "Err"];
 
 /// 类型为什么不能自己套自己。
 const NO_SELF: &str = "一个类型占多大，写下来的时候就得定得了：它里面不能有它自己，隔着 Option、元组或者别的类型也不行。要放一串同样的东西，用数组（放在变量里：let words: [Token; max 64] = …），或者边走边算、不存下来";
@@ -60,6 +60,23 @@ const BUFFER_SHAPE: &str = "缓冲区写成 let mut xs: [Int; max 64] = [];：�
 
 /// 缓冲区能做什么。
 const BUFFER_USES: &str = "缓冲区能做的只有四样：xs.push(值);（往后加一个）、xs[i] = 值;（改一个）、xs[i]（取一个）、xs.len()（现在有几个）";
+
+/// 缓冲区怎么借给函数。
+const LEND_SHAPE: &str = "函数头上写 nodes: &mut [Int; max 64]，调用的地方写 add(&mut nodes, …)；两边的成员类型和 max 要一样";
+
+/// 函数的这个参数是不是借来的缓冲区。数组传不进函数，所以参数的类型是它的，一定是借来的。
+fn lent(ty: &Ty) -> bool {
+    matches!(ty, Ty::Array(..))
+}
+
+/// 参数的类型写出来给人看。
+fn param_ty(ty: &Ty) -> String {
+    if lent(ty) {
+        format!("&mut {ty}")
+    } else {
+        ty.to_string()
+    }
+}
 
 /// 缓冲区写在了检查或者修复里。
 fn probes_only(span: Span) -> Diag {
@@ -245,7 +262,7 @@ pub fn module_program_on_this_stack(module: &ast::Module, others: &[ast::Module]
     }
     instances(&mut cx, &mut units)?;
     // 没有程序体：一个空壳，只为了把函数照平常的办法排好、量一遍大小。
-    let shell = ir::Program { name: module.name.clone(), at: At::default(), params: Vec::new(), ret: Ty::Finding, contract: ir::Contract::default(), types: Vec::new(), locals: Vec::new(), funcs: Vec::new(), body: ir::Block { stmts: Vec::new(), tail: None, ty: Ty::Unit }, proofs: Vec::new(), moving: false, invariants: Vec::new() };
+    let shell = ir::Program { name: module.name.clone(), at: At::default(), params: Vec::new(), outs: 0, ret: Ty::Finding, contract: ir::Contract::default(), types: Vec::new(), locals: Vec::new(), funcs: Vec::new(), body: ir::Block { stmts: Vec::new(), tail: None, ty: Ty::Unit }, proofs: Vec::new(), moving: false, invariants: Vec::new() };
     link(shell, units.into_iter().flatten().collect(), Vec::new(), &cx.sigs, module.funcs.len(), false, true, &cx.tnames)
 }
 
@@ -636,7 +653,7 @@ fn main(cx: &mut Cx, c: &ast::Check) -> R<ir::Program> {
         once::check(&body, &cx.locals, &decls)?;
     }
     let locals = cx.finish()?;
-    Ok(ir::Program { name: c.name.name.clone(), at: at(c.name.span), params: Vec::new(), ret, contract: contract(&c.contract), types: Vec::new(), locals, funcs: Vec::new(), body, proofs: Vec::new(), moving: false, invariants: Vec::new() })
+    Ok(ir::Program { name: c.name.name.clone(), at: at(c.name.span), params: Vec::new(), outs: 0, ret, contract: contract(&c.contract), types: Vec::new(), locals, funcs: Vec::new(), body, proofs: Vec::new(), moving: false, invariants: Vec::new() })
 }
 
 /// 函数和探针能收、能交的东西。
@@ -684,6 +701,12 @@ fn signature(cx: &Cx, module: Option<&str>, f: &ast::FnDef, open: Option<&Sig>) 
             if params.iter().any(|(n, _)| *n == p.name.name) {
                 return Err(Diag::new(p.name.span, format!("参数 `{}` 写了两次", p.name.name)));
             }
+            if let (Some(mark), ast::TypeKind::Array { item, max }) = (p.lent, &p.ty.kind) {
+                let ty = borrowed(cx, f, p, mark, item, max)?;
+                needs.push(ir::Need::Buffer);
+                params.push((p.name.name.clone(), ty));
+                continue;
+            }
             let ty = cx.resolve(&p.ty)?;
             // 写的类型里有类型参数的，有没有文字要看是哪一种：max 可以先写着，用到的那一种没有文字就不算它。
             let generic = ty.has_param() || open.is_some_and(|o| o.params.get(i).is_some_and(|(_, written)| written.has_param()));
@@ -697,7 +720,7 @@ fn signature(cx: &Cx, module: Option<&str>, f: &ast::FnDef, open: Option<&Sig>) 
             if !data(&ty) {
                 return Err(Diag::new(p.ty.span, format!("函数的参数不能是 {ty}")).hint(match ty {
                     Ty::Seq(_) => "一串值传不进函数。把那段文字（Str）传进去，在函数里面再 .lines() 或 .split(\"…\")".to_string(),
-                    _ if ty.has_array() => "数组传不进函数。把要用的那几个成员取出来再传：f(parts[0], parts[1])".to_string(),
+                    _ if ty.has_array() => format!("数组传不进函数。把要用的那几个成员取出来再传：f(parts[0], parts[1])。探针里的缓冲区可以借给函数：{}: &mut {ty}", p.name.name),
                     Ty::Listener | Ty::Proc => "把要用的那几项取出来再传：端口号、进程名这些".to_string(),
                     _ => format!("参数{DATA}"),
                 }));
@@ -753,6 +776,21 @@ fn signature(cx: &Cx, module: Option<&str>, f: &ast::FnDef, open: Option<&Sig>) 
     }
 }
 
+/// 函数的一个参数是借来的缓冲区：`nodes: &mut [Node; max 4096]`。给出缓冲区的类型。
+fn borrowed(cx: &Cx, f: &ast::FnDef, p: &ast::FnParam, mark: Span, item: &ast::Type, max: &ast::Max) -> R<Ty> {
+    let name = &p.name.name;
+    if f.axiom.is_some() {
+        return Err(Diag::new(mark, "公理收不了缓冲区").hint("外面的代码只收得到值：Int、Bool、Str，和由它们拼成的 Option、Result、元组。交回来的由探针自己放进缓冲区"));
+    }
+    if let Some(g) = f.generics.first() {
+        return Err(Diag::new(mark, "泛型函数收不了缓冲区").hint(format!("把 {} 换成具体的类型，去掉尖括号：{name}: &mut [Int; max 64]", g.name.name)));
+    }
+    if let Some(extra) = p.max {
+        return Err(Diag::new(extra.span, "缓冲区后面不写 max").hint(format!("最多几个成员写在方括号里：{name}: &mut [Int; max 64]。成员里的文字不用另写最长多少")));
+    }
+    cx.buffer_type(&p.ty, item, max)
+}
+
 /// 函数自己的契约：参数上的 `max`、`requires`、`ensures`，写了任何一样就是带契约的。
 ///
 /// 这里只把写的东西变成范围和关系，核对它写得成样子；守不守得住是预算那一层的事。
@@ -767,8 +805,8 @@ fn fn_contract(f: &ast::FnDef, params: &[(String, Ty)], ret: &Ty, mut needs: Vec
     }
     let (mut relations, mut promises) = (Vec::new(), Vec::new());
     // 带契约的函数单独核对，看不到调用的地方给了什么：收多长的文字要自己写明。
-    if let Some((i, (p, (name, ty)))) = f.params.iter().zip(params).enumerate().find(|(_, (p, (_, ty)))| p.max.is_none() && ty.has_text()) {
-        const WHY: &str = "带契约的函数（参数上写了 max，或者写了 requires、ensures）只核对一次，不看调用的地方，所以每个有文字的参数都要写明最长多少";
+    if let Some((i, (p, (name, ty)))) = f.params.iter().zip(params).enumerate().find(|(_, (p, (_, ty)))| p.max.is_none() && ty.has_text() && !lent(ty)) {
+        const WHY: &str = "带契约的函数（参数上写了 max，或者写了 requires、ensures，或者收一个缓冲区）只核对一次，不看调用的地方，所以每个有文字的参数都要写明最长多少";
         let hint = match open.and_then(|o| o.params.get(i)) {
             _ if f.axiom.is_some() => format!("写成 {name}: {ty} max 4K。公理的函数体不在这里，核对的一方只看得到契约，所以每个有文字的参数都要写明最长多少：给它的文字比这长的调用过不了"),
             Some((_, written)) if written.has_param() => format!("写成 {name}: {written} max 4K。这一次调用里它是 {ty}，里面有文字。{WHY}；用到的类型里没有文字的时候，这个 max 不算数"),
@@ -786,8 +824,8 @@ fn fn_contract(f: &ast::FnDef, params: &[(String, Ty)], ret: &Ty, mut needs: Vec
                 return Err(Diag::new(name.span, format!("`{}` 不是这个函数的参数", name.name)).hint(hint));
             };
             if params[i].1 != Ty::Int {
-                let hint = if params[i].1.has_text() { format!("文字最长多少写在参数上：{}: {} max 4K", name.name, params[i].1) } else { "requires 里只能拿 Int 参数比大小".to_string() };
-                return Err(Diag::new(name.span, format!("requires 只能限制 Int 参数，`{}` 是 {}", name.name, params[i].1)).hint(hint));
+                let hint = if lent(&params[i].1) { "契约里不提缓冲区。它现在有几个，在函数里用 .len() 看；调用的地方要保证的，另传一个 Int 参数".to_string() } else if params[i].1.has_text() { format!("文字最长多少写在参数上：{}: {} max 4K", name.name, params[i].1) } else { "requires 里只能拿 Int 参数比大小".to_string() };
+                return Err(Diag::new(name.span, format!("requires 只能限制 Int 参数，`{}` 是 {}", name.name, param_ty(&params[i].1))).hint(hint));
             }
             Ok(i)
         };
@@ -1164,7 +1202,7 @@ fn gather(t: &Ty, index: &mut [Option<u32>], order: &mut Vec<Arc<TypeDef>>) {
             gather(e, index, order);
         }
         Ty::Tuple(items) => items.iter().for_each(|t| gather(t, index, order)),
-        Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => {}
+        Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Byte | Ty::Param(_) => {}
     }
 }
 
@@ -1180,7 +1218,7 @@ fn renamed(t: &Ty, names: &[String]) -> Ty {
         Ty::Array(t, max) => Ty::array(renamed(t, names), *max),
         Ty::Result(t, e) => Ty::result(renamed(t, names), renamed(e, names)),
         Ty::Tuple(items) => Ty::Tuple(items.iter().map(|t| renamed(t, names)).collect()),
-        Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => t.clone(),
+        Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Byte | Ty::Param(_) => t.clone(),
     }
 }
 
@@ -1196,7 +1234,7 @@ fn swap(t: &Ty, index: &[Option<u32>], fresh: &[Arc<TypeDef>]) -> Ty {
         Ty::Array(t, max) => Ty::array(swap(t, index, fresh), *max),
         Ty::Result(t, e) => Ty::result(swap(t, index, fresh), swap(e, index, fresh)),
         Ty::Tuple(items) => Ty::Tuple(items.iter().map(|t| swap(t, index, fresh)).collect()),
-        Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => t.clone(),
+        Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Byte | Ty::Param(_) => t.clone(),
     }
 }
 
@@ -1236,7 +1274,7 @@ fn retype_block(b: &mut ir::Block, to: &dyn Fn(&Ty) -> Ty) {
 fn retype_expr(e: &mut ir::Expr, to: &dyn Fn(&Ty) -> Ty) {
     e.ty = to(&e.ty);
     match &mut e.kind {
-        ir::ExprKind::Int(_) | ir::ExprKind::Str(_) | ir::ExprKind::Bool(_) | ir::ExprKind::Break | ir::ExprKind::Continue | ir::ExprKind::Local(_) => {}
+        ir::ExprKind::Int(_) | ir::ExprKind::Str(_) | ir::ExprKind::Bool(_) | ir::ExprKind::Break | ir::ExprKind::Continue | ir::ExprKind::Local(_) | ir::ExprKind::Lend(_) => {}
         ir::ExprKind::Invoke(_, items) | ir::ExprKind::Call(_, items) | ir::ExprKind::Make(_, items) | ir::ExprKind::Tuple(items) | ir::ExprKind::Array(items) => items.iter_mut().for_each(|i| retype_expr(i, to)),
         ir::ExprKind::Index(_, inner) | ir::ExprKind::Field(inner, _) | ir::ExprKind::Unary(_, inner) | ir::ExprKind::Return(inner) => retype_expr(inner, to),
         ir::ExprKind::Binary(_, a, b) => {
@@ -1338,7 +1376,7 @@ fn renumber_block(b: &mut ir::Block, base: LocalId, index: &[u32]) {
 fn renumber(e: &mut ir::Expr, base: LocalId, index: &[u32]) {
     match &mut e.kind {
         ir::ExprKind::Int(_) | ir::ExprKind::Str(_) | ir::ExprKind::Bool(_) | ir::ExprKind::Break | ir::ExprKind::Continue => {}
-        ir::ExprKind::Local(id) => *id += base,
+        ir::ExprKind::Local(id) | ir::ExprKind::Lend(id) => *id += base,
         ir::ExprKind::Invoke(k, args) => {
             *k = index[*k as usize];
             args.iter_mut().for_each(|a| renumber(a, base, index));
@@ -1390,12 +1428,29 @@ fn probe(cx: &mut Cx, c: &ast::Check, ret: Ty) -> R<ir::Program> {
     if let Some(extra) = c.params.get(MAX_PARAMS) {
         return Err(Diag::new(extra.name.span, format!("探针最多 {MAX_PARAMS} 个参数")));
     }
+    let outs = c.params.iter().filter(|p| p.out.is_some()).count();
+    if outs == c.params.len() {
+        return Err(Diag::new(c.params.first().map_or(c.name.span, |p| p.name.span), "探针至少要收一段文字").hint("先写收的文字，再写往里写的缓冲区：probe lex(src: Str max 64K, out: &mut [Byte; max 1M]) -> 类型"));
+    }
+    if let Some(extra) = c.params.iter().filter(|p| p.out.is_some()).nth(MAX_OUTS) {
+        return Err(Diag::new(extra.name.span, format!("一个探针最多往 {MAX_OUTS} 个缓冲区里写")));
+    }
     cx.scopes.push(Vec::new());
     for (i, p) in c.params.iter().enumerate() {
         if c.params[..i].iter().any(|q| q.name.name == p.name.name) {
             return Err(Diag::new(p.name.span, format!("参数 `{}` 写了两次", p.name.name)));
         }
-        cx.declare(&p.name, &Ty::Str, false);
+        let Some((_, ty)) = &p.out else {
+            if i > 0 && c.params[i - 1].out.is_some() {
+                return Err(Diag::new(p.name.span, "收的文字要写在缓冲区前面").hint("探针的参数先是收的文字，再是往里写的缓冲区"));
+            }
+            cx.declare(&p.name, &Ty::Str, false);
+            continue;
+        };
+        let ast::TypeKind::Array { item, max } = &ty.kind else { return Err(Diag::new(ty.span, "&mut 后面只能是缓冲区的类型")) };
+        let ty = cx.buffer_type(ty, item, max)?;
+        let id = cx.declare(&p.name, &ty, true);
+        cx.vars[id as usize].lent = true;
     }
     cx.ret = ret.clone();
     let body = cx.block(&c.body, Some(&ret))?;
@@ -1407,7 +1462,7 @@ fn probe(cx: &mut Cx, c: &ast::Check, ret: Ty) -> R<ir::Program> {
     }
     cx.buffer = None;
     let locals = cx.finish()?;
-    Ok(ir::Program { name: c.name.name.clone(), at: at(c.name.span), params: c.params.iter().map(|p| p.max).collect(), ret, contract: contract(&c.contract), types: Vec::new(), locals, funcs: Vec::new(), body, proofs: Vec::new(), moving: false, invariants: Vec::new() })
+    Ok(ir::Program { name: c.name.name.clone(), at: at(c.name.span), params: c.params.iter().filter(|p| p.out.is_none()).map(|p| p.max).collect(), outs: outs as u32, ret, contract: contract(&c.contract), types: Vec::new(), locals, funcs: Vec::new(), body, proofs: Vec::new(), moving: false, invariants: Vec::new() })
 }
 
 /// 契约照抄进核心表示。守不守得住是后面几层的事。
@@ -1446,6 +1501,8 @@ fn contract(clauses: &[ast::Clause]) -> ir::Contract {
 struct Var {
     span: Span,
     uses: u32,
+    /// 是别人的缓冲区：函数借来的，或者探针往里写的。往里放就是交出去，算用过。
+    lent: bool,
 }
 
 struct Cx<'a> {
@@ -1566,7 +1623,7 @@ impl Sig {
     }
 
     fn usage(&self, imported: bool) -> String {
-        let params: Vec<String> = self.params.iter().map(|(n, t)| format!("{n}: {t}")).collect();
+        let params: Vec<String> = self.params.iter().map(|(n, t)| format!("{n}: {}", param_ty(t))).collect();
         let from = match (&self.module, imported) {
             (Some(module), true) => format!("它是从模块 {module} 引入的"),
             _ => "它是在这个文件里定义的".to_string(),
@@ -1690,7 +1747,7 @@ fn pat_mismatch(span: Span, ty: &Ty, what: &str) -> Diag {
         Ty::Result(..) => d.hint("Result 的模式是 Ok(x) 和 Err(e)"),
         Ty::Tuple(items) => d.hint(format!("元组的模式要把 {} 个成员都写出来，用不上的写 `_`", items.len())),
         Ty::Array(..) => d.hint("数组不能用模式拆开。用变量名接住，再按下标取：parts[0]"),
-        Ty::Finding | Ty::Listener | Ty::Proc | Ty::Seq(_) => d.hint("这种值拆不开，只能用变量名或 `_` 接住"),
+        Ty::Finding | Ty::Listener | Ty::Proc | Ty::Byte | Ty::Seq(_) => d.hint("这种值拆不开，只能用变量名或 `_` 接住"),
         Ty::Outcome | Ty::Change => d.hint("这种值拆不开，只能用变量名接住"),
         Ty::Param(_) => d.hint(format!("{OPAQUE}。只能用变量名或 `_` 接住")),
         Ty::Def(def) if def.record() => d.hint(format!("{} 的模式要把每个成员都写出来，用不上的写 `_`：{}", def.name(), record_usage(def))),
@@ -1709,7 +1766,7 @@ impl<'a> Cx<'a> {
     fn declare(&mut self, id: &ast::Ident, ty: &Ty, mutable: bool) -> LocalId {
         let n = self.locals.len() as LocalId;
         self.locals.push(ir::Local { name: id.name.clone(), ty: ty.clone(), mutable });
-        self.vars.push(Var { span: id.span, uses: 0 });
+        self.vars.push(Var { span: id.span, uses: 0, lent: false });
         if let Some(scope) = self.scopes.last_mut() {
             scope.push((id.name.clone(), n));
         }
@@ -1805,7 +1862,12 @@ impl<'a> Cx<'a> {
         self.compared.clear();
         self.scopes.push(Vec::new());
         for (p, (_, ty)) in f.params.iter().zip(&params) {
-            self.declare(&p.name, ty, false);
+            // 借来的缓冲区：放在可变的变量里，和自己声明的那种一样用。
+            let id = self.declare(&p.name, ty, lent(ty));
+            self.vars[id as usize].lent = lent(ty);
+            if let Some(mark) = p.lent {
+                self.buffer.get_or_insert(mark);
+            }
         }
         self.params = params.len();
         self.ret = ret.clone();
@@ -2074,6 +2136,11 @@ impl<'a> Cx<'a> {
         let mut bound: Vec<Option<Ty>> = vec![None; letters.len()];
         let mut out = Vec::new();
         for (arg, (param, ty)) in args.iter().zip(&params) {
+            if lent(ty) || matches!(arg.value.kind, ExprKind::Lend(_)) {
+                let value = self.lend(&arg.value, &title, param, ty, &out, &usage)?;
+                out.push(value);
+                continue;
+            }
             // 这个参数的类型已经都定了，才拿它去提示里面的 `None`、`Ok(…)` 是哪一种。
             let known = subst(ty, &letters, &bound);
             let value = self.value(&arg.value, known.as_ref())?;
@@ -2141,6 +2208,33 @@ impl<'a> Cx<'a> {
         Ok((ret, ir::ExprKind::Invoke(target as u32, out)))
     }
 
+    /// 函数的一个参数是借来的缓冲区，或者给的是借出去的缓冲区：两边要对得上。`given` 是前面几个参数给的什么。
+    fn lend(&mut self, arg: &ast::Expr, title: &str, param: &str, want: &Ty, given: &[ir::Expr], usage: &str) -> R<ir::Expr> {
+        let ExprKind::Lend(name) = &arg.kind else {
+            let d = Diag::new(value_span(arg), format!("`{title}` 的参数 `{param}` 要借一个缓冲区"));
+            return Err(match &arg.kind {
+                ExprKind::Path(segs) if self.buffer_of(arg).is_some() => d.hint(format!("前面加上 &mut：&mut {}", join(segs))),
+                _ => d.hint(format!("{usage}。能借的只有缓冲区：let mut xs: {want} = [];，调用的时候写 &mut xs")),
+            });
+        };
+        if !lent(want) {
+            return Err(Diag::new(arg.span, format!("`{title}` 的参数 `{param}` 要的是 {want}，不是缓冲区")).hint(usage.to_string()));
+        }
+        let Some(id) = self.lookup(&name.name) else { return Err(self.no_such_var(name)) };
+        let local = &self.locals[id as usize];
+        if !local.is_buffer() {
+            return Err(Diag::new(arg.span, format!("`{}` 不是缓冲区，借不出去", name.name)).hint("别的值直接传，不写 &mut：函数拿到的是一份，改不了调用的一方的"));
+        }
+        if local.ty != *want {
+            return Err(Diag::new(arg.span, format!("`{title}` 的参数 `{param}` 要借的是 {want}，`{}` 是 {}", name.name, local.ty)).hint("成员的类型和 max 都要一样：函数里“还放不放得下”是照它自己写的 max 核对的"));
+        }
+        if given.iter().any(|g| g.kind == ir::ExprKind::Lend(id)) {
+            return Err(Diag::new(arg.span, format!("同一次调用里，缓冲区 `{}` 借了两次", name.name)).hint("函数里会有两个名字指着同一个缓冲区，往一个里加，另一个的长度也变了。只借一次"));
+        }
+        self.vars[id as usize].uses += 1;
+        Ok(ir::Expr { ty: self.locals[id as usize].ty.clone(), kind: ir::ExprKind::Lend(id), at: at(arg.span) })
+    }
+
     /// 一段查完了：没有没用过的变量的话，把它的变量交出来，腾出地方查下一段。
     fn finish(&mut self) -> R<Vec<ir::Local>> {
         self.unused()?;
@@ -2158,6 +2252,7 @@ impl<'a> Cx<'a> {
             other => other.map(|(_, pair)| pair),
         };
         match first {
+            Some((v, l)) if v.lent => Err(Diag::new(v.span, format!("缓冲区 `{}` 从来没有用过", l.name)).hint("它是探针往外交东西的地方：往里放用 .push(值)。用不上就从参数里去掉")),
             Some((v, l)) if l.is_buffer() => Err(Diag::new(v.span, format!("缓冲区 `{}` 只往里放，从来没有取出来过", l.name)).hint("用不上就把它和往里放的那几句一起删掉")),
             Some((v, l)) if l.mutable => Err(Diag::new(v.span, format!("`{}` 只被赋值，从来没有被读过", l.name)).hint("用不上就把它和给它赋值的那几句一起删掉")),
             Some((v, l)) => Err(Diag::new(v.span, format!("`{}` 拿到了值，却从来没有用过", l.name)).hint("用不上的值写成 `_`，比如 let (_, rest) = …; 或 for _ in 0..3 { … }")),
@@ -2240,6 +2335,8 @@ impl<'a> Cx<'a> {
                             "Vec" | "List" | "Array" => d.hint("数组的类型写成 [Str; max 8]；边走边切出来的一串值叫 Seq<T>"),
                             "Iter" => d.hint("一串值的类型叫 Seq<T>"),
                             "I64" | "I32" | "U64" | "U32" | "Usize" | "Integer" | "Number" => d.hint("整数只有一种，叫 Int"),
+                            "Byte" => Diag::new(name.span, "Byte 不是一种值，只能当缓冲区的成员").hint("一个字节放在 Int 里（0 到 255）。缓冲区写成 [Byte; max 4K]：放进去、取出来的都是 Int，一个只占一个字节"),
+                            "U8" => d.hint("整数只有一种，叫 Int。缓冲区的成员可以是 Byte：out: &mut [Byte; max 4K]"),
                             "Boolean" => d.hint("布尔值的类型叫 Bool"),
                             _ if other.len() == 1 => d.hint(format!("单个大写字母是泛型函数的类型参数，要先写在函数名后面：fn 名字<{other}>(x: {other}) -> {other} {{ … }}。check、probe、fix 自己不带类型参数")),
                             _ => d.hint(TYPES),
@@ -2404,7 +2501,7 @@ impl<'a> Cx<'a> {
                 let Some(id) = self.lookup(&target.name) else { return Err(self.no_such_var(target)) };
                 let (local, name) = (&self.locals[id as usize], &target.name);
                 let item = match &local.ty {
-                    Ty::Array(item, _) if local.mutable => (**item).clone(),
+                    Ty::Array(item, _) if local.mutable => item.member().clone(),
                     Ty::Array(..) => return Err(Diag::new(target.span, "数组的成员不能改").hint(format!("数组造出来就不变。成员要改的话，把 `{name}` 声明成缓冲区：let mut {name}: [类型; max N] = []; 再用 {name}.push(值); 一个一个往里加"))),
                     Ty::Str => return Err(Diag::new(target.span, "文字里的字节不能改").hint("文字造出来就不变。要的是其中一段，用 .substr(起点, 长度)")),
                     other => return Err(Diag::new(target.span, format!("`{name}` 是 {other}，没有成员可改")).hint(format!("能写 变量[下标] = 值; 的只有缓冲区。{BUFFER_SHAPE}"))),
@@ -2413,6 +2510,7 @@ impl<'a> Cx<'a> {
                 same(&index_ir.ty, &Ty::Int, value_span(index), "下标")?;
                 let value_ir = self.value(value, Some(&item))?;
                 same(&value_ir.ty, &item, value_span(value), &format!("缓冲区 `{name}` 的成员"))?;
+                self.give(id);
                 Ok(ir::Stmt::Put { local: id, index: index_ir, value: value_ir })
             }
             StmtKind::Expr(e) => {
@@ -2449,6 +2547,8 @@ impl<'a> Cx<'a> {
             ExprKind::Str(s) => (Ty::Str, ir::ExprKind::Str(s.clone())),
             ExprKind::Bool(b) => (Ty::Bool, ir::ExprKind::Bool(*b)),
             ExprKind::Path(segs) => self.path(segs, e.span, want)?,
+            // 借给自己写的函数的那一种，在 `invoke` 里就接走了。
+            ExprKind::Lend(_) => return Err(Diag::new(e.span, "缓冲区只能借给自己写的函数").hint(LEND_SHAPE)),
             ExprKind::Unary { op, expr } => {
                 let inner = self.value(expr, None)?;
                 let (op, ty, symbol) = match op {
@@ -2525,7 +2625,7 @@ impl<'a> Cx<'a> {
             ExprKind::Index { recv, index } if self.buffer_of(recv).is_some() => {
                 let Some(id) = self.buffer_of(recv) else { return Err(Diag::new(recv.span, "这里要一个缓冲区")) };
                 let item = match &self.locals[id as usize].ty {
-                    Ty::Array(item, _) => (**item).clone(),
+                    Ty::Array(item, _) => item.member().clone(),
                     other => other.clone(),
                 };
                 self.vars[id as usize].uses += 1;
@@ -2713,12 +2813,13 @@ impl<'a> Cx<'a> {
         self.lookup(&only.name).filter(|id| self.locals[*id as usize].is_buffer())
     }
 
-    /// `let mut xs: [T; max N] = [];`：声明一个缓冲区。它的类型就是数组的类型，只是放在可变的变量里；
-    /// 最多几个成员可以比数组大得多，一开始总是空的。
-    fn buffer(&mut self, pat: &ast::Pat, whole: &ast::Type, item: &ast::Type, max: &ast::Max, init: &ast::Expr, else_: Option<&ast::Block>) -> R<ir::Stmt> {
-        let inner = self.resolve(item)?;
-        if !data(&inner) {
-            return Err(Diag::new(item.span, format!("缓冲区里放不了 {inner}")).hint(ITEMS));
+    /// 缓冲区的类型 `[T; max N]`：和数组同一种写法，只是能大得多。
+    fn buffer_type(&self, whole: &ast::Type, item: &ast::Type, max: &ast::Max) -> R<Ty> {
+        // `Byte` 只在这里认：它是缓冲区的成员，不是一种值。
+        let byte = matches!(&item.kind, TypeKind::Named { name, args } if name.name == "Byte" && args.is_empty());
+        let inner = if byte { Ty::Byte } else { self.resolve(item)? };
+        if !byte && !data(&inner) {
+            return Err(Diag::new(item.span, format!("缓冲区里放不了 {inner}")).hint(format!("{ITEMS}；缓冲区另外还能放 Byte（一个成员一个字节）")));
         }
         if max.value == 0 || max.value > u64::from(MAX_BUFFER) {
             return Err(Diag::new(max.span, format!("缓冲区最多几个成员，要写 1 到 {MAX_BUFFER} 之间的数")));
@@ -2727,6 +2828,13 @@ impl<'a> Cx<'a> {
         if !ty.fits() {
             return Err(too_big(whole.span));
         }
+        Ok(ty)
+    }
+
+    /// `let mut xs: [T; max N] = [];`：声明一个缓冲区。它的类型就是数组的类型，只是放在可变的变量里；
+    /// 最多几个成员可以比数组大得多，一开始总是空的。
+    fn buffer(&mut self, pat: &ast::Pat, whole: &ast::Type, item: &ast::Type, max: &ast::Max, init: &ast::Expr, else_: Option<&ast::Block>) -> R<ir::Stmt> {
+        let ty = self.buffer_type(whole, item, max)?;
         if !matches!(pat.kind, PatKind::Bind(_)) {
             return Err(Diag::new(pat.span, "缓冲区要用一个变量名接住").hint(BUFFER_SHAPE));
         }
@@ -2749,7 +2857,7 @@ impl<'a> Cx<'a> {
     fn push(&mut self, id: LocalId, args: &[ast::Arg], call: Span) -> R<ir::Stmt> {
         let xs = self.locals[id as usize].name.clone();
         let item = match &self.locals[id as usize].ty {
-            Ty::Array(item, _) => (**item).clone(),
+            Ty::Array(item, _) => item.member().clone(),
             other => other.clone(),
         };
         let usage = format!("写法：{xs}.push(值);");
@@ -2759,7 +2867,14 @@ impl<'a> Cx<'a> {
         }
         let value = self.value(&arg.value, Some(&item))?;
         same(&value.ty, &item, value_span(&arg.value), &format!("缓冲区 `{xs}` 的成员"))?;
+        self.give(id);
         Ok(ir::Stmt::Push { local: id, value })
+    }
+
+    /// 往缓冲区里放了东西。借来的缓冲区，放进去就是交给调用的一方：算用过。自己声明的不算，要取出来过才算。
+    fn give(&mut self, id: LocalId) {
+        let var = &mut self.vars[id as usize];
+        var.uses += u32::from(var.lent);
     }
 
     /// 一个没带括号的名字：变量，或者不带成员的变体。
@@ -2773,7 +2888,7 @@ impl<'a> Cx<'a> {
                 });
             };
             if self.locals[id as usize].is_buffer() {
-                return Err(Diag::new(span, format!("缓冲区 `{}` 不能整个拿来用", only.name)).hint(format!("{BUFFER_USES}。要把里面的东西交出去，一个一个取出来")));
+                return Err(Diag::new(span, format!("缓冲区 `{}` 不能整个拿来用", only.name)).hint(format!("{BUFFER_USES}。要把里面的东西交出去，一个一个取出来；要让函数往里加，借给它：f(&mut {})", only.name)));
             }
             self.vars[id as usize].uses += 1;
             return Ok((self.locals[id as usize].ty.clone(), ir::ExprKind::Local(id)));

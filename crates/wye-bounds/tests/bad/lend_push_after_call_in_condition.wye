@@ -1,0 +1,11 @@
+// 期望 9:59 往缓冲区 `xs` 里加的时候，看不出它还没满
+fn add(xs: &mut [Int; max 4], n: Int) -> Bool {
+    if xs.len() >= 4 { return false; }
+    xs.push(n);
+    true
+}
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 32 total {
+    let mut xs: [Int; max 4] = [];
+    if xs.len() < 4 && add(&mut xs, line.len()) { xs.push(2); }
+    0
+}

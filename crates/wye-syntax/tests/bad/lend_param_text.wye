@@ -1,0 +1,5 @@
+// 期望 2:14 &mut 后面只能是缓冲区的类型
+fn f(s: &mut Str) -> Int { s.len() }
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 32 total {
+    line.len()
+}

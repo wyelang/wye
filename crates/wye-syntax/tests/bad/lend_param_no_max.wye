@@ -1,0 +1,5 @@
+// 期望 2:19 这里应该是 `;`，却是 `]`
+fn f(xs: &mut [Int]) -> Int { xs.len() }
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 32 total {
+    line.len()
+}

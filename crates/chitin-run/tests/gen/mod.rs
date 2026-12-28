@@ -45,6 +45,8 @@ pub enum T {
     Nest,
     /// 缓冲区（只在探针里）：成员是整数的、是文字的、是自己定义的那个 enum 的。它不是一个值，只从变量里拿。
     IntBuf,
+    /// 成员是字节的：放进去、取出来的都是整数。
+    ByteBuf,
     StrBuf,
     KindBuf,
 }
@@ -64,6 +66,8 @@ struct Var {
 struct Helper {
     name: String,
     params: Vec<T>,
+    /// 收缓冲区的那几个参数（S26）最多放几个；别的参数这里是 0。
+    caps: Vec<u32>,
     ret: T,
     called: bool,
     /// 契约里写了两个参数之间的关系的话，是第几个和第几个：调用的时候多半照着给。
@@ -413,6 +417,147 @@ pub const BUFFERS: &[&str] = &[
     r#"probe ledgers(p: Str max 60) -> (Int, Option<Str>, Result<Int, Str>) budget steps 1 total { let mut names: [Option<Str>; max 5] = []; let mut codes: [Result<Int, Str>; max 5] = []; for w in p.split(" ") { if names.len() >= 5 || codes.len() >= 5 { break; } names.push(if w.is_empty() { None } else { Some(w) }); match w.parse_int() { Some(n) => { codes.push(Ok(n)); } None => { codes.push(Err(w)); } } } if names.len() < 2 || codes.len() < 2 { return (names.len(), None, Err("短")); } names[0] = names[1]; codes[1] = Err("改过"); (names.len() + codes.len(), names[0], codes[0]) }"#,
 ];
 
+/// 这个程序里有没有收缓冲区的函数（S26）。
+#[allow(dead_code)]
+pub fn lends(program: &wye_core::ir::Program) -> bool {
+    program.funcs.iter().any(|f| f.contract.as_ref().is_some_and(|c| c.needs.contains(&wye_core::ir::Need::Buffer)))
+}
+
+/// 这个探针往外面给的缓冲区里写不写字节（S26）。
+#[allow(dead_code)]
+pub fn writes_bytes(program: &wye_core::ir::Program) -> bool {
+    program.out_ids().any(|id| program.buffer(id).is_some_and(|(item, _)| *item == wye_core::ty::Ty::Byte))
+}
+
+/// 手写的把缓冲区借给函数（S26）：每种情况至少一次。解释器、写成 Rust 的那条路、直接出机器码的那条路都拿它们互相比。
+#[allow(dead_code)]
+pub const LENT: &[&str] = &[
+    // 往里加、改成员、问长度；借来的再借给别的函数；加不进去的时候说一声。
+    r#"fn add(xs: &mut [Int; max 6], n: Int) -> Bool { if xs.len() >= 6 { return false; } xs.push(n); true }
+       fn twice(xs: &mut [Int; max 6], n: Int) -> Bool requires n >= 0 && n <= 100 { let a = add(&mut xs, n); let b = add(&mut xs, n + 1); a && b }
+       fn bump(xs: &mut [Int; max 6], at: Int) -> Int { if at < 0 || at >= xs.len() { return -1; } let old = xs[at]; xs[at] = at * 100; old }
+       fn sum(xs: &mut [Int; max 6]) -> Int { let mut total = 0; for i in 0..6 { if i < xs.len() { let n = xs[i]; if n > -1000 && n < 1000 { total += n; } } } total }
+       probe lends(p: Str max 40) -> (Int, Int, Int, Bool) budget steps 1 total { let mut xs: [Int; max 6] = []; let mut full = false; for w in p.split(",") { let n = w.len(); if n < 100 && !twice(&mut xs, n) { full = true; break; } } (xs.len(), bump(&mut xs, 1), sum(&mut xs), full) }"#,
+    // 参数一个一个算，借出去的那个在前在后都一样：给出去的长度是变长以前的还是以后的，看写的先后。
+    r#"fn put(xs: &mut [Int; max 9], n: Int) -> Int ensures result >= 0 && result <= 9 { if xs.len() < 9 { xs.push(n); } xs.len() }
+       fn tag(n: Int, xs: &mut [Int; max 9], m: Int) -> Int requires n >= 0 && n <= 9 && m >= 0 && m <= 9 { if xs.len() < 9 { xs.push(n * 10 + m); } n }
+       probe orders(p: Str max 40) -> ((Int, Int, Int), (Int, Int, Int)) budget steps 1 total {
+           let mut xs: [Int; max 9] = [];
+           if p.is_empty() { let _ = put(&mut xs, 5); }
+           let a = put(&mut xs, xs.len());
+           let b = put(&mut xs, put(&mut xs, 7));
+           let c = tag(xs.len(), &mut xs, put(&mut xs, xs.len()));
+           if xs.len() < 6 { return ((a, b, c), (xs.len(), 0, 0)); }
+           ((a, b, c), (xs[3], xs[4], xs[5]))
+       }"#,
+    // 下标、要改成的值里面又借出去一回：先算下标、再算值，最后才动手。
+    r#"fn grow(xs: &mut [Int; max 5], n: Int) -> Int ensures result >= 0 && result <= 1 { if xs.len() < 5 { xs.push(n); return 1; } 0 }
+       probe inside(p: Str max 40) -> (Int, Int, Int, Int) budget steps 1 total {
+           let mut xs: [Int; max 5] = [];
+           xs.push(p.len());
+           xs.push(20);
+           let i = grow(&mut xs, 30);
+           let a = xs[i];
+           xs[i] = 1000 + grow(&mut xs, 50);
+           let n = xs.len() - 1;
+           xs[n] = if grow(&mut xs, 60) > 0 { 7 } else { 8 };
+           (a, xs[0], xs[1], xs.len())
+       }"#,
+    // 一次借两个；成员里有文字、有自己定义的类型；交回来的文字是从缓冲区里取的。
+    r#"struct Item { name: Str, at: Int } enum Mark { Skip, Keep(Int, Str) }
+       fn note(items: &mut [Item; max 4], marks: &mut [Mark; max 3], w: Str max 60) -> Option<Str> {
+           if w.is_empty() { if marks.len() < 3 { marks.push(Mark::Skip); } return None; }
+           if items.len() >= 4 { return Some(items[0].name); }
+           items.push(Item { name: w, at: marks.len() });
+           if marks.len() < 3 { marks.push(Mark::Keep(items.len(), w)); }
+           let n = items.len();
+           if n > 0 { Some(items[n - 1].name) } else { None }
+       }
+       fn last(marks: &mut [Mark; max 3]) -> Str { let n = marks.len(); if n < 1 { return "没有"; } match marks[n - 1] { Mark::Skip => "空的", Mark::Keep(_, w) => w } }
+       probe notes(p: Str max 60) -> (Option<Str>, Str, Int, Int) budget steps 1 total { let mut items: [Item; max 4] = []; let mut marks: [Mark; max 3] = []; let mut got: Option<Str> = None; for w in p.split(" ") { got = note(&mut items, &mut marks, w.trim()); } (got, last(&mut marks), items.len(), marks.len()) }"#,
+    // 从循环里、从 match 里提前离开；借在条件里；出了函数，加进去的还在。
+    r#"fn fill(xs: &mut [Int; max 8], text: Str max 40) -> Result<Int, Str> { for w in text.split(",") { if xs.len() >= 8 { return Err(w); } match w.trim().parse_int() { Some(0) => { break; } Some(n) => { xs.push(n); } None if w.is_empty() => { continue; } None => { return Err(w); } } } Ok(xs.len()) }
+       probe fills(p: Str max 40) -> (Result<Int, Str>, Int, Int) budget steps 1 total { let mut xs: [Int; max 8] = []; let r = fill(&mut xs, p); let n = xs.len(); if n > 0 && match fill(&mut xs, "5,6") { Ok(k) => k > 3, Err(_) => false } { return (r, n, xs[n - 1]); } (r, n, xs.len()) }"#,
+    // 调用自己的函数一路借着同一个缓冲区：里面那几层加进去的，外面都看得见；次数用完的那几次什么也不加。
+    r#"fn walk(out: &mut [Int; max 12], n: Int, depth: Int) -> Int requires n >= 0 && n <= 1000 && depth >= 0 && depth <= 5 decreases depth calls 9 else -7 {
+           if out.len() < 12 { out.push(n * 10 + depth); }
+           if depth <= 0 || n >= 990 { return out.len(); }
+           let left = walk(&mut out, n + 1, depth - 1);
+           let right = walk(&mut out, n + 2, depth - 1);
+           if out.len() < 12 { out.push(left); }
+           right
+       }
+       probe walks(p: Str max 40) -> (Int, Int, Int, Int) budget steps 1 total { let mut out: [Int; max 12] = []; let r = walk(&mut out, p.len(), 5); let mut mix = 0; for i in 0..12 { if i < out.len() { let n = out[i]; if n > -100000 && n < 100000 && mix < 100000000 && mix > -100000000 { mix = mix * 3 + n; } } } (r, out.len(), mix, if out.len() > 6 { out[6] } else { 0 }) }"#,
+    // 调用自己的函数把**自己的**缓冲区借给自己的下一层：每一层各有一个，里面那一层改的是外面那一层的那个，自己的又是新的。
+    r#"fn nest(got: &mut [Int; max 3], n: Int, depth: Int) -> Int requires n >= 0 && n <= 100 && depth >= 0 && depth <= 4 decreases depth calls 6 else -1 {
+           let mut own: [Int; max 3] = [];
+           own.push(n);
+           if got.len() < 3 { got.push(n + depth); }
+           if depth <= 0 { return got.len(); }
+           let inner = nest(&mut own, n, depth - 1);
+           if own[0] != n || inner > 3 { return -50; }
+           let mut total = 0;
+           for i in 0..3 { if i < own.len() { let k = own[i]; if k >= 0 && k <= 200 { total += k; } } }
+           if got.len() < 3 { got.push(total); }
+           let again = nest(&mut got, n, depth - 1);
+           if again < -1 || again > 3 { return -60; }
+           total + again
+       }
+       probe nests(p: Str max 40) -> (Int, Int, Int) budget steps 1 total { let mut top: [Int; max 3] = []; let r = nest(&mut top, p.len(), 4); (r, top.len(), if top.len() > 1 { top[1] } else { -9 }) }"#,
+    // 自己的和借来的在同一次调用里换着给：两层之间左右对调。
+    r#"fn swap(a: &mut [Int; max 4], b: &mut [Int; max 4], depth: Int) -> Int requires depth >= 0 && depth <= 5 decreases depth calls 6 else 0 {
+           if a.len() < 4 { a.push(depth); }
+           if depth <= 0 { return b.len(); }
+           let mut c: [Int; max 4] = [];
+           if depth == 3 { c.push(77); let k = swap(&mut c, &mut a, depth - 1); if c.len() < 2 { return -1; } if b.len() < 4 { b.push(c[1]); } return k; }
+           swap(&mut b, &mut a, depth - 1)
+       }
+       probe swaps(p: Str max 40) -> ((Int, Int, Int), (Int, Int)) budget steps 1 total { let mut x: [Int; max 4] = []; let mut y: [Int; max 4] = []; if p.len() > 3 { y.push(p.len()); } let r = swap(&mut x, &mut y, 5); ((r, x.len(), y.len()), (if x.len() > 0 { x[x.len() - 1] } else { -1 }, if y.len() > 0 { y[y.len() - 1] } else { -1 })) }"#,
+];
+
+/// 手写的往外面给的缓冲区里写（S26）：每种情况至少一次。结果和写出去的东西，三条路都要一样。
+#[allow(dead_code)]
+pub const OUTS: &[&str] = &[
+    // 自己的字节缓冲区（个数不是 8 的倍数）、外面给的字节缓冲区：加、改、取、借给函数、倒着抄出去。0 和 255 都放过。
+    r#"fn copy(from: &mut [Byte; max 13], to: &mut [Byte; max 21]) -> Int { let n = from.len(); let mut done = 0; for i in 0..n { let at = n - 1 - i; if at >= 0 && at < from.len() && to.len() < 21 { to.push(from[at]); done += 1; } } done }
+       probe flips(p: Str max 40, out: &mut [Byte; max 21]) -> (Int, Int, Int) budget steps 1 total {
+           let mut own: [Byte; max 13] = [];
+           for i in 0..p.len() { if own.len() >= 13 { break; } own.push(p[i]); }
+           if own.len() > 2 { own[1] = 255; own[0] = 0; own[2] = (own[1] - own[0]) & 255; }
+           let a = copy(&mut own, &mut out);
+           let b = copy(&mut own, &mut out);
+           if out.len() > 7 { out[7] = b'!'; out[6] = (out[7] + 1) & 0x7f; }
+           (a, b, if out.len() > 0 { out[out.len() - 1] * 1000 } else { -1 })
+       }"#,
+    // 两个往外写的，一个是自己定义的类型、里面有文字，一个是整数；写了一半才说不行的那种也有。
+    r#"struct Pair { key: Str, value: Option<Str> }
+       probe tables_out(p: Str max 60, pairs: &mut [Pair; max 5], at: &mut [Int; max 3]) -> Result<Int, Str> budget steps 1 total {
+           for part in p.split(",") {
+               if part.is_empty() { if at.len() < 3 { at.push(pairs.len()); } continue; }
+               if pairs.len() >= 5 { return Err(part); }
+               pairs.push(match part.split_once("=") { Some((k, v)) => Pair { key: k.trim(), value: Some(v) }, None => Pair { key: part, value: None } });
+           }
+           if at.len() > 0 && pairs.len() > 0 { pairs[0] = Pair { key: "头一个", value: Some(pairs[0].key) }; at[0] = -5; }
+           Ok(pairs.len() * 10 + at.len())
+       }"#,
+    // 调用自己的函数一路往外写；它自己的字节缓冲区借给它的下一层。
+    r#"fn deep(out: &mut [Byte; max 50], over: &mut [Byte; max 9], n: Int, depth: Int) -> Int requires n >= 0 && n <= 40 && depth >= 0 && depth <= 4 decreases depth calls 12 else -1 {
+           let mut own: [Byte; max 9] = [];
+           own.push(b'a' + depth);
+           own.push(n);
+           if out.len() < 50 { out.push(b'0' + depth); }
+           if over.len() < 9 { over.push(n + depth); }
+           if depth <= 0 { return over.len(); }
+           let k = deep(&mut out, &mut own, n, depth - 1);
+           for i in 0..9 { if i < own.len() && out.len() < 50 { out.push(own[i]); } }
+           if n % 2 == 1 { let _ = deep(&mut out, &mut over, n, depth - 1); }
+           k
+       }
+       probe deeps(p: Str max 40, out: &mut [Byte; max 50]) -> (Int, Int) budget steps 1 total { let mut top: [Byte; max 9] = []; let k = deep(&mut out, &mut top, p.len(), 4); (k, top.len()) }"#,
+    // 什么都没写、一次写满、成员是一个字也不到的一个字节。
+    r#"probe one_byte(p: Str max 40, out: &mut [Byte; max 1], flags: &mut [Bool; max 9]) -> Bool budget steps 1 total { for w in p.split(" ") { if flags.len() < 9 { flags.push(w.is_empty()); } } if p.len() > 3 && out.len() < 1 { out.push(p[3]); } out.len() == 1 }"#,
+];
+
 /// 手写的调用自己的函数（S25）：每种情况至少一次。解释器、写成 Rust 的那条路、直接出机器码的那条路都拿它们互相比。
 #[allow(dead_code)]
 pub const RECURSIVE: &[&str] = &[
@@ -535,6 +680,16 @@ enum Held {
     Whole(String),
 }
 
+/// 缓冲区的成员是什么类型，写出来的样子。
+fn item_text(ty: T) -> &'static str {
+    match ty {
+        T::IntBuf => "Int",
+        T::ByteBuf => "Byte",
+        T::StrBuf => "Str",
+        _ => "Kind",
+    }
+}
+
 impl Gen {
     /// [`DATA`] 里挑一种（第几个）：不用自己定义的类型的程序只在前七种里挑。
     fn datum(&mut self) -> usize {
@@ -596,7 +751,7 @@ impl Gen {
     /// （问长度、按下标取都算；只往里加、只改不算）——一次都没取过的，出作用域之前要补一句。
     fn buffer(&mut self, of: Option<T>, read: bool) -> Option<(String, T, u32)> {
         let item = |ty: T| match ty {
-            T::IntBuf => Some(T::Int),
+            T::IntBuf | T::ByteBuf => Some(T::Int),
             T::StrBuf => Some(T::Str),
             T::KindBuf => Some(T::Kind),
             _ => None,
@@ -623,6 +778,26 @@ impl Gen {
         String::new()
     }
 
+    /// 放进缓冲区 `b` 的一个值。
+    fn member(&mut self, b: &str, item: T, depth: u32) -> String {
+        let e = self.expr(item, depth);
+        self.fitting(b, e)
+    }
+
+    /// 缓冲区 `b` 的成员是字节的话，把整数 `e` 收进 0 到 255 里。偶尔不收、或者收得松了一点：那样的程序多半该拒。
+    fn fitting(&mut self, b: &str, e: String) -> String {
+        if !self.vars.iter().any(|v| v.name == b && v.ty == T::ByteBuf) {
+            return e;
+        }
+        match self.rng.below(20) {
+            0 => e,
+            1 => format!("({e}) & 256"),
+            2 | 3 => format!("if ({e}) >= 0 {{ 255 }} else {{ 0 }}"),
+            4..=6 => format!("if ({e}) == 5 {{ 1 }} else {{ {} }}", self.byte()),
+            _ => format!("({e}) & {}", ["255", "255", "0x7f", "31"][self.rng.below(4)]),
+        }
+    }
+
     /// 缓冲区（只在探针里）：声明一个；往里加（先看满没满的、满了就离开的、不看的、留出两个的地方加两个的、两支各加一个的、
     /// 在循环里加的、数着圈数加的）；按下标取（先看够不够长的、不看的、取最后一个的、一个一个走的）；
     /// 改成员（先看下标的、不看的、下标是算出来的、头两个对换的）。
@@ -634,7 +809,7 @@ impl Gen {
         let (b, item, cap, mut out) = match found {
             Some((b, item, cap)) => (b, item, cap, String::new()),
             None => {
-                let (ty, item, text) = [(T::IntBuf, T::Int, "Int"), (T::StrBuf, T::Str, "Str"), (T::KindBuf, T::Kind, "Kind")][self.rng.below(if self.plain { 2 } else { 3 })];
+                let (ty, item, text) = [(T::IntBuf, T::Int, "Int"), (T::StrBuf, T::Str, "Str"), (T::ByteBuf, T::Int, "Byte"), (T::KindBuf, T::Kind, "Kind")][self.rng.below(if self.plain { 3 } else { 4 })];
                 let cap: u32 = [1, 2, 2, 3, 4, 4, 8, 8, 64, 300, 4096][self.rng.below(11)];
                 let b = self.fresh();
                 self.vars.push(Var { name: b.clone(), ty, mutable: false, used: false, wild: false });
@@ -644,7 +819,7 @@ impl Gen {
                 if self.rng.chance(40) {
                     let n = if self.rng.chance(95) { ([1, 1, 2, 3][self.rng.below(4)] as u32).min(cap) } else { cap.min(3) + 1 };
                     for _ in 0..n {
-                        out += &format!("{b}.push({}); ", self.expr(item, 1));
+                        out += &format!("{b}.push({}); ", self.member(&b, item, 1));
                     }
                 } else {
                     empty = true;
@@ -658,32 +833,32 @@ impl Gen {
         let text = match op {
             // 没满才加。偶尔判断得松了一点，或者用的是 `!=`（它不收窄）。
             0..=7 => {
-                let e = self.expr(item, 2);
+                let e = self.member(&b, item, 2);
                 let cond = if self.rng.chance(93) { format!("{b}.len() < {cap}") } else { [format!("{b}.len() <= {cap}"), format!("{b}.len() < {cap} + 1"), format!("{b}.len() != {cap}")][self.rng.below(3)].clone() };
                 format!("if {cond} {{ {b}.push({e}); }} ")
             }
             // 满了就离开。
             8..=10 => {
-                let (bail, e) = (self.leave(), self.expr(item, 2));
+                let (bail, e) = (self.leave(), self.member(&b, item, 2));
                 format!("if {b}.len() >= {cap} {{ {bail} }} {b}.push({e}); ")
             }
             // 不看就加：前面一句挨一句数得清的才过得去。
-            11 => format!("{b}.push({}); ", self.expr(item, 1)),
+            11 => format!("{b}.push({}); ", self.member(&b, item, 1)),
             // 留出两个的地方，加两个；有时只留了一个。
             12 | 13 => {
-                let (room, e, f) = (if self.rng.chance(85) { "+ 1 " } else { "" }, self.expr(item, 1), self.expr(item, 1));
+                let (room, e, f) = (if self.rng.chance(85) { "+ 1 " } else { "" }, self.member(&b, item, 1), self.member(&b, item, 1));
                 format!("if {b}.len() {room}< {cap} {{ {b}.push({e}); {b}.push({f}); }} ")
             }
             // 两支各加一个：出了分岔，多了正好一个。
             14 | 15 => {
-                let (bail, c, e, f) = (self.leave(), self.expr(T::Bool, 1), self.expr(item, 1), self.expr(item, 1));
+                let (bail, c, e, f) = (self.leave(), self.expr(T::Bool, 1), self.member(&b, item, 1), self.member(&b, item, 1));
                 format!("if {b}.len() >= {cap} {{ {bail} }} if {c} {{ {b}.push({e}); }} else {{ {b}.push({f}); }} ")
             }
             // 在循环里加：每圈先看满没满。加的多半是这一圈的那一段文字。
             16..=19 => {
                 let (l, lines) = (self.fresh(), self.expr(T::Lines, 2));
                 let e = match item {
-                    T::Int => format!("({l}).len()"),
+                    T::Int => self.fitting(&b, format!("({l}).len()")),
                     T::Str if self.rng.chance(70) => l.clone(),
                     T::Str => format!("({l}).trim()"),
                     _ => format!("Kind::Name({l})"),
@@ -702,7 +877,7 @@ impl Gen {
                 self.after(&i, T::Int, &format!("0..{n}"), &format!("{b}.push({e}); "), depth)
             }
             20 | 21 => {
-                let e = self.expr(item, 2);
+                let e = self.member(&b, item, 2);
                 format!("if {b}.len() < {cap} {{ {b}.push({e}); }} ")
             }
             // 取：先看够不够长。
@@ -739,7 +914,7 @@ impl Gen {
                     3 => format!("{i} - 1"),
                     _ => i.clone(),
                 };
-                let change = if self.rng.chance(35) { format!("{b}[{i}] = {}; ", self.expr(item, 1)) } else { String::new() };
+                let change = if self.rng.chance(35) { format!("{b}[{i}] = {}; ", self.member(&b, item, 1)) } else { String::new() };
                 let mark = self.vars.len();
                 self.vars.push(Var { name: i.clone(), ty: T::Int, mutable: false, used: true, wild: false });
                 let got = self.got(&x, item);
@@ -751,12 +926,12 @@ impl Gen {
             }
             // 改一个：先看下标（有时不看）。
             36 | 37 => {
-                let e = self.expr(item, 2);
+                let e = self.member(&b, item, 2);
                 if self.rng.chance(90) { format!("if {k} < {b}.len() {{ {b}[{k}] = {e}; }} ") } else { format!("{b}[{k}] = {e}; ") }
             }
             // 下标是算出来的：两头都比过才能用。有时只比了一头。
             38 => {
-                let (i, e, v) = (self.fresh(), self.expr(T::Int, 1), self.expr(item, 1));
+                let (i, e, v) = (self.fresh(), self.expr(T::Int, 1), self.member(&b, item, 1));
                 let lower = if self.rng.chance(90) { format!("{i} >= 0 && ") } else { String::new() };
                 format!("let {i} = {e}; if {lower}{i} < {b}.len() {{ {b}[{i}] = {v}; }} ")
             }
@@ -1019,7 +1194,7 @@ impl Gen {
             // 只能从表里来；没有的话由调用方避开。
             T::Listener | T::Proc | T::Files | T::File | T::Content | T::Strs | T::Nums => self.var(ty).unwrap_or_default(),
             // 缓冲区不是值：没有哪里会来要。
-            T::IntBuf | T::StrBuf | T::KindBuf => unreachable!("缓冲区不能当值用"),
+            T::IntBuf | T::ByteBuf | T::StrBuf | T::KindBuf => unreachable!("缓冲区不能当值用"),
         }
     }
 
@@ -1051,7 +1226,9 @@ impl Gen {
     /// 调用第 `k` 个函数。
     fn invoke(&mut self, k: usize, depth: u32) -> String {
         self.helpers[k].called = true;
-        let (name, params) = (self.helpers[k].name.clone(), self.helpers[k].params.clone());
+        let (name, params, caps) = (self.helpers[k].name.clone(), self.helpers[k].params.clone(), self.helpers[k].caps.clone());
+        // 借出去的缓冲区。手里没有合适的，就在这次调用外面套一对花括号，当场声明一个。
+        let (mut fresh, mut taken) = (String::new(), Vec::new());
         // 契约里写了两个参数的关系：多半给两个看得出关系的（同一个变量和它加上一点），少数随便给。
         let mut tied: Vec<(usize, String)> = Vec::new();
         if let Some((a, b)) = self.helpers[k].tied {
@@ -1071,13 +1248,35 @@ impl Gen {
         let deep = self.helpers[k].depth;
         let mut args = Vec::new();
         for (i, ty) in params.iter().enumerate() {
+            if caps[i] > 0 {
+                let v = self.lendable(*ty, caps[i], &taken).unwrap_or_else(|| {
+                    let v = self.fresh();
+                    fresh += &format!("let mut {v}: [{}; max {}] = []; ", item_text(*ty), caps[i]);
+                    v
+                });
+                args.push(format!("&mut {v}"));
+                taken.push(v);
+                continue;
+            }
             args.push(match (tied.iter().find(|t| t.0 == i), deep) {
                 (Some((_, given)), _) => given.clone(),
                 (None, Some((at, lo, hi))) if at == i && self.rng.chance(92) => (lo + self.rng.below((hi - lo + 1) as usize) as i64).to_string(),
                 (None, _) => self.expr(*ty, depth),
             });
         }
-        format!("{name}({})", args.join(", "))
+        let call = format!("{name}({})", args.join(", "));
+        if fresh.is_empty() { call } else { format!("{{ {fresh}{call} }}") }
+    }
+
+    /// 手里一个能借给这种参数的缓冲区：成员的类型、最多几个都要一样，而且这一次调用里还没有借过。借出去就算用过了。
+    fn lendable(&mut self, ty: T, cap: u32, taken: &[String]) -> Option<String> {
+        let found: Vec<usize> = (0..self.vars.len()).filter(|i| self.vars[*i].ty == ty && !taken.contains(&self.vars[*i].name) && self.caps.iter().any(|(n, c)| *n == self.vars[*i].name && *c == cap)).collect();
+        if found.is_empty() {
+            return None;
+        }
+        let v = &mut self.vars[found[self.rng.below(found.len())]];
+        v.used = true;
+        Some(v.name.clone())
     }
 
     /// 次数用完以后交出的那个值：写死的，类型是函数交出来的那一种。
@@ -1100,8 +1299,16 @@ impl Gen {
     /// 函数 `name` 调用它自己的一句：结果放进一个新的变量。参数多半原样往下传（一定合契约），深度多半减一。
     /// 调用自己交回来的数，核对的时候只知道是个整数（或者在保证的范围里）：当成什么数都可能的来用。
     fn again(&mut self, name: &str, params: &[(String, T, String, bool)], ret: T) -> String {
-        let mut args = Vec::new();
+        let (mut args, mut taken) = (Vec::new(), Vec::new());
         for (i, (v, ty, _, _)) in params.iter().enumerate() {
+            // 借来的缓冲区：多半接着往下借，有时换成函数自己的一个（每一层各有各的）。
+            if let Some(cap) = self.caps.iter().find(|(n, _)| n == v).map(|(_, cap)| *cap) {
+                let own = if self.rng.chance(35) || taken.contains(v) { self.lendable(*ty, cap, &taken) } else { None };
+                let Some(b) = own.or_else(|| (!taken.contains(v)).then(|| v.clone())) else { return String::new() };
+                args.push(format!("&mut {b}"));
+                taken.push(b);
+                continue;
+            }
             args.push(if i + 1 == params.len() {
                 // 减得多了会比下限还小：那样的程序两边都该拒，少造。
                 if self.rng.chance(3) { format!("{v} - 2") } else { format!("{v} - 1") }
@@ -1128,7 +1335,9 @@ impl Gen {
             // 范围和长度大多给得宽（调用的地方给什么都行），少数给得窄——那样的程序两边都该拒。
             // 会不会调用自己（只在探针里）：会的话一定带契约，最后多一个整数参数当深度。
             let recursive = self.recursion && self.rng.chance(45);
-            let contracted = recursive || self.rng.chance(45);
+            // 收不收缓冲区（只在探针里）：收的话也一定带契约。
+            let lent = if self.buffers && self.rng.chance(45) { 1 + self.rng.below(2) } else { 0 };
+            let contracted = recursive || lent > 0 || self.rng.chance(45);
             // 每个参数：名字，类型，类型的写法（带着 max），是不是什么数都可能。
             let mut params: Vec<(String, T, String, bool)> = Vec::new();
             let mut requires: Vec<String> = Vec::new();
@@ -1150,6 +1359,13 @@ impl Gen {
                     }
                 }
                 params.push((v, ty, text, wild));
+            }
+            // 收的缓冲区插在随便哪个位置上（头两个参数要写关系的话，插在它们后面，免得挪了位置）。最多几个多半很小：容易满。
+            for _ in 0..lent {
+                let (v, ty, cap) = (self.fresh(), [T::IntBuf, T::StrBuf, T::ByteBuf, T::KindBuf][self.rng.below(if self.plain { 3 } else { 4 })], [1u32, 2, 2, 3, 4, 4, 8, 8, 64][self.rng.below(9)]);
+                let at = if pair { params.len() } else { self.rng.below(params.len() + 1) };
+                params.insert(at, (v.clone(), ty, format!("&mut [{}; max {cap}]", item_text(ty)), false));
+                self.caps.push((v, cap));
             }
             // 两个整数参数之间的关系，结果和参数之间的关系：只看各自的范围是核对不了的。深度不算在里面：它每一层都在变。
             let ints: Vec<usize> = (0..params.len()).filter(|i| params[*i].1 == T::Int).collect();
@@ -1191,7 +1407,8 @@ impl Gen {
             }
             let mut calls = 0;
             for _ in 0..self.rng.below(4) {
-                body += &self.stmt(2);
+                // 收缓冲区的函数：多半是冲着它去的。
+                body += &if lent > 0 && self.rng.chance(60) { self.buffered(1) } else { self.stmt(2) };
                 if deep.is_some() && self.rng.chance(45) {
                     calls += 1;
                     // 有时在循环里调用：走到一半的循环，里面那一层回来以后要接着走。
@@ -1213,7 +1430,7 @@ impl Gen {
             self.answers.clear();
             let list: Vec<String> = params.iter().map(|(v, _, text, _)| format!("{v}: {text}")).collect();
             out.push(format!("fn f{k}({}) -> {ret_text}{contract} {{ {body}{last} }} ", list.join(", ")));
-            self.helpers.push(Helper { name: format!("f{k}"), params: params.iter().map(|p| p.1).collect(), ret, called: false, tied, depth: deep });
+            self.helpers.push(Helper { name: format!("f{k}"), params: params.iter().map(|p| p.1).collect(), caps: params.iter().map(|p| self.caps.iter().find(|(n, _)| *n == p.0).map_or(0, |(_, cap)| *cap)).collect(), ret, called: false, tied, depth: deep });
         }
         out
     }
@@ -1421,7 +1638,7 @@ impl Gen {
                 T::Tok => format!("if {n}.text.is_empty() {{ }} "),
                 T::Nest => format!("if {n}.on {{ }} "),
                 // 一次都没取过的缓冲区：问一下它的长度。
-                T::IntBuf | T::StrBuf | T::KindBuf => format!("if {n}.len() > 0 {{ }} "),
+                T::IntBuf | T::ByteBuf | T::StrBuf | T::KindBuf => format!("if {n}.len() > 0 {{ }} "),
             };
         }
         out
@@ -1993,6 +2210,16 @@ impl Gen {
         g.probe = Some(ty);
         g.declare("p", T::Str, false, false);
         g.declare("q", T::Str, false, false);
+        // 往外面给的缓冲区里写（S26）：用缓冲区的探针里一半有。用法和自己声明的一样，只是进来就有。
+        let mut outs = String::new();
+        if g.buffers && g.rng.chance(50) {
+            for _ in 0..1 + g.rng.below(2) {
+                let (v, ty, cap) = (g.fresh(), [T::ByteBuf, T::ByteBuf, T::IntBuf, T::StrBuf, T::KindBuf][g.rng.below(if g.plain { 4 } else { 5 })], [1u32, 2, 3, 4, 7, 8, 13, 64, 4096][g.rng.below(9)]);
+                outs += &format!(", {v}: &mut [{}; max {cap}]", item_text(ty));
+                g.declare(&v, ty, false, false);
+                g.caps.push((v, cap));
+            }
+        }
         let mut body = String::new();
         for _ in 0..2 + g.rng.below(5) {
             body += &g.stmt(3);
@@ -2000,7 +2227,7 @@ impl Gen {
         body += &g.call_the_rest();
         let last = g.finding();
         body += &g.close(0);
-        let main = format!("probe {name}(p: Str max {}, q: Str max {}) -> {ret} budget steps 1 total {{ {body}{last} }}", max[0], max[1]);
+        let main = format!("probe {name}(p: Str max {}, q: Str max {}{outs}) -> {ret} budget steps 1 total {{ {body}{last} }}", max[0], max[1]);
         let text = g.mark(helpers.concat(), main).generic();
         // 用到的公理，声明补在最后。
         let axioms: String = AXIOMS.iter().filter(|(name, _)| text.contains(&format!("{name}("))).map(|(_, decl)| *decl).collect();

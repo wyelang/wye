@@ -5,7 +5,7 @@ use std::cell::Cell;
 
 use chitin::Admitted;
 use chitin_run::system::Entry;
-use chitin_run::{call, call_with, run_on_this_stack, Datum, Finding, FsFail, Listener, Proc, Sandbox, Stop, System};
+use chitin_run::{call, call_with, run_on_this_stack, Datum, Filled, Finding, FsFail, Listener, Proc, Sandbox, Stop, System};
 use wye_core::ir::Limit;
 use wye_core::pack;
 
@@ -1169,4 +1169,119 @@ fn a_formula_with_brackets_is_read_by_a_function_that_calls_itself() {
     assert_eq!((long.len(), calc(&long)), (255, Ok(64)));
     println!("最坏 {} 步，这些式子里最多用了 {most} 步", probe.steps());
     assert_eq!(probe.steps(), 11_958_808);
+}
+
+/// 往外面给的缓冲区里写（S26）。S26 验收的就是这个探针：读进一段源程序，把里面的词照固定的格式一个字节一个字节写出去。
+/// 写出去的和另外用 Rust 写的一个比，一个字节不差；真的执行不超过算出来的最坏步数。
+#[test]
+fn a_program_is_cut_into_words_and_written_out_as_bytes() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let probe = chitin::check(wye_bounds::check_source(&std::fs::read_to_string(root.join("probes/tokens.wye")).unwrap(), None).unwrap().0).unwrap();
+    assert_eq!((probe.steps(), probe.bytes()), (132_916_274, 1_048_595));
+    let mut most = 0;
+    let mut cut = |src: &str| {
+        let (got, steps) = chitin_run::fill(&probe, &[src], None);
+        assert!(steps <= probe.steps(), "{steps} 步");
+        most = most.max(steps);
+        let (said, outs) = got.unwrap_or_else(|e| panic!("{e:?}"));
+        let [Filled::Bytes(bytes)] = &outs[..] else { panic!("{outs:?}") };
+        let said = match said {
+            Datum::Ok(n) => match *n {
+                Datum::Int(n) => Ok(n as usize),
+                other => panic!("{other:?}"),
+            },
+            Datum::Err(e) => match *e {
+                Datum::Form(k, inside) => match inside[..] {
+                    [Datum::Int(at)] => Err((["BadByte", "Unclosed", "Full"][k as usize], at as usize)),
+                    _ => panic!("{inside:?}"),
+                },
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        };
+        (said, String::from_utf8_lossy(bytes).into_owned())
+    };
+    // 手写的几段：期望是照着样例开头写的格式自己想的。
+    for (src, want, out) in [
+        ("let x = 42;", Ok(5), "word 0 let\nword 4 x\nmark 6 =\nnumber 8 42\nmark 10 ;\n"),
+        ("", Ok(0), ""),
+        (" \n\t\r", Ok(0), ""),
+        ("a", Ok(1), "word 0 a\n"),
+        ("a1_b 1_0", Ok(2), "word 0 a1_b\nnumber 5 1_0\n"),
+        ("1a", Ok(2), "number 0 1\nword 1 a\n"),
+        ("a// 注释 \"没有合上\nb", Ok(2), "word 0 a\nword 25 b\n"),
+        ("a /b", Ok(3), "word 0 a\nmark 2 /\nword 3 b\n"),
+        ("/", Ok(1), "mark 0 /\n"),
+        ("//", Ok(0), ""),
+        (r#""一 \"二" x"#, Ok(2), "text 0 \"一 \\\"二\"\nword 12 x\n"),
+        (r#""\\" x"#, Ok(2), "text 0 \"\\\\\"\nword 5 x\n"),
+        ("ab 一", Err(("BadByte", 3)), "word 0 ab\n"),
+        ("x \"y", Err(("Unclosed", 2)), "word 0 x\ntext 2 \"y"),
+        ("a\0", Err(("BadByte", 1)), "word 0 a\n"),
+    ] {
+        assert_eq!(cut(src), (want, out.to_string()), "{src}");
+    }
+    // 真的源程序：样例全部拿来切一遍，再把几段接在一起；另外用 Rust 写的那一个（写法不一样：先找出词的两头，再写）说的要一样。
+    let mut all = String::new();
+    let mut files = 0;
+    for dir in ["", "probes", "fixes", "modules"] {
+        for entry in std::fs::read_dir(root.join(dir)).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "wye") {
+                let text = std::fs::read_to_string(path).unwrap();
+                assert_eq!(cut(&text), by_hand(&text));
+                all += &text;
+                files += 1;
+            }
+        }
+    }
+    let mut long = all.repeat(1 + (1 << 16) / all.len());
+    long.truncate((0..=1 << 16).rev().find(|n| long.is_char_boundary(*n)).unwrap());
+    assert_eq!(cut(&long), by_hand(&long));
+    // 写得最多的一种：64K 个标点。一个 1M 的缓冲区还放得下。
+    let marks = ";".repeat(1 << 16);
+    let (said, out) = cut(&marks);
+    assert_eq!((said, out.len()), (Ok(1 << 16), by_hand(&marks).1.len()));
+    assert!(out.len() < 1 << 20 && out.len() > 800_000, "{}", out.len());
+    println!("切了 {files} 个样例和一段 64K 的；最多用了 {most} 步，最坏 {} 步", probe.steps());
+}
+
+/// 切词的样例应该写出什么：另外写的一份。
+fn by_hand(src: &str) -> (Result<usize, (&'static str, usize)>, String) {
+    let (b, mut at, mut count, mut out) = (src.as_bytes(), 0, 0, Vec::new());
+    let run = |from: usize, ok: &dyn Fn(u8) -> bool| from + b[from..].iter().take_while(|c| ok(**c)).count();
+    let end = |said, out: Vec<u8>| (said, String::from_utf8_lossy(&out).into_owned());
+    while at < b.len() {
+        if b[at].is_ascii_whitespace() && b[at] != 0x0c {
+            at += 1;
+            continue;
+        }
+        if b[at..].starts_with(b"//") {
+            at = run(at, &|c| c != b'\n') + 1;
+            continue;
+        }
+        if !b[at].is_ascii_graphic() {
+            return end(Err(("BadByte", at)), out);
+        }
+        let (kind, to) = match b[at] {
+            c if c.is_ascii_alphabetic() || c == b'_' => ("word", run(at, &|c| c.is_ascii_alphanumeric() || c == b'_')),
+            c if c.is_ascii_digit() => ("number", run(at, &|c| c.is_ascii_digit() || c == b'_')),
+            b'"' => {
+                let mut to = at + 1;
+                while to < b.len() && b[to] != b'"' {
+                    to += if b[to] == b'\\' { 2 } else { 1 };
+                }
+                if to >= b.len() {
+                    out.extend(format!("text {at} ").bytes().chain(b[at..].iter().copied()));
+                    return end(Err(("Unclosed", at)), out);
+                }
+                ("text", to + 1)
+            }
+            _ => ("mark", at + 1),
+        };
+        out.extend(format!("{kind} {at} ").bytes().chain(b[at..to].iter().copied()).chain([b'\n']));
+        count += 1;
+        at = to;
+    }
+    end(Ok(count), out)
 }

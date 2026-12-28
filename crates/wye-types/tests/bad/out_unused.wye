@@ -1,0 +1,4 @@
+// 期望 2:27 缓冲区 `out` 从来没有用过
+probe t(line: Str max 64, out: &mut [Int; max 4]) -> Int budget steps 1000, bytes 64 total {
+    line.len()
+}

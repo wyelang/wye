@@ -1,0 +1,5 @@
+// 期望 3:13 `&` 只用来借缓冲区，写在两个地方
+check t() -> Finding reads "/etc/x" budget steps 1000, bytes 1K total {
+    let x = &mut y;
+    Finding::pass()
+}

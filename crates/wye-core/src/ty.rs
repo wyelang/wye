@@ -50,6 +50,9 @@ pub enum Ty {
     Listener,
     /// 进程表里的一项。
     Proc,
+    /// 一个字节（S26）。它不是一种值，只能当缓冲区的成员：`out: &mut [Byte; max 1M]`。
+    /// 放进去的是 0 到 255 的 `Int`，取出来还是 `Int`；一个成员占一个字节，不是八个。见 [`Ty::member`]。
+    Byte,
     Option(Box<Ty>),
     Result(Box<Ty>, Box<Ty>),
     /// 一串值，只能用 `for` 遍历或者用 `.nth()` 取其中一个。
@@ -129,7 +132,7 @@ impl TypeDef {
                 Ty::Option(t) | Ty::Seq(t) | Ty::Array(t, _) => earlier(t, id),
                 Ty::Result(t, e) => earlier(t, id) && earlier(e, id),
                 Ty::Tuple(items) => items.iter().all(|t| earlier(t, id)),
-                Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => true,
+                Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Byte | Ty::Param(_) => true,
             }
         }
         let (mut nodes, mut depth, mut text) = (1usize, 1usize, false);
@@ -243,7 +246,7 @@ impl Ty {
                     *left = left.checked_sub(d.nodes - 1)?;
                     Some(depth + d.depth - 1).filter(|deepest| *deepest <= MAX_TY_DEPTH)
                 }
-                Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => Some(depth),
+                Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Byte | Ty::Param(_) => Some(depth),
             }
         }
         let mut left = MAX_TY_NODES;
@@ -261,8 +264,18 @@ impl Ty {
             Ty::Option(t) => t.is_data(),
             Ty::Result(t, e) => t.is_data() && e.is_data(),
             Ty::Tuple(items) => items.iter().all(Ty::is_data),
-            Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Seq(_) | Ty::Array(..) | Ty::Param(_) => false,
+            Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Byte | Ty::Seq(_) | Ty::Array(..) | Ty::Param(_) => false,
         }
+    }
+
+    /// 能不能当缓冲区的成员：数据，或者字节。
+    pub fn is_member(&self) -> bool {
+        matches!(self, Ty::Byte) || self.is_data()
+    }
+
+    /// 缓冲区的成员是这种类型的话，放进去、取出来的值是什么类型：字节是 `Int`，别的就是它自己。
+    pub fn member(&self) -> &Ty {
+        if matches!(self, Ty::Byte) { &Ty::Int } else { self }
     }
 
     /// 这种值是不是要恰好用一次：回执、修复的结论，和里面装着它们的 `Option`、`Result`。
@@ -275,7 +288,7 @@ impl Ty {
             Ty::Option(t) | Ty::Seq(t) | Ty::Array(t, _) => t.once(),
             Ty::Result(t, e) => t.once() || e.once(),
             Ty::Tuple(items) => items.iter().any(Ty::once),
-            Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) | Ty::Def(_) => false,
+            Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Byte | Ty::Param(_) | Ty::Def(_) => false,
         }
     }
 
@@ -286,7 +299,7 @@ impl Ty {
             Ty::Option(t) | Ty::Seq(t) => t.has_array(),
             Ty::Result(t, e) => t.has_array() || e.has_array(),
             Ty::Tuple(items) => items.iter().any(Ty::has_array),
-            Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) | Ty::Def(_) => false,
+            Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Byte | Ty::Param(_) | Ty::Def(_) => false,
         }
     }
 
@@ -297,7 +310,7 @@ impl Ty {
             Ty::Option(t) | Ty::Seq(t) | Ty::Array(t, _) => t.has_param(),
             Ty::Result(t, e) => t.has_param() || e.has_param(),
             Ty::Tuple(items) => items.iter().any(Ty::has_param),
-            Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Def(_) => false,
+            Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Byte | Ty::Def(_) => false,
         }
     }
 
@@ -308,7 +321,7 @@ impl Ty {
             Ty::Option(t) | Ty::Seq(t) | Ty::Array(t, _) => t.has_def(),
             Ty::Result(t, e) => t.has_def() || e.has_def(),
             Ty::Tuple(items) => items.iter().any(Ty::has_def),
-            Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => false,
+            Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Byte | Ty::Param(_) => false,
         }
     }
 
@@ -320,7 +333,7 @@ impl Ty {
             Ty::Result(t, e) => t.has_text() || e.has_text(),
             Ty::Tuple(items) => items.iter().any(Ty::has_text),
             Ty::Def(d) => d.text,
-            Ty::Int | Ty::Bool | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Param(_) => false,
+            Ty::Int | Ty::Bool | Ty::Unit | Ty::Never | Ty::Finding | Ty::Outcome | Ty::Change | Ty::FsError | Ty::Listener | Ty::Proc | Ty::Byte | Ty::Param(_) => false,
         }
     }
 
@@ -338,6 +351,7 @@ impl Ty {
             Ty::FsError => "FsError",
             Ty::Listener => "Listener",
             Ty::Proc => "Proc",
+            Ty::Byte => "Byte",
             Ty::Option(_) => "Option",
             Ty::Result(..) => "Result",
             Ty::Seq(_) => "Seq",

@@ -1,0 +1,4 @@
+// 期望 2:115 一个探针最多往 4 个缓冲区里写
+probe t(line: Str max 64, a: &mut [Int; max 4], b: &mut [Int; max 4], c: &mut [Int; max 4], d: &mut [Int; max 4], e: &mut [Int; max 4]) -> Int budget steps 1000, bytes 64 total {
+    a.len() + b.len() + c.len() + d.len() + e.len()
+}

@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use chitin::Admitted;
-use chitin_run::{call_with_on_this_stack, Datum, Stop};
+use chitin_run::{fill_on_this_stack, Datum, Filled, Stop};
 use wye_core::ir::Limit;
 use wye_core::ty::Ty;
 use wye_rust::{generate, generate_with, Source};
@@ -85,7 +85,7 @@ const WRITTEN: &[&str] = &[
     // 自己定义的类型：struct 里放着 enum，装在 Result 里交出去；模式里拆 struct、对 enum 的每一种情况、多选一。
     r#"struct Token { kind: Kind, text: Str } enum Kind { Name, Number, Equals } enum LexError { Empty, BadChar(Int, Int) }
        fn classify(word: Str) -> Result<Token, LexError> { if word.len() < 1 { return Err(LexError::Empty); } if word == "=" { return Ok(Token { kind: Kind::Equals, text: word }); } match word.parse_int() { Some(_) => Ok(Token { kind: Kind::Number, text: word }), None => { let first = word[0]; if first < b'a' || first > b'z' { return Err(LexError::BadChar(0, first)); } Ok(Token { kind: Kind::Name, text: word }) } } }
-       probe tokens(p: Str max 60) -> (Result<Token, LexError>, Int) budget steps 1 total { let r = classify(p.trim()); let n = match r { Ok(Token { kind: Kind::Name, text: t }) => t.len(), Ok(Token { kind: Kind::Number | Kind::Equals, text: _ }) => -1, Err(LexError::Empty) => -2, Err(LexError::BadChar(at, byte)) => at + byte }; (r, n) }"#,
+       probe tokened(p: Str max 60) -> (Result<Token, LexError>, Int) budget steps 1 total { let r = classify(p.trim()); let n = match r { Ok(Token { kind: Kind::Name, text: t }) => t.len(), Ok(Token { kind: Kind::Number | Kind::Equals, text: _ }) => -1, Err(LexError::Empty) => -2, Err(LexError::BadChar(at, byte)) => at + byte }; (r, n) }"#,
     // struct 套 struct，一层层取成员；各种情况宽窄不一样的 enum 放在可变的变量里；只有一种情况的 enum；
     // 自己定义的类型放进数组、交给泛型函数、装在 Option 里。
     r#"struct Pair { left: Str, right: Str } struct Line { key: Pair, n: Int, flag: Bool } enum Shape { Dot, Wide(Str, Int, Str), Thin(Bool) } enum Wrap { Only(Int, Str) }
@@ -198,6 +198,8 @@ impl<A: Show, B: Show> Show for (A, B) { fn show(&self) -> String { format!("({}
 impl<A: Show, B: Show, C: Show> Show for (A, B, C) { fn show(&self) -> String { format!("({}, {}, {})", self.0.show(), self.1.show(), self.2.show()) } }
 impl<A: Show, B: Show, C: Show, D: Show> Show for (A, B, C, D) { fn show(&self) -> String { format!("({}, {}, {}, {})", self.0.show(), self.1.show(), self.2.show(), self.3.show()) } }
 impl<A: Show, B: Show, C: Show, D: Show, E: Show> Show for (A, B, C, D, E) { fn show(&self) -> String { format!("({}, {}, {}, {}, {})", self.0.show(), self.1.show(), self.2.show(), self.3.show(), self.4.show()) } }
+impl Show for u8 { fn show(&self) -> String { self.to_string() } }
+impl<T: Show> Show for Vec<T> { fn show(&self) -> String { format!("[{}]", self.iter().map(Show::show).collect::<Vec<_>>().join(", ")) } }
 fn say<T: Show>(r: Result<T, made::Refused>) -> String { match r { Ok(x) => x.show(), Err(e) => format!("{e:?}") } }
 fn main() {
     use std::io::Write;
@@ -221,7 +223,7 @@ fn the_rust_and_the_interpreter_agree() {
 fn compare() {
     let count: u64 = std::env::var("WYE_RANDOM").ok().and_then(|n| n.parse().ok()).unwrap_or(120);
     let first: u64 = std::env::var("WYE_SEED").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
-    let mut probes: Vec<(String, Admitted)> = WRITTEN.iter().chain(TRUSTING).chain(gen::BUFFERS).chain(gen::RECURSIVE).map(|t| (t.to_string(), admit(t).unwrap_or_else(|| panic!("手写的要能过：{t}")))).collect();
+    let mut probes: Vec<(String, Admitted)> = WRITTEN.iter().chain(TRUSTING).chain(gen::BUFFERS).chain(gen::RECURSIVE).chain(gen::LENT).chain(gen::OUTS).map(|t| (t.to_string(), admit(t).unwrap_or_else(|| panic!("手写的要能过：{t}")))).collect();
     let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/probes");
     for e in std::fs::read_dir(examples).unwrap() {
         let text = std::fs::read_to_string(e.unwrap().path()).unwrap();
@@ -260,7 +262,16 @@ fn compare() {
     let mut main = String::from("mod made;\nfn go(which: usize, t: &[String]) -> String {\n    match which {\n");
     for (i, (_, a)) in probes.iter().enumerate() {
         let args: Vec<String> = (0..a.program().params.len()).map(|n| format!("&t[{n}]")).collect();
-        writeln!(main, "        {i} => say(made::r#{}({})),", a.program().name, args.join(", ")).unwrap();
+        let (p, outs) = (a.program(), a.program().out_ids().len());
+        if outs == 0 {
+            writeln!(main, "        {i} => say(made::r#{}({})),", p.name, args.join(", ")).unwrap();
+            continue;
+        }
+        // 往外面给的缓冲区里写的：连着调用两遍，第二遍进去的时候里面还放着第一遍的东西，交出来的得一样。
+        let fresh: String = (0..outs).map(|n| format!("let mut b{n} = Vec::new(); ")).collect();
+        let args = args.into_iter().chain((0..outs).map(|n| format!("&mut b{n}"))).collect::<Vec<_>>().join(", ");
+        let shown: String = (0..outs).map(|n| format!(" + &b{n}.show()")).collect();
+        writeln!(main, "        {i} => {{ {fresh}let mut last = String::new(); for again in [false, true] {{ let r = made::r#{}({args}); let ok = r.is_ok(); let mut said = say(r); if ok {{ said = said{shown}; }} assert!(!again || said == last); last = said; }} last }}", p.name).unwrap();
     }
     main += "        _ => panic!(),\n    }\n}\n";
     // 探针自己定义的类型：生成的 Rust 里带着 `Debug`，照它印。
@@ -285,14 +296,39 @@ fn compare() {
     let mut rng = Rng(first.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let (mut input, mut want) = (String::new(), Vec::new());
     let mut lied = 0;
+    let mut programs: Vec<String> = ["", "probes", "fixes", "modules"]
+        .iter()
+        .flat_map(|dir| std::fs::read_dir(format!("{}/../../examples/{dir}", env!("CARGO_MANIFEST_DIR"))).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "wye"))
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .chain(["let x = \"没有合上".into(), "一".into(), ";".repeat(1 << 16), "x".repeat((1 << 16) + 1)])
+        .collect();
     for (i, (source, a)) in probes.iter().enumerate() {
-        for _ in 0..if i < WRITTEN.len() + TRUSTING.len() + gen::BUFFERS.len() + gen::RECURSIVE.len() + 1 { 400 } else { 40 } {
-            let texts: Vec<String> = a.program().params.iter().map(|max| text(&mut rng, *max as usize)).collect();
+        for _ in 0..if i < WRITTEN.len() + TRUSTING.len() + gen::BUFFERS.len() + gen::RECURSIVE.len() + gen::LENT.len() + gen::OUTS.len() + 1 { 400 } else { 40 } {
+            let mut texts: Vec<String> = a.program().params.iter().map(|max| text(&mut rng, *max as usize)).collect();
+            // 切词的样例切的是真的源程序：就是样例自己。
+            if a.program().name == "tokens" {
+                texts = programs.pop().into_iter().collect();
+                if texts.is_empty() {
+                    break;
+                }
+            }
             let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-            let (outcome, steps) = call_with_on_this_stack(a, &refs, &gen::outside);
+            let (outcome, steps) = fill_on_this_stack(a, &refs, Some(&gen::outside));
             assert!(steps <= a.steps(), "{source}");
             let said = match outcome {
-                Ok(d) => show(&d, &a.program().ret, &a.program().name),
+                Ok((d, outs)) => {
+                    let p = a.program();
+                    let mut said = show(&d, &p.ret, &p.name);
+                    for (id, out) in p.out_ids().zip(&outs) {
+                        said += &match out {
+                            Filled::Bytes(all) => format!("{all:?}"),
+                            Filled::Items(all) => format!("[{}]", all.iter().map(|d| show(d, p.buffer(id).unwrap().0, &p.name)).collect::<Vec<_>>().join(", ")),
+                        };
+                    }
+                    said
+                }
                 Err(Stop::InputTooLong) => "TooLong".into(),
                 // 公理交出来的值不守它的保证：生成的 Rust 那边也是没有结果。
                 Err(Stop::Unavailable(why)) if why.contains("不守它的保证") => {
@@ -326,12 +362,16 @@ fn compare() {
     let trusting = probes.iter().filter(|(_, a)| a.program().axioms().next().is_some()).count();
     let buffered = probes.iter().filter(|(_, a)| a.program().uses_buffers()).count();
     let recursive = probes.iter().filter(|(_, a)| a.program().uses_recursion()).count();
-    println!("探针 {} 个（另有 {refused} 个被拒），其中 {trusting} 个用了公理、{buffered} 个用了缓冲区、{recursive} 个有函数调用自己；比了 {} 次，公理不守保证被看出来 {lied} 次", probes.len(), want.len());
+    let lending = probes.iter().filter(|(_, a)| gen::lends(a.program())).count();
+    let handing = probes.iter().filter(|(_, a)| a.program().outs > 0).count();
+    println!("探针 {} 个（另有 {refused} 个被拒），其中 {trusting} 个用了公理、{buffered} 个用了缓冲区、{recursive} 个有函数调用自己、{lending} 个有函数收缓冲区、{handing} 个往外面给的缓冲区里写；比了 {} 次，公理不守保证被看出来 {lied} 次", probes.len(), want.len());
     assert!(lied > 0 && kinds["Broken"] >= lied, "{kinds:?}");
     assert!(kinds["TooLong"] > 0 && kinds["None"] > 0 && kinds["Some"] > 0, "{kinds:?}");
     assert!(probes.len() as u64 > count / 3, "造出来的大多没过：{}", probes.len());
     assert!(buffered as u64 > count / 10, "用了缓冲区的太少：{buffered}");
     assert!(recursive as u64 > count / 40, "有函数调用自己的太少：{recursive}");
+    assert!(lending as u64 > count / 40, "有函数收缓冲区的太少：{lending}");
+    assert!(handing as u64 > count / 40, "往外面给的缓冲区里写的太少：{handing}");
 }
 
 #[test]
@@ -378,6 +418,12 @@ fn only_probes_with_usable_names_become_rust() {
     }
     let code = generate_with(&[Source { file: "x", probe: &a }], "crate::trusted::outside").unwrap();
     assert!(code.contains("crate::trusted::outside::outside_fn(1i64)") && code.contains("要放在 `crate::trusted::outside` 里") && !code.contains("super::axioms"), "{code}");
+
+    // 往字节的缓冲区里放之前也再看一遍在不在 0 到 255 里；外面给的缓冲区一进来先清空。
+    let bytes = admit("probe t(p: Str max 8, out: &mut [Byte; max 3], at: &mut [Int; max 2]) -> Int budget steps 1 total { out.push(7); out[0] = p.len(); at.push(1); out[0] }").unwrap();
+    let code = generate(&[Source { file: "x", probe: &bytes }]).unwrap();
+    assert!(code.contains("pub fn t<'a>(p_0: &'a str, out_1: &mut Vec<u8>, at_2: &mut Vec<i64>) -> Result<i64, Refused>"), "{code}");
+    assert!(code.contains("out_1.clear();") && code.contains("at_2.clear();") && code.contains("u8::try_from("), "{code}");
 
     // 缓冲区：往里加之前、改成员之前，生成的代码自己再比一遍。几丁放行的探针走不到这两处，
     // 所以和解释器比是比不出来的；这里钉住的是它们真的写出来了。

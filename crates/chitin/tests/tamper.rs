@@ -4,7 +4,7 @@ use std::path::Path;
 
 use chitin::{admit, check, Layer};
 use wye_core::cost::MAX_INPUT;
-use wye_core::ir::{Block, Expr, ExprKind, FnContract, Grant, Invariant, Iter, LocalId, Need, Outside, Pat, Program, Promise, Proof, Rel, Stmt, What};
+use wye_core::ir::{Block, Expr, ExprKind, FnContract, Grant, Invariant, Iter, Limit, LocalId, Need, Outside, Pat, Program, Promise, Proof, Rel, Stmt, What};
 use wye_core::pack;
 use wye_core::rules::HELD;
 use wye_core::stdlib::Func;
@@ -94,7 +94,7 @@ fn expr(e: &mut Expr, f: &mut dyn FnMut(Part)) {
                 expr(&mut arm.body, f);
             }
         }
-        ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Local(_) | ExprKind::Break | ExprKind::Continue => {}
+        ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Local(_) | ExprKind::Lend(_) | ExprKind::Break | ExprKind::Continue => {}
     }
 }
 
@@ -1297,6 +1297,177 @@ fn damaging_an_array_is_refused() {
     assert_eq!(check(q).expect_err("参数是数组").layer, Layer::Types);
 }
 
+/// 把缓冲区借给函数（S26）：借的是哪一个、借给谁、函数头上怎么写、调用回来还知道什么，改动任何一处都拒。
+#[test]
+fn damaging_a_lent_buffer_is_refused() {
+    let text = "fn add(xs: &mut [Int; max 4], ys: &mut [Int; max 4], n: Int) -> Bool { if xs.len() >= 4 || ys.len() >= 4 { return false; } xs.push(n); ys.push(n); true }
+        probe t(line: Str max 64) -> Int budget steps 39, bytes 80 total { let mut a: [Int; max 4] = []; let mut b: [Int; max 4] = []; let mut c: [Int; max 2] = []; c.push(line.len()); if add(&mut a, &mut b, 7) { a.len() } else { c[0] } }";
+    let mut p = wye_types::check_source(text).unwrap();
+    wye_bounds::prove(&mut p).unwrap();
+    // 预算手算：声明 3 × 3；push(line.len()) 3；if 1、调用 1、两个 &mut 2、7 是 1；
+    // 函数体：语句 1、if 1、|| 1、两次比较各 4、return 那一支 3，14 步；两次 push 各 2；true 1，一共 19；最后贵的那一支 3（块 1、取成员 2；和问长度一样）。
+    // 内存：a 4 × 8、b 4 × 8、c 2 × 8；函数借的不另算。
+    let ok = check(p.clone()).unwrap_or_else(|e| panic!("{e}，前端算的是 {:?}", wye_bounds::measure(&p)));
+    assert_eq!(wye_bounds::measure(&p).unwrap(), wye_bounds::Measured { steps: ok.steps(), bytes: ok.bytes() });
+    assert_eq!((ok.steps(), ok.bytes()), (9 + 3 + 5 + 19 + 3, 80));
+    assert!(p.uses_buffers() && pack::encode(&p).is_none());
+    // 函数头上每个参数的要求：两个是借的，一个没有。
+    assert_eq!(p.funcs[0].contract.as_ref().unwrap().needs, vec![Need::Buffer, Need::Buffer, Need::Any]);
+
+    let refused = |what: &str, layer: Layer, why: &str, edit: &dyn Fn(&mut Program)| {
+        let mut q = p.clone();
+        edit(&mut q);
+        let refusal = check(q).expect_err(what);
+        assert!(refusal.layer == layer && refusal.msg.contains(why), "{what}: {refusal}");
+    };
+    fn args(q: &mut Program) -> &mut Vec<Expr> {
+        let tail = q.body.tail.as_mut().unwrap();
+        let ExprKind::If(cond, ..) = &mut tail.kind else { panic!() };
+        let ExprKind::Invoke(_, args) = &mut cond.kind else { panic!() };
+        args
+    }
+    let local = |name: &str| p.locals.iter().position(|l| l.name == name).unwrap() as u32;
+    let (a, c, line) = (local("a"), local("c"), local("line"));
+
+    // 调用的那一侧。
+    refused("同一个借两次", Layer::Types, "在一次调用里借了两回", &|q| args(q)[1].kind = ExprKind::Lend(a));
+    refused("借的是短一点的那个", Layer::Types, "借出去的缓冲区要的是", &|q| args(q)[0].kind = ExprKind::Lend(c));
+    refused("短一点的，类型也跟着改", Layer::Types, "借出去的缓冲区要的是", &|q| args(q)[0] = Expr { ty: Ty::array(Ty::Int, 2), at: Default::default(), kind: ExprKind::Lend(c) });
+    refused("借的不是缓冲区", Layer::Types, "借用在了不是缓冲区的变量", &|q| args(q)[0].kind = ExprKind::Lend(line));
+    refused("借的是没有的变量", Layer::Types, "这里用不了变量", &|q| args(q)[0].kind = ExprKind::Lend(999));
+    refused("借的是函数里的那个参数", Layer::Types, "这里用不了变量", &|q| args(q)[0].kind = ExprKind::Lend(q.starts().unwrap()[0]));
+    refused("不是借，是整个拿来", Layer::Types, "要借一个缓冲区", &|q| args(q)[0].kind = ExprKind::Local(a));
+    refused("给的是一个新的空数组", Layer::Types, "要借一个缓冲区", &|q| args(q)[0].kind = ExprKind::Array(Vec::new()));
+    refused("借给收整数的参数", Layer::Types, "只能借给一次函数调用", &|q| args(q)[2] = Expr { ty: Ty::array(Ty::Int, 4), at: Default::default(), kind: ExprKind::Lend(a) });
+    refused("少给一个", Layer::Types, "参数个数不对", &|q| _ = args(q).remove(0));
+    // 借只能写在调用的参数里：别的地方一律不收。
+    let lend = |id: u32| Expr { ty: Ty::array(Ty::Int, 4), at: Default::default(), kind: ExprKind::Lend(id) };
+    refused("单独一句", Layer::Types, "只能借给一次函数调用", &|q| q.body.stmts.push(Stmt::Expr(lend(a))));
+    refused("放进变量", Layer::Types, "一开始不是空的", &|q| {
+        let Stmt::Let { init, .. } = &mut q.body.stmts[0] else { panic!() };
+        *init = lend(a);
+    });
+    refused("交给问长度的那个方法", Layer::Types, "只能借给一次函数调用", &|q| {
+        let tail = q.body.tail.as_mut().unwrap();
+        let ExprKind::If(_, then, _) = &mut tail.kind else { panic!() };
+        let ExprKind::Call(Func::ArrayLen, of) = &mut then.tail.as_mut().unwrap().kind else { panic!() };
+        of[0] = lend(a);
+    });
+    refused("还没有声明就借", Layer::Types, "这里用不了变量", &|q| {
+        let first = q.body.stmts.remove(0);
+        q.body.stmts.push(first);
+        // `a` 的声明挪到了最后；借的那一处换到前面去。
+        let call = { let tail = q.body.tail.as_ref().unwrap(); let ExprKind::If(cond, ..) = &tail.kind else { panic!() }; (**cond).clone() };
+        q.body.stmts.insert(1, Stmt::Expr(call));
+    });
+
+    // 函数头。
+    let need = |q: &mut Program, at: usize, need: Need| q.funcs[0].contract.as_mut().unwrap().needs[at] = need;
+    refused("没有说这个参数是借的", Layer::Types, "的要求不成样子", &|q| need(q, 0, Need::Any));
+    refused("说整数那个是借的", Layer::Types, "的要求不成样子", &|q| need(q, 2, Need::Buffer));
+    refused("拿掉契约", Layer::Types, "收一个缓冲区，却没有契约", &|q| q.funcs[0].contract = None);
+    let first = p.starts().unwrap()[0] as usize;
+    refused("参数不可变", Layer::Types, "不是数据", &|q| q.locals[first].mutable = false);
+    refused("参数换成短一点的", Layer::Types, "缓冲区上写的类型不对", &|q| q.locals[first].ty = Ty::array(Ty::Int, 2));
+    refused("参数换成长一点的", Layer::Types, "缓冲区上写的类型不对", &|q| q.locals[first].ty = Ty::array(Ty::Int, 5));
+    refused("函数里又声明一次", Layer::Types, "声明了两次", &|q| {
+        let id = q.starts().unwrap()[0];
+        let at = Default::default();
+        let ty = Ty::array(Ty::Int, 4);
+        let empty = Expr { ty, at, kind: ExprKind::Array(Vec::new()) };
+        q.funcs[0].body.stmts.insert(0, Stmt::Let { pat: Pat::Bind(id), init: empty, else_: None });
+    });
+
+    // 预算：少一步、少一个字节都不行；函数里说“还没满”的理由一条也不能少。
+    refused("少一步", Layer::Bounds, "最坏要 39 步", &|q| q.contract.steps.as_mut().unwrap().value -= 1);
+    refused("少一个字节", Layer::Bounds, "最多要占 80 字节", &|q| q.contract.bytes.as_mut().unwrap().value -= 1);
+    for k in 0..p.proofs.len() {
+        refused("少一条理由", Layer::Bounds, "", &|q| _ = q.proofs.remove(k));
+    }
+
+    // 调用回来以后还拿以前知道的“没满”当真：把一个守规矩的程序里问长度的那一句拿掉。
+    let text = "fn add(xs: &mut [Int; max 4]) -> Bool { if xs.len() >= 4 { return false; } xs.push(7); true }
+        probe t(line: Str max 64) -> Int budget steps 1, bytes 1 total { let mut a: [Int; max 4] = []; a.push(line.len()); let _ = add(&mut a); if a.len() < 4 { a.push(1); } a[0] }";
+    let mut q = wye_types::check_source(text).unwrap();
+    wye_bounds::prove(&mut q).unwrap();
+    let worst = wye_bounds::measure(&q).unwrap();
+    q.contract.steps = Some(Limit { value: worst.steps, at: Default::default() });
+    q.contract.bytes = Some(Limit { value: worst.bytes, at: Default::default() });
+    check(q.clone()).unwrap();
+    // 把 `add` 挪到问长度的后面：问的时候没满，加的时候不一定。
+    let mut late = q.clone();
+    let call = late.body.stmts.remove(2);
+    let Stmt::Expr(Expr { kind: ExprKind::If(_, then, _), .. }) = &mut late.body.stmts[2] else { panic!() };
+    then.stmts.insert(0, call);
+    let refusal = check(late).expect_err("问完了又借出去");
+    assert!(refusal.layer == Layer::Bounds, "{refusal}");
+}
+
+/// 往外面给的缓冲区里写（S26）：几个、是哪几个变量、成员是什么、放进去的数在不在 0 到 255 里，改动任何一处都拒。
+#[test]
+fn damaging_what_a_probe_hands_out_is_refused() {
+    let text = "probe t(line: Str max 64, out: &mut [Byte; max 4], at: &mut [Int; max 2]) -> Int budget steps 14, bytes 20 total { out.push(7); let b = out[0]; at.push(b); at.push(line.len()); b }";
+    let p = wye_bounds::check_source(text, None).unwrap().0;
+    // 对着价目表手算的：out.push(7) 2 步；let b = out[0] 是语句 1、取 1、下标 1、模式 1；at.push(b) 2 步；at.push(line.len()) 3 步；
+    // 最后的 b 1 步。进来就有的缓冲区不用声明，不算步数。内存照放满记：4 × 1 + 2 × 8。
+    let ok = check(p.clone()).unwrap();
+    assert_eq!((ok.steps(), ok.bytes()), (12, 20));
+    assert_eq!((p.outs, p.out_ids().collect::<Vec<_>>(), p.params.len()), (2, vec![1, 2], 1));
+    assert!(p.uses_buffers() && pack::encode(&p).is_none());
+    let refused = |what: &str, layer: Layer, why: &str, edit: &dyn Fn(&mut Program)| {
+        let mut q = p.clone();
+        edit(&mut q);
+        let refusal = check(q).expect_err(what);
+        assert!(refusal.layer == layer && refusal.msg.contains(why), "{what}: {refusal}");
+    };
+    refused("少说一个：它就成了没有声明的变量", Layer::Types, "这里用不了变量", &|q| q.outs = 1);
+    refused("一个也不说", Layer::Types, "这里用不了变量", &|q| q.outs = 0);
+    refused("多说一个：后面那个变量不是缓冲区", Layer::Types, "", &|q| q.outs = 3);
+    for outs in [5, 100, u32::MAX] {
+        refused("说得太多", Layer::Types, "不成样子", &|q| q.outs = outs);
+    }
+    refused("一段文字也不收", Layer::Types, "", &|q| q.params.clear());
+    refused("把文字算成缓冲区", Layer::Types, "", &|q| {
+        q.params.clear();
+        q.outs = 3;
+    });
+    for ty in [Ty::Byte, Ty::Int, Ty::Str, Ty::array(Ty::Byte, 0), Ty::array(Ty::Byte, 1_048_577), Ty::array(Ty::Str, 4), Ty::array(Ty::Bool, 4), Ty::array(Ty::array(Ty::Byte, 2), 4), Ty::array(Ty::option(Ty::Byte), 4), Ty::array(Ty::Finding, 4)] {
+        refused("缓冲区换一种类型", Layer::Types, "", &|q| q.locals[1].ty = ty.clone());
+    }
+    refused("缓冲区放在不可变的变量里", Layer::Types, "", &|q| q.locals[1].mutable = false);
+    refused("最多只放得下一个", Layer::Bounds, "看不出它还没满", &|q| q.locals[2].ty = Ty::array(Ty::Int, 1));
+    refused("内存少一个字节", Layer::Bounds, "", &|q| q.contract.bytes.as_mut().unwrap().value = 19);
+    refused("步数少一步", Layer::Bounds, "", &|q| q.contract.steps.as_mut().unwrap().value = 11);
+    // 放进字节缓冲区的数：两头各一个正好的，出去一步就拒。
+    let put = |q: &mut Program, n: i64| {
+        let Stmt::Push { value, .. } = &mut q.body.stmts[0] else { panic!("头一句是往里加") };
+        value.kind = ExprKind::Int(n);
+    };
+    for n in [0, 255] {
+        let mut q = p.clone();
+        put(&mut q, n);
+        check(q).unwrap_or_else(|e| panic!("{n}: {e}"));
+    }
+    for n in [-1, 256, i64::MIN, i64::MAX] {
+        refused("放进去的不是一个字节", Layer::Bounds, "0 到 255", &|q| put(q, n));
+    }
+    // 成员是整数的换成是字节的：长度最多 64，还放得下；换过来的那一个，改成 300 就放不下。
+    let mut q = p.clone();
+    q.locals[2].ty = Ty::array(Ty::Byte, 2);
+    q.contract.bytes.as_mut().unwrap().value = 6;
+    check(q.clone()).unwrap();
+    q.params[0] = 300;
+    assert!(check(q).expect_err("长度可能到 300").msg.contains("0 到 255"));
+    // Byte 当不了变量、参数、结果的类型。
+    let b = p.locals.iter().position(|l| l.name == "b").unwrap();
+    refused("变量是 Byte", Layer::Types, "", &|q| q.locals[b].ty = Ty::Byte);
+    refused("结果是 Byte", Layer::Types, "", &|q| q.ret = Ty::Byte);
+    // 检查和修复里没有这一种。
+    let mut check_with = wye_types::check_source("check t() -> Finding budget steps 9 total { Finding::pass() }").unwrap();
+    check_with.outs = 1;
+    assert_eq!(check(check_with).expect_err("检查没有地方往外写").layer, Layer::Types);
+}
+
 /// 缓冲区（S24）：声明、往里加、改成员、取成员、说“还没满”“下标在里面”的理由、占的内存，改动任何一处都拒。
 /// 它只有探针里能有，装不进程序包。
 #[test]
@@ -1347,7 +1518,7 @@ fn damaging_a_buffer_is_refused() {
     let local = |name: &str| p.locals.iter().position(|l| l.name == name).unwrap();
     let (line, xs) = (local("line") as u32, local("xs"));
     refused("缓冲区放进不可变的变量", Layer::Types, "", &|q| q.locals[xs].mutable = false);
-    for other in [Ty::array(Ty::Int, 3), Ty::array(Ty::Int, 5), Ty::array(Ty::Int, 0), Ty::array(Ty::Int, 65_537), Ty::array(Ty::Str, 4), Ty::array(Ty::array(Ty::Int, 2), 4), Ty::array(Ty::Finding, 4), Ty::array(Ty::seq(Ty::Str), 4), Ty::Int] {
+    for other in [Ty::array(Ty::Int, 3), Ty::array(Ty::Int, 5), Ty::array(Ty::Int, 0), Ty::array(Ty::Int, 1_048_577), Ty::array(Ty::Str, 4), Ty::array(Ty::array(Ty::Int, 2), 4), Ty::array(Ty::Finding, 4), Ty::array(Ty::seq(Ty::Str), 4), Ty::Int] {
         refused("变量的类型换一个", Layer::Types, "", &|q| q.locals[xs].ty = other.clone());
     }
     // 声明的那一句跟着一起改：类型对得上了，别的地方对不上。
@@ -1364,12 +1535,12 @@ fn damaging_a_buffer_is_refused() {
     };
     refused("最多只放得下一个", Layer::Bounds, "往缓冲区里加的时候，看不出它还没满", &|q| resize(q, Ty::array(Ty::Int, 1)));
     refused("最多一个都放不下", Layer::Types, "不成样子", &|q| resize(q, Ty::array(Ty::Int, 0)));
-    refused("比最多的还多一个", Layer::Types, "不成样子", &|q| resize(q, Ty::array(Ty::Int, 65_537)));
+    refused("比最多的还多一个", Layer::Types, "不成样子", &|q| resize(q, Ty::array(Ty::Int, 1_048_577)));
     refused("成员换成文字", Layer::Types, "", &|q| resize(q, Ty::array(Ty::Str, 4)));
     refused("成员是结论", Layer::Types, "", &|q| resize(q, Ty::array(Ty::Finding, 4)));
     refused("成员是数组", Layer::Types, "", &|q| resize(q, Ty::array(Ty::array(Ty::Int, 2), 4)));
-    // 最多两个的、最多 65,536 个的是另一个守规矩的程序：两个正好放得下。步数一步不差；内存是照最多几个记的。
-    for (max, bytes) in [(2u32, 16u64), (65_536, 8 * 65_536)] {
+    // 最多两个的、最多 1,048,576 个的是另一个守规矩的程序：两个正好放得下。步数一步不差；内存是照最多几个记的。
+    for (max, bytes) in [(2u32, 16u64), (1_048_576, 8 * 1_048_576)] {
         let mut q = p.clone();
         resize(&mut q, Ty::array(Ty::Int, max));
         q.contract.bytes.as_mut().unwrap().value = bytes;

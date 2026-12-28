@@ -69,7 +69,7 @@ type R<T> = Result<T, Malformed>;
 /// 把程序写成一个包。太大（超过 [`MAX_PACK`]）就是 `None`；探针也是 `None`：格式里没有地方写参数和返回类型，
 /// 所以节点从包里读出来的只可能是检查。函数的契约里“对参数的要求”和参数不一样多的，也是 `None`：格式里不写个数。
 pub fn encode(p: &Program) -> Option<Vec<u8>> {
-    if p.is_probe() || !p.params.is_empty() {
+    if p.is_probe() || !p.params.is_empty() || p.outs != 0 {
         return None;
     }
     if p.funcs.iter().any(|f| f.contract.as_ref().is_some_and(|c| c.needs.len() as u64 != u64::from(f.params))) {
@@ -190,8 +190,9 @@ impl Writer {
             Ty::FsError => self.byte(6),
             Ty::Listener => self.byte(7),
             Ty::Proc => self.byte(8),
-            // 程序包里写不出类型参数：写成一个读的时候不认的标签，这个包谁都读不进去。
-            Ty::Param(_) => self.byte(0xff),
+            // 程序包里写不出类型参数，也写不出字节（它只在缓冲区里，缓冲区只在探针里）：
+            // 写成一个读的时候不认的标签，这个包谁都读不进去。
+            Ty::Param(_) | Ty::Byte => self.byte(0xff),
             Ty::Option(t) => {
                 self.byte(9);
                 self.ty(t);
@@ -268,6 +269,8 @@ impl Writer {
                     self.byte(2);
                     self.num(*max);
                 }
+                // 收缓冲区的函数写不进程序包（带缓冲区的程序走不到这里）：用一个没有人收的标签。
+                Need::Buffer => self.byte(0xff),
             }
         }
         self.flag(c.ensures.is_some());
@@ -409,6 +412,8 @@ impl Writer {
                 self.text(f.name());
                 self.list(args, Writer::expr);
             }
+            // 借缓冲区也一样：带缓冲区的程序走不到这里。
+            ExprKind::Lend(_) => self.byte(0xff),
             ExprKind::Invoke(k, args) => {
                 self.byte(17);
                 self.num(u64::from(*k));
@@ -596,7 +601,7 @@ pub fn decode(bytes: &[u8]) -> R<Program> {
     }
     let ret = if r.acts { Ty::Outcome } else { Ty::Finding };
     let types = std::mem::take(&mut r.types);
-    let program = Program { name, at: At::default(), params: Vec::new(), ret, contract, types, locals, funcs, body, proofs, moving, invariants };
+    let program = Program { name, at: At::default(), params: Vec::new(), outs: 0, ret, contract, types, locals, funcs, body, proofs, moving, invariants };
     // 对文字的变量取下标，读的时候看不出来（要看变量表）：读完了对一遍。一个程序只有一种编码。
     if program.uses_bytes() != r.by_byte {
         return r.bad(match (r.by_byte, flagged) {
@@ -1016,7 +1021,7 @@ mod tests {
 
     fn tiny() -> Program {
         let pass = Expr { ty: Ty::Finding, kind: ExprKind::Call(Func::FindingPass, Vec::new()), at: At::default() };
-        Program { name: "t".into(), at: At::default(), params: Vec::new(), ret: Ty::Finding, contract: Contract { steps: Some(Limit { value: 1, at: At::default() }), total: true, ..Contract::default() }, types: Vec::new(), locals: Vec::new(), funcs: Vec::new(), body: Block { stmts: Vec::new(), tail: Some(Box::new(pass)), ty: Ty::Finding }, proofs: Vec::new(), moving: false, invariants: Vec::new() }
+        Program { name: "t".into(), at: At::default(), params: Vec::new(), outs: 0, ret: Ty::Finding, contract: Contract { steps: Some(Limit { value: 1, at: At::default() }), total: true, ..Contract::default() }, types: Vec::new(), locals: Vec::new(), funcs: Vec::new(), body: Block { stmts: Vec::new(), tail: Some(Box::new(pass)), ty: Ty::Finding }, proofs: Vec::new(), moving: false, invariants: Vec::new() }
     }
 
     /// 最小的一个包，逐个字节写出来：格式变了，这里会先知道。
@@ -1251,7 +1256,7 @@ mod tests {
         let say = Expr { ty: Ty::Outcome, kind: ExprKind::Call(Func::OutcomeNothing, vec![text("n")]), at };
         let contract = Contract { tightens: vec![Grant { path: "/a".into(), at }], steps: Some(Limit { value: 1, at }), total: true, ..Contract::default() };
         let body = Block { stmts: vec![Stmt::Let { pat: Pat::Bind(0), init: act, else_: None }], tail: Some(Box::new(say)), ty: Ty::Outcome };
-        Program { name: "t".into(), at, params: Vec::new(), ret: Ty::Outcome, contract, types: Vec::new(), locals: vec![Local { name: String::new(), ty: handed, mutable: false }], funcs: Vec::new(), body, proofs: Vec::new(), moving: false, invariants: Vec::new() }
+        Program { name: "t".into(), at, params: Vec::new(), outs: 0, ret: Ty::Outcome, contract, types: Vec::new(), locals: vec![Local { name: String::new(), ty: handed, mutable: false }], funcs: Vec::new(), body, proofs: Vec::new(), moving: false, invariants: Vec::new() }
     }
 
     #[test]

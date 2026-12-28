@@ -1,0 +1,4 @@
+// 期望 2:38 类型名 `u8` 要用大写字母开头
+probe t(line: Str max 64, out: &mut [u8; max 4]) -> Int budget steps 1000, bytes 64 total {
+    out.len()
+}

@@ -23,6 +23,10 @@ pub const MAX_RECUR_CALLS: u64 = 1 << 20;
 /// 一个泛型函数最多这么多个类型参数。
 pub const MAX_TPARAMS: usize = 4;
 
+/// 函数怎么收一个借来的缓冲区。
+const LENT_PARAM: &str = "收缓冲区的参数写成 nodes: &mut [Int; max 4096]，调用的地方写 add(&mut nodes, …)";
+/// 探针怎么往外面给的缓冲区里写。
+const OUT_PARAM: &str = "往外交一串东西的探针，多收一个缓冲区：probe lex(src: Str max 64K, out: &mut [Byte; max 1M]) -> 类型。它一进来是空的，跑完以后里面有什么就交出什么";
 /// 契约里现在能写的词。
 const CONTRACT_WORDS: &str = "reads、stats、sees、budget、total";
 /// 修复的契约里多一个词。
@@ -146,6 +150,8 @@ impl Parser {
         match self.peek() {
             Tok::Reserved(word) => reserved(word, self.span()),
             Tok::Eof => Diag::new(self.prev_end(), format!("文件到这里就结束了，还缺{want}")),
+            // `&` 只有借缓冲区的时候写，两个地方：函数（和探针）的参数，调用的参数。
+            Tok::Amp => Diag::new(self.span(), format!("这里应该是{want}，却是{}", self.got())).hint(format!("`&` 只用来借缓冲区，写在两个地方：{LENT_PARAM}。别的地方不写它：值都是直接传、直接拿")),
             _ => Diag::new(self.span(), format!("这里应该是{want}，却是{}", self.got())),
         }
     }
@@ -711,6 +717,14 @@ impl Parser {
             return Err(Diag::new(self.prev_end(), format!("参数 `{}` 没有写类型", name.name)).hint("参数写成 名字: 类型，比如 line: Str"));
         }
         self.bump();
+        // `xs: &mut [T; max N]`：借来的缓冲区。
+        let mut lent = None;
+        if self.at(&Tok::Amp) {
+            lent = Some(self.lend_mark(LENT_PARAM)?);
+            if !self.at(&Tok::LBracket) {
+                return Err(Diag::new(self.span(), "&mut 后面只能是缓冲区的类型").hint(LENT_PARAM));
+            }
+        }
         let ty = self.ty()?;
         let mut max = None;
         if matches!(self.peek(), Tok::Ident(word) if word == "max") {
@@ -724,7 +738,16 @@ impl Parser {
             }
             max = Some(Max { value, span });
         }
-        Ok(FnParam { name, ty, max })
+        Ok(FnParam { name, lent, ty, max })
+    }
+
+    /// `&mut`：两个词，少了后面那个就说清楚。
+    fn lend_mark(&mut self, shape: &str) -> R<Span> {
+        let start = self.bump().span;
+        if !self.at(&Tok::Mut) {
+            return Err(Diag::new(start, "`&` 后面要跟着 mut").hint(format!("Wye 里没有别的引用：文字、数、自己定义的类型都直接传值。能借的只有缓冲区。{shape}")));
+        }
+        Ok(start.to(self.bump().span))
     }
 
     /// `probe 名字(参数: Str max 8K) -> 类型 契约 { … }`
@@ -758,9 +781,21 @@ impl Parser {
             return Err(Diag::new(name.span, format!("参数的名字 `{}` 要用小写字母开头", name.name)).hint(SHAPE));
         }
         self.expect(Tok::Colon, " `:`")?;
+        if self.at(&Tok::Amp) {
+            let mark = self.lend_mark(OUT_PARAM)?;
+            if !self.at(&Tok::LBracket) {
+                return Err(Diag::new(self.span(), "&mut 后面只能是缓冲区的类型").hint(OUT_PARAM));
+            }
+            let ty = self.ty()?;
+            if matches!(self.peek(), Tok::Ident(word) if word == "max") {
+                return Err(Diag::new(self.span(), "缓冲区后面不写 max").hint("最多几个成员写在方括号里：out: &mut [Byte; max 1M]"));
+            }
+            return Ok(Param { name, max: 0, out: Some((mark, ty)) });
+        }
         let ty = self.ty()?;
         if !matches!(&ty.kind, TypeKind::Named { name, args } if name.name == "Str" && args.is_empty()) {
-            return Err(Diag::new(ty.span, "探针的参数只能是 Str").hint(SHAPE));
+            let hint = if matches!(ty.kind, TypeKind::Array { .. }) { OUT_PARAM } else { SHAPE };
+            return Err(Diag::new(ty.span, "探针的参数只能是 Str").hint(hint));
         }
         if !matches!(self.peek(), Tok::Ident(word) if word == "max") {
             return Err(Diag::new(self.prev_end(), "这个参数没有写最长多少字节").hint(SHAPE));
@@ -772,7 +807,7 @@ impl Parser {
         if max == 0 || max > MAX_INPUT {
             return Err(Diag::new(at, format!("参数的上限要在 1 字节到 {}M 之间", MAX_INPUT >> 20)).hint(SHAPE));
         }
-        Ok(Param { name, max })
+        Ok(Param { name, max, out: None })
     }
 
     // ── 契约 ────────────────────────────────────────────────
@@ -953,7 +988,11 @@ impl Parser {
         } else {
             let name = self.ident("一个类型")?;
             if !starts_upper(&name.name) {
-                return Err(Diag::new(name.span, format!("类型名 `{}` 要用大写字母开头", name.name)));
+                let d = Diag::new(name.span, format!("类型名 `{}` 要用大写字母开头", name.name));
+                return Err(match name.name.as_str() {
+                    "u8" | "byte" => d.hint("一个字节放在 Int 里（0 到 255）。缓冲区的成员可以是 Byte，一个只占一个字节：out: &mut [Byte; max 4K]"),
+                    _ => d,
+                });
             }
             let args = if self.eat(&Tok::Lt) { self.list(Tok::Gt, " `>`", Self::ty)? } else { Vec::new() };
             TypeKind::Named { name, args }
@@ -1175,6 +1214,16 @@ impl Parser {
         let name = if matches!(self.peek(), Tok::Ident(_)) && *self.peek2() == Tok::Colon { Some(self.ident("参数名")?) } else { None };
         if name.is_some() {
             self.bump();
+        }
+        if self.at(&Tok::Amp) {
+            const SHAPE: &str = "写成 add(&mut nodes, …)：&mut 后面直接写缓冲区的名字";
+            let mark = self.lend_mark(SHAPE)?;
+            let id = self.ident("缓冲区的名字").map_err(|d| d.hint(SHAPE))?;
+            if !matches!(self.peek(), Tok::Comma | Tok::RParen) {
+                return Err(Diag::new(self.span(), "借给函数的只能是整个缓冲区").hint(SHAPE));
+            }
+            let span = mark.to(id.span);
+            return Ok(Arg { name, value: Expr { kind: ExprKind::Lend(id), span } });
         }
         Ok(Arg { name, value: self.expr()? })
     }

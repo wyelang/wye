@@ -1,0 +1,7 @@
+// 期望 6:18 同一次调用里，缓冲区 `xs` 借了两次
+fn two(a: &mut [Int; max 4], b: &mut [Int; max 4]) -> Int { a.len() + b.len() }
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 32 total {
+    let mut xs: [Int; max 4] = [];
+    xs.push(line.len());
+    two(&mut xs, &mut xs)
+}

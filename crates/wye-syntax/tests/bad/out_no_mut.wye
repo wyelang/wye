@@ -1,0 +1,4 @@
+// 期望 2:32 `&` 后面要跟着 mut
+probe t(line: Str max 64, out: &[Byte; max 4]) -> Int budget steps 1000, bytes 64 total {
+    out.len()
+}

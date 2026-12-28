@@ -31,7 +31,7 @@ Wye（Y 语言）命令行
   给的是目录时，检查里面（不含子目录）所有的 .wye 文件
 
   程序可以用别的文件里的函数：在最前面写 use text::{field}; 用的是同一个目录下 text.wye 里的函数 field。
-  只放函数的文件是模块，单独 check 它查语法、类型、权限；带契约的函数（参数上写了 max，或者写了 requires、ensures）
+  只放函数的文件是模块，单独 check 它查语法、类型、权限；带契约的函数（参数上写了 max，或者写了 requires、ensures，或者收一个缓冲区）
   在这里就单独核对预算，别的函数花多少步，在用到它的程序里算
 
   文件里写的可以是一项检查（check，只看不改）、一个探针（probe，什么都不碰）或者一项修复（fix，会改东西：
@@ -340,6 +340,20 @@ fn native(args: &[String]) -> ExitCode {
             lines.push(format!("    {}：机器码 {} 字节，最多用栈 {} 字节，结果占 {} 个字", if exe { "入口".to_string() } else { format!("函数 wye_{}", native.name) }, size(native.code.len() as u64), size(native.stack), native.out_words));
             if layout {
                 lines.extend(wye_native::layout(&native.ret)?.lines().map(|l| format!("    {l}")));
+            }
+            if exe {
+                let failed = match native.ret {
+                    wye_core::ty::Ty::Result(..) => "；给出 Err 的时候什么也不写，以 3 结束",
+                    wye_core::ty::Ty::Option(..) => "；给出 None 的时候什么也不写，以 3 结束",
+                    _ => "",
+                };
+                lines.extend(native.outs.iter().map(|out| format!("    从标准输入读，把写进 {} 的字节写到标准输出{failed}", out.name)));
+            }
+            for (i, out) in native.outs.iter().enumerate().filter(|_| !exe) {
+                lines.push(format!("    要外面给的缓冲区 {}（第三个参数指着的第 {i} 个地址）：{} 字节", out.name, size(out.words * 8)));
+                if layout {
+                    lines.extend(wye_native::layout_out(out)?.lines().map(|l| format!("    {l}")));
+                }
             }
             for called in &native.outside {
                 lines.push(format!("    要外面给的函数 wye_axiom_{}(args, out)：给它 {} 个字，它交 {} 个字；它用的栈不算在上面", called.name, called.arg_words, called.out_words));

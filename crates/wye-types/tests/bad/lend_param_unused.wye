@@ -1,0 +1,7 @@
+// 期望 2:6 参数 `xs` 从来没有用过
+fn f(xs: &mut [Int; max 4]) -> Int { 1 }
+probe t(line: Str max 64) -> Int budget steps 1000, bytes 32 total {
+    let mut xs: [Int; max 4] = [];
+    xs.push(line.len());
+    f(&mut xs)
+}

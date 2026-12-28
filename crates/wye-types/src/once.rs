@@ -256,7 +256,7 @@ impl Cx<'_> {
 
     fn expr(&mut self, e: &Expr) -> R<()> {
         match &e.kind {
-            ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Bool(_) => Ok(()),
+            ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Lend(_) => Ok(()),
             // 读一次就是交出去一次。
             ExprKind::Local(id) => {
                 let Some(bit) = self.bit(*id) else { return Ok(()) };

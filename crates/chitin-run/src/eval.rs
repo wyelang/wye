@@ -10,7 +10,7 @@ use wye_core::ty::Ty;
 
 use crate::system::{Change, FsFail, Hands, Listener, Proc, System};
 use crate::value::{Seq, Text, Value};
-use crate::{Axioms, Datum, Finding, Fixed, Outcome, Ran, Stop};
+use crate::{Axioms, Datum, Filled, Finding, Fixed, Outcome, Ran, Stop};
 
 /// 不往下走了：离开循环、给出结论，或者停下。
 enum Exit<'p> {
@@ -42,13 +42,91 @@ impl Sys<'_> {
     }
 }
 
+/// 一个缓冲区里现在的东西。成员是字节的，一个就占一个字节；别的一个成员一个 `Value`。
+#[derive(Clone)]
+enum Items<'p> {
+    Values(Vec<Value<'p>>),
+    Bytes(Vec<u8>),
+}
+
+impl<'p> Items<'p> {
+    fn empty(item: &Ty) -> Self {
+        if *item == Ty::Byte { Items::Bytes(Vec::new()) } else { Items::Values(Vec::new()) }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Items::Values(all) => all.len(),
+            Items::Bytes(all) => all.len(),
+        }
+    }
+
+    fn get(&self, i: i64) -> R<'p, Value<'p>> {
+        let i = usize::try_from(i).ok();
+        let found = match self {
+            Items::Values(all) => i.and_then(|i| all.get(i)).cloned(),
+            Items::Bytes(all) => i.and_then(|i| all.get(i)).map(|b| Value::Int(i64::from(*b))),
+        };
+        found.map_or_else(|| broken("下标越界"), Ok)
+    }
+
+    /// 往后加一个，最多 `max` 个。几丁核对过这时候还没满、放进字节里的数在 0 到 255 里；
+    /// 这里还是看一眼，万一核对错了，也只是停下，不会放到外面去。
+    fn push(&mut self, v: Value<'p>, max: usize) -> R<'p, ()> {
+        fn add<T>(all: &mut Vec<T>, v: T, max: usize) {
+            if all.len() == all.capacity() {
+                all.reserve_exact(room(all.len(), max));
+            }
+            all.push(v);
+        }
+        if self.len() >= max {
+            return broken("缓冲区满了");
+        }
+        match self {
+            Items::Values(all) => add(all, v, max),
+            Items::Bytes(all) => add(all, one_byte(&v)?, max),
+        }
+        Ok(())
+    }
+
+    /// 改的只能是已经放进去的成员：几丁核对过，这里再看一眼。
+    fn put(&mut self, i: i64, v: Value<'p>) -> R<'p, ()> {
+        let i = usize::try_from(i).ok();
+        match self {
+            Items::Values(all) => match i.and_then(|i| all.get_mut(i)) {
+                Some(slot) => *slot = v,
+                None => return broken("下标越界"),
+            },
+            Items::Bytes(all) => match i.and_then(|i| all.get_mut(i)) {
+                Some(slot) => *slot = one_byte(&v)?,
+                None => return broken("下标越界"),
+            },
+        }
+        Ok(())
+    }
+
+    fn hand_out(self) -> Option<Filled> {
+        Some(match self {
+            Items::Values(all) => Filled::Items(all.iter().map(datum).collect::<Option<_>>()?),
+            Items::Bytes(all) => Filled::Bytes(all),
+        })
+    }
+}
+
+fn one_byte<'p>(v: &Value<'p>) -> R<'p, u8> {
+    match v {
+        Value::Int(n) => u8::try_from(*n).or_else(|_| broken("放进字节里的数不在 0 到 255 里")),
+        _ => broken("放进字节里的不是数"),
+    }
+}
+
 struct Vm<'p, 's> {
     program: &'p Program,
     system: Sys<'s>,
     locals: Vec<Option<Value<'p>>>,
     /// 缓冲区（S24）：放在可变变量里、能往后加的数组。它不是一个值（不能整个拿来用），所以不放在 `locals` 里，
     /// 另外按变量的编号放着；`let mut xs: [T; max N] = [];` 走到了才有。
-    buffers: Vec<Option<Vec<Value<'p>>>>,
+    buffers: Vec<Option<Items<'p>>>,
     steps: u64,
     max_steps: u64,
     /// 实际读进来的字节数。
@@ -119,8 +197,8 @@ pub fn undo(hands: &mut dyn Hands, changes: &[Change]) -> Vec<(Change, String)> 
     changes.iter().rev().filter_map(|c| hands.restore(c).err().map(|why| (c.clone(), why))).collect()
 }
 
-/// 拿这几段文字调用一个探针。
-pub fn call(program: &Program, inputs: &[&str], system: &dyn System, axioms: Option<&dyn Axioms>) -> (Result<Datum, Stop>, u64) {
+/// 拿这几段文字调用一个探针。它往外面给的缓冲区里写的，跟着结果一起交出来；没有结果就什么都不交。
+pub fn call(program: &Program, inputs: &[&str], system: &dyn System, axioms: Option<&dyn Axioms>) -> (Result<(Datum, Vec<Filled>), Stop>, u64) {
     let mut vm = Vm::new(program, Sys::Look(system));
     vm.axioms = axioms;
     if !program.is_probe() || inputs.len() != program.params.len() {
@@ -132,7 +210,14 @@ pub fn call(program: &Program, inputs: &[&str], system: &dyn System, axioms: Opt
     for (slot, text) in vm.locals.iter_mut().zip(inputs) {
         *slot = Some(Value::Str(Text::read((*text).into())));
     }
-    let outcome = vm.body().and_then(|v| datum(&v).ok_or(Stop::Broken("探针给出的不是数据")));
+    for id in program.out_ids() {
+        let (Some((item, _)), Some(slot)) = (program.buffer(id), vm.buffers.get_mut(id as usize)) else { return (Err(Stop::Broken("外面给的不是缓冲区")), 0) };
+        *slot = Some(Items::empty(item));
+    }
+    let outcome = vm.body().and_then(|v| datum(&v).ok_or(Stop::Broken("探针给出的不是数据"))).and_then(|v| {
+        let outs = program.out_ids().map(|id| vm.buffers.get_mut(id as usize).and_then(Option::take).and_then(Items::hand_out));
+        Ok((v, outs.collect::<Option<Vec<_>>>().ok_or(Stop::Broken("往外写的缓冲区不见了"))?))
+    });
     (outcome, vm.steps)
 }
 
@@ -410,13 +495,14 @@ impl<'p> Vm<'p, '_> {
         match s {
             // 缓冲区：一开始是空的。算那个 `[]`、拿变量名去对它，各一步，和别的 let 一样收。
             Stmt::Let { pat: Pat::Bind(id), init, else_: None } if self.program.buffer(*id).is_some() => {
+                let Some((item, _)) = self.program.buffer(*id) else { return broken("声明的不是缓冲区") };
                 match self.expr(init)? {
                     Value::Array(items) if items.is_empty() => {}
                     _ => return broken("缓冲区一开始不是空的"),
                 }
                 self.pay(1)?;
                 match self.buffers.get_mut(*id as usize) {
-                    Some(slot) => *slot = Some(Vec::new()),
+                    Some(slot) => *slot = Some(Items::empty(item)),
                     None => return broken("没有这个变量"),
                 }
                 Ok(())
@@ -425,26 +511,13 @@ impl<'p> Vm<'p, '_> {
                 let v = self.expr(value)?;
                 let Some((_, max)) = self.program.buffer(*local) else { return broken("往不是缓冲区的东西里加") };
                 let Some(Some(items)) = self.buffers.get_mut(*local as usize) else { return broken("缓冲区还没有造出来") };
-                // 几丁核对过这时候还没满；这里还是看一眼，万一核对错了，也只是停下，不会放到外面去。
-                if items.len() >= max as usize {
-                    return broken("缓冲区满了");
-                }
-                if items.len() == items.capacity() {
-                    items.reserve_exact(room(items.len(), max as usize));
-                }
-                items.push(v);
-                Ok(())
+                items.push(v, max as usize)
             }
             Stmt::Put { local, index, value } => {
                 let i = self.int(index)?;
                 let v = self.expr(value)?;
                 let Some(Some(items)) = self.buffers.get_mut(*local as usize) else { return broken("缓冲区还没有造出来") };
-                // 改的只能是已经放进去的成员：几丁核对过，这里再看一眼。
-                match usize::try_from(i).ok().and_then(|i| items.get_mut(i)) {
-                    Some(slot) => *slot = v,
-                    None => return broken("下标越界"),
-                }
-                Ok(())
+                items.put(i, v)
             }
             Stmt::Let { pat, init, else_ } => {
                 let v = self.expr(init)?;
@@ -518,12 +591,39 @@ impl<'p> Vm<'p, '_> {
         items.iter().map(|e| self.expr(e)).collect()
     }
 
+    /// 调用一个函数（它的参数从变量 `start` 起）之前，把借给它的缓冲区从主人那里拿出来：给出（原来在哪里，要放到哪里，里面的东西）。
+    /// 同一个缓冲区在一次调用里借两回的话，第二回就拿不到了——几丁核对过不会这样，万一有，也只是停下。
+    #[inline(never)]
+    fn lend(&mut self, start: LocalId, args: &'p [Expr]) -> R<'p, Vec<(usize, usize, Items<'p>)>> {
+        let mut lent = Vec::new();
+        for (to, a) in (start..).zip(args) {
+            match (&a.kind, self.program.buffer(to)) {
+                (ExprKind::Lend(id), Some(want)) if self.program.buffer(*id) == Some(want) => match self.buffers.get_mut(*id as usize).and_then(std::mem::take) {
+                    Some(items) => lent.push((*id as usize, to as usize, items)),
+                    None => return broken("借出去的缓冲区还没有造出来，或者已经借出去了"),
+                },
+                (ExprKind::Lend(_), _) | (_, Some(_)) => return broken("借出去的和要借的对不上"),
+                _ => {}
+            }
+        }
+        Ok(lent)
+    }
+
+    /// 函数跑完了：把借给它的缓冲区从它的参数那里拿出来。给出（该放回哪里，里面的东西）。
+    #[inline(never)]
+    fn take_back(&mut self, start: LocalId, args: &'p [Expr]) -> Vec<(usize, Option<Items<'p>>)> {
+        let lent = (start as usize..).zip(args).filter_map(|(to, a)| if let ExprKind::Lend(id) = a.kind { Some((id as usize, to)) } else { None });
+        lent.map(|(from, to)| (from, self.buffers.get_mut(to).and_then(std::mem::take))).collect()
+    }
+
     fn expr(&mut self, e: &'p Expr) -> R<'p, Value<'p>> {
         self.pay(1)?;
         Ok(match &e.kind {
             ExprKind::Int(n) => Value::Int(*n),
             ExprKind::Str(s) => Value::Str(Text::literal(s)),
             ExprKind::Bool(b) => Value::Bool(*b),
+            // 借出去的缓冲区：不是值，由调用那里把它挪过去（[`Vm::lend`]）。
+            ExprKind::Lend(_) => Value::Unit,
             ExprKind::Local(id) => match self.locals.get(*id as usize) {
                 Some(Some(v)) => v.clone(),
                 _ => return broken("变量还没有值"),
@@ -573,6 +673,10 @@ impl<'p> Vm<'p, '_> {
                     return self.outside(f, outside, &vals);
                 }
                 let mut saved = None;
+                let mut lent = Vec::new();
+                if f.recur.is_none() {
+                    lent = self.lend(start, args)?;
+                }
                 if let Some(recur) = &f.recur {
                     // 深度。几丁核对过，这里再看一眼：从外面进来的在写明的范围里；调用自己的比这一层的小、不比下限小。
                     // 这样同一时刻在跑的层数到不了写明的那个数以上，栈就是照它留的。
@@ -597,6 +701,8 @@ impl<'p> Vm<'p, '_> {
                         return self.expr(&recur.otherwise);
                     }
                     *left -= 1;
+                    // 借出去的缓冲区要在这一层的变量收起来之前拿：调用自己的时候，借出去的可能就是这一层自己借来的那一个。
+                    lent = self.lend(start, args)?;
                     // 这一层的变量先收起来，里面那一层跑完再放回去：同一个函数的各层用的是同一组编号。
                     if again {
                         let own = start as usize..start as usize + f.locals as usize;
@@ -604,13 +710,18 @@ impl<'p> Vm<'p, '_> {
                         saved = Some((own.start, locals.iter_mut().map(std::mem::take).collect::<Vec<_>>(), buffers.iter_mut().map(std::mem::take).collect::<Vec<_>>()));
                     }
                 }
-                // 参数直接放进它自己的那几个变量里。
+                // 参数直接放进它自己的那几个变量里。借来的缓冲区已经放好了。
                 for (id, v) in (start..).zip(vals) {
-                    self.set(id, v)?;
+                    if program.buffer(id).is_none() {
+                        self.set(id, v)?;
+                    }
                 }
+                lent.into_iter().for_each(|(_, to, items)| self.buffers[to] = Some(items));
                 let outer = std::mem::replace(&mut self.unit, k);
                 let out = self.block(&f.body);
                 self.unit = outer;
+                // 借来的还回去：先从参数那里拿出来，等这一层原来的变量放回去以后，再放回主人那里。
+                let back = self.take_back(start, args);
                 if let Some((at, locals, buffers)) = saved {
                     for (slot, v) in self.locals.iter_mut().skip(at).zip(locals) {
                         *slot = v;
@@ -619,6 +730,7 @@ impl<'p> Vm<'p, '_> {
                         *slot = v;
                     }
                 }
+                back.into_iter().for_each(|(from, items)| self.buffers[from] = items);
                 match out {
                     Ok(v) | Err(Exit::Return(v)) => v,
                     Err(Exit::Stop(s)) => return Err(Exit::Stop(s)),
@@ -666,10 +778,7 @@ impl<'p> Vm<'p, '_> {
                 if self.program.buffer(*id).is_some() {
                     // 缓冲区：取的只能是已经放进去的成员。
                     let Some(Some(items)) = self.buffers.get(*id as usize) else { return broken("缓冲区还没有造出来") };
-                    return match usize::try_from(i).ok().and_then(|i| items.get(i)) {
-                        Some(v) => Ok(v.clone()),
-                        None => broken("下标越界"),
-                    };
+                    return items.get(i);
                 }
                 match self.locals.get(*id as usize) {
                     Some(Some(Value::Array(items))) => match usize::try_from(i).ok().and_then(|i| items.get(i)) {
@@ -1065,7 +1174,8 @@ mod tests {
             let used = if body.contains("line") { "" } else { "if line.is_empty() { } " };
             let text = format!("probe t(line: Str max 64) -> Int budget steps 1000, bytes {bytes} total {{ {used}let mut xs: [Int; max 2] = []; {body} }}");
             let program = wye_types::check_source(&text).unwrap_or_else(|d| panic!("{}：{body}", d.msg));
-            call(&program, &[line], &Sandbox::default(), None)
+            let (made, steps) = call(&program, &[line], &Sandbox::default(), None);
+            (made.map(|(v, _)| v), steps)
         };
         // 声明 3；push(line.len()) 3；push(7) 2；xs[1] = xs[0] 是语句 1、下标 1、取成员 2；最后：加 1、取成员 2、问长度 2。
         assert_eq!(go(16, "xs.push(line.len()); xs.push(7); xs[1] = xs[0]; xs[1] + xs.len()", "abc"), (Ok(Datum::Int(5)), 3 + 3 + 2 + 4 + 5));

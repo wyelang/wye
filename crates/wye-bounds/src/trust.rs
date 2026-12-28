@@ -54,6 +54,9 @@ pub fn trust(program: &Program, card: &Card, bounds: &Bounds) -> String {
         (bytes, arrays) => format!("最多读进 {} 文件内容，数组的账最多 {}", size(bytes - arrays), size(arrays)),
     };
     out += &format!("  最坏 {} 步，不超过预算 {} 步；{memory}\n", thousands(bounds.steps()), thousands(bounds.budget_steps()));
+    if program.outs != 0 {
+        out += "    （外面给的、往里写的缓冲区也照最多几个成员记在这个账里）\n";
+    }
     if !axioms.is_empty() {
         out += "    （这个步数里，公理是照程序里写的数记的，见下面）\n";
     }
@@ -101,7 +104,7 @@ pub fn trust(program: &Program, card: &Card, bounds: &Bounds) -> String {
 
     out += "\n信着的：别人的\n";
     out += "  编译检查器和执行的一方的 Rust 编译器和标准库；操作系统内核；硬件\n";
-    out += if probe { "  用这个探针的程序：给它什么文字、拿它的结果做什么，都是那个程序的事\n" } else { "  用它的那个系统：程序是谁给的（签名）、端口表和进程表是谁采的、哪些文件许看许改（政策）\n" };
+    out += if program.outs != 0 { "  用这个探针的程序：给它什么文字、拿它的结果做什么，都是那个程序的事；没有结果的那一次，不去用缓冲区里的东西，也是它的事\n" } else if probe { "  用这个探针的程序：给它什么文字、拿它的结果做什么，都是那个程序的事\n" } else { "  用它的那个系统：程序是谁给的（签名）、端口表和进程表是谁采的、哪些文件许看许改（政策）\n" };
 
     out += "\n没有人保证的\n";
     let right = if probe {

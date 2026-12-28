@@ -1,0 +1,5 @@
+// 期望 3:39 往缓冲区 `out` 里加的时候，看不出它还没满
+probe t(line: Str max 300, out: &mut [Byte; max 4]) -> Int budget steps 1000, bytes 4 total {
+    for i in 0..line.len() { out.push(line[i]); }
+    out.len()
+}

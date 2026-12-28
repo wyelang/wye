@@ -28,7 +28,9 @@ pub fn program(p: &Program) -> S {
         )
     });
     let head = if p.is_probe() {
-        S::list("probe", [S::atom(&p.name), S::list("params", p.params.iter().map(|max| S::atom(max.to_string()))), ty(&p.ret)])
+        // 往外面给的缓冲区里写的，另有一项：各是哪种成员、最多几个。
+        let outs = (p.outs != 0).then(|| S::list("outs", p.out_ids().map(|id| p.locals.get(id as usize).map_or_else(|| S::atom("?"), |l| ty(&l.ty)))));
+        S::list("probe", [S::atom(&p.name), S::list("params", p.params.iter().map(|max| S::atom(max.to_string())))].into_iter().chain(outs).chain([ty(&p.ret)]))
     } else {
         S::list(if p.is_fix() { "fix" } else { "check" }, [S::atom(&p.name)])
     };
@@ -40,6 +42,7 @@ pub fn program(p: &Program) -> S {
                 Need::Any => S::atom("_"),
                 Need::Within(lo, hi) => S::list("within", [S::atom(lo.to_string()), S::atom(hi.to_string())]),
                 Need::Max(max) => S::list("max", [S::atom(max.to_string())]),
+                Need::Buffer => S::atom("lent"),
             });
             let ensures = c.ensures.map(|p| S::list("ensures", [S::atom(p.lo.to_string()), S::atom(p.hi.to_string())]));
             // 关系印成“各项加起来 ≤ 0”：参数是 p0、p1……，结果是 result。
@@ -184,6 +187,7 @@ pub fn expr(e: &Expr) -> S {
         ExprKind::Bool(b) => S::atom(b.to_string()),
         ExprKind::Local(id) => local(*id),
         ExprKind::Call(f, args) => S::list("call", [S::atom(f.name())].into_iter().chain(args.iter().map(expr))),
+        ExprKind::Lend(id) => S::list("lend", [S::atom(format!("${id}"))]),
         ExprKind::Invoke(k, args) => S::list("invoke", [S::atom(format!("#{k}"))].into_iter().chain(args.iter().map(expr))),
         // 变体的值总是写明类型：单看 `None` 看不出是哪一种 Option。
         ExprKind::Make(v, args) => S::list("make", [S::atom(variant(*v)), ty(&e.ty)].into_iter().chain(args.iter().map(expr))),

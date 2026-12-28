@@ -1,0 +1,5 @@
+// 期望 3:14 缓冲区 `out` 的成员要的是 Int，这里是 Str
+probe t(line: Str max 64, out: &mut [Byte; max 4]) -> Int budget steps 1000, bytes 64 total {
+    out.push(line);
+    out.len()
+}
