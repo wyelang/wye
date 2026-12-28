@@ -1,9 +1,13 @@
 //! 把核心表示逐句写成机器码。不做优化：一个表达式算完就放进内存里的一格，要用的时候再读出来。
 //!
 //! 内存只有一块，叫“帧”：进探针的时候在栈上开出来、清成零，Rbp 一直指着它的开头。
-//! 每个变量在帧里有自己固定的一格，算到一半的值也是——没有递归，一个函数同一时刻只在跑一次，
+//! 每个变量在帧里有自己固定的一格，算到一半的值也是——一个函数同一时刻只在跑一次，
 //! 所以连函数的变量都不用每次调用另开一份。帧有多大是编译的时候就知道的数（[`Made::frame`]），
 //! 探针跑起来用的栈就是它，再加上几个返回地址。
+//!
+//! 调用自己的函数（S25）是例外，帧里照旧只有它的一份：调用自己之前，把这一层还要用的东西（它的变量、
+//! 算到一半的值、它交出值的那一格）压到栈上，里面那一层回来以后再放回去，见 [`Cx::invoke`]。
+//! 它最多同时跑几层是写明的，所以压在栈上的最多有多少也是编译的时候就知道的数，算在 [`Made::stack`] 里。
 //!
 //! 值在帧里怎么放（一个“字”是 8 个字节）：
 //! - `Int`、`Bool`：一个字。
@@ -160,6 +164,12 @@ struct Cx<'p> {
     lits: Vec<(Vec<u8>, Label)>,
     /// 调用外面的函数之前，栈指针存在这一格里。没有用公理的探针没有这一格。
     rsp: Option<Slot>,
+    /// 调用自己的函数各有一格：从外面调用的这一次，函数体还能再跑几遍。
+    left: Vec<Option<Slot>>,
+    /// 现在编的这个函数，算到一半的值是从帧的哪里开始放的。
+    base: u64,
+    /// 各个函数调用自己的时候，往栈上最多压几个字。
+    saved: Vec<u64>,
 }
 
 fn take(next: &mut u64, words: u64) -> R<Slot> {
@@ -198,6 +208,10 @@ pub fn compile(p: &Program) -> R<Made> {
     }
     let out = take(&mut next, 1)?;
     let rsp = if p.axioms().next().is_some() { Some(take(&mut next, 1)?) } else { None };
+    let mut left = Vec::with_capacity(p.funcs.len());
+    for f in &p.funcs {
+        left.push(if f.recur.is_some() { Some(take(&mut next, 1)?) } else { None });
+    }
     let mut a = Asm::new();
     // 入口就是第一个字节：从这里跳到后面开帧的那一段（帧有多大，要等全部编完才知道）。
     let prologue = a.label();
@@ -208,7 +222,7 @@ pub fn compile(p: &Program) -> R<Made> {
     }
     let main = units[p.funcs.len()];
     let (rt, broken) = (Rt::new(&mut a), a.label());
-    let mut cx = Cx { p, a, rt, locals, starts, units, unit: p.funcs.len(), loops: Vec::new(), top: next, high: next, broken, lits: Vec::new(), rsp };
+    let mut cx = Cx { p, a, rt, locals, starts, units, unit: p.funcs.len(), loops: Vec::new(), top: next, high: next, broken, lits: Vec::new(), rsp, left, base: next, saved: vec![0; p.funcs.len()] };
 
     // 程序体。
     let finish = cx.a.label();
@@ -225,8 +239,20 @@ pub fn compile(p: &Program) -> R<Made> {
         let unit = cx.units[k];
         cx.unit = k;
         cx.top = cx.high;
+        cx.base = cx.top;
         cx.loops.clear();
         cx.a.bind(unit.entry);
+        // 调用自己的函数：进来先看函数体还能不能再跑一遍。不能了就不跑，交出写明的那个值。
+        if let Some(recur) = &f.recur {
+            let Some(left) = cx.left.get(k).copied().flatten() else { return odd() };
+            let run = cx.a.label();
+            cx.a.alui_m(Alu::Cmp, left.word(0)?, 0);
+            cx.a.jcc(Cc::Ne, run);
+            cx.value(&recur.otherwise, unit.ret)?;
+            cx.a.ret();
+            cx.a.bind(run);
+            cx.a.alui_m(Alu::Sub, left.word(0)?, 1);
+        }
         cx.block(&f.body, unit.ret)?;
         cx.a.bind(unit.done);
         cx.a.ret();
@@ -235,7 +261,7 @@ pub fn compile(p: &Program) -> R<Made> {
 
     // 入口：两个参数，照 System V 的约定在 Rdi、Rsi 里。
     // Rdi 指着各段文字（每段两个字：地址、字节数），Rsi 指着放结果的地方。
-    let Cx { mut a, locals, high: frame, lits, .. } = cx;
+    let Cx { mut a, locals, high: frame, lits, saved, .. } = cx;
     let outside = std::mem::take(&mut a.outside);
     a.bind(prologue);
     a.push(Rbp);
@@ -286,8 +312,17 @@ pub fn compile(p: &Program) -> R<Made> {
     // 帧之外压在栈上的：进来时存下的 Rbp；一个函数套一个函数调用下去，每层一个返回地址（只能调用排在前面的，最多套这么多层）；
     // 最里面再调用处理文字的那几段，最深的一条是“收进数组”：它的返回地址、它压的三个字、“切下一段”的返回地址和压的一个字、“找”的返回地址。
     // 调用外面的函数比这条浅：为了对齐最多空出一个字，再加一个返回地址。它自己用多少栈不在这个数里——那是外面的代码，这里看不到。
-    let nested = p.funcs.iter().filter(|f| f.outside.is_none()).count() as u64;
-    let stack = frame + 8 * (1 + nested + 7);
+    // 调用自己的函数最多同时跑写明的那么多层：每层一个返回地址；除了最里面那一层，每层调用自己之前还往栈上压了一份自己的东西。
+    let (mut nested, mut kept) = (0u64, 0u64);
+    for (f, words) in p.funcs.iter().zip(&saved).filter(|(f, _)| f.outside.is_none()) {
+        let levels = if f.recur.is_some() { f.levels().ok_or(ODD)? } else { 1 };
+        nested = nested.saturating_add(levels);
+        kept = kept.saturating_add((levels - 1).saturating_mul(8).saturating_mul(*words));
+    }
+    let stack = (frame + 8 * (1 + nested + 7)).saturating_add(kept);
+    if kept > 0 && stack > MAX_FRAME {
+        return Err(format!("{} 里调用自己的函数要的栈太大了：每多跑一层，它的变量和算到一半的值就要在栈上另存一份，最深的时候加起来超过了 64 MB", p.name));
+    }
     Ok(Made { code: a.finish()?, frame, stack, out_words: main.ret.words, outside })
 }
 
@@ -1236,8 +1271,9 @@ impl Cx<'_> {
     /// 调用程序自己定义的第 `k` 个函数。
     fn invoke(&mut self, k: usize, args: &[Expr], to: Slot) -> R<()> {
         let (Some(f), Some(start), Some(unit)) = (self.p.funcs.get(k), self.starts.get(k).copied(), self.units.get(k).copied()) else { return odd() };
-        // 只能调用排在前面的：几丁核对过，这里再看一眼。变量只有一份，靠的就是没有递归。
-        if k >= self.unit || args.len() != f.params as usize {
+        // 只能调用排在前面的，或者——写明了最深几层、最多几次的函数——调用自己：几丁核对过，这里再看一眼。
+        let again = k == self.unit && f.recur.is_some();
+        if (k >= self.unit && !again) || args.len() != f.params as usize {
             return odd();
         }
         let mark = self.top;
@@ -1249,6 +1285,30 @@ impl Cx<'_> {
             self.value(arg, got)?;
             given.push((got, param));
         }
+        if let Some(recur) = &f.recur {
+            // 深度。几丁核对过，这里再比一遍：从外面进来的在写明的范围里；调用自己的比这一层的小、不比下限小。
+            // 同时在跑的层数因此到不了写明的那个数以上——栈最多用多少就是照它算的。
+            let (Some((lo, hi)), Some((deep, now)), Some(left)) = (f.depths(), given.get(recur.depth as usize).copied(), self.left.get(k).copied().flatten()) else { return odd() };
+            let (Ok(lo), Ok(hi), Ok(calls)) = (i32::try_from(lo), i32::try_from(hi), i32::try_from(recur.calls)) else { return odd() };
+            if deep.words != 1 {
+                return odd();
+            }
+            self.a.load(Rax, deep.word(0)?);
+            if again {
+                self.a.alu_m(Alu::Cmp, Rax, now.word(0)?);
+                self.a.jcc(Cc::Ge, self.broken);
+            } else {
+                self.a.alui(Alu::Cmp, Rax, hi);
+                self.a.jcc(Cc::G, self.broken);
+            }
+            self.a.alui(Alu::Cmp, Rax, lo);
+            self.a.jcc(Cc::L, self.broken);
+            if again {
+                return self.again(k, start, f, unit, given, mark, to);
+            }
+            // 从外面进来：次数给足。
+            self.a.storei(left.word(0)?, calls);
+        }
         for (got, param) in given {
             self.copy(got, param, param.words)?;
         }
@@ -1258,6 +1318,88 @@ impl Cx<'_> {
         }
         self.copy(unit.ret, to, unit.ret.words)?;
         self.top = mark;
+        Ok(())
+    }
+
+    /// 函数调用它自己。参数已经算好放在借来的格子里了（`given`），深度也比过了；`mark` 是算参数之前 `top` 在哪里。
+    ///
+    /// 帧里这个函数的东西只有一份，里面那一层会把它们都用掉。所以先把这一层回来以后还要用的压到栈上：
+    /// 它的变量、到 `mark` 为止算到一半的值（再往上的此刻都是空的）、它交出值的那一格（这一层可能已经往里写了一半）。
+    /// 里面那一层交出来的值先挪到一格借来的地方，东西都放回去了，再搬到要它的地方——那个地方多半就在刚放回去的东西里面。
+    #[allow(clippy::too_many_arguments)]
+    fn again(&mut self, k: usize, start: LocalId, f: &Function, unit: Unit, given: Vec<(Slot, Slot)>, mark: u64, to: Slot) -> R<()> {
+        let got = self.temp(unit.ret.words)?;
+        // 这个函数的变量在帧里是挨着的。
+        let own = match f.locals {
+            0 => (0, 0),
+            n => {
+                let (first, last) = (self.local(start)?, self.local(start + n - 1)?);
+                let end = u64::from(last.off) + 8 * last.words;
+                (u64::from(first.off), end.checked_sub(u64::from(first.off)).ok_or(ODD)? / 8)
+            }
+        };
+        let half = (self.base, mark.checked_sub(self.base).ok_or(ODD)? / 8);
+        let regions = [own, half, (u64::from(unit.ret.off), unit.ret.words)];
+        let total = regions.iter().map(|(_, words)| words).sum::<u64>();
+        match self.saved.get_mut(k) {
+            Some(most) => *most = (*most).max(total),
+            None => return odd(),
+        }
+        for (off, words) in regions {
+            self.save(off, words)?;
+        }
+        for (got, param) in given {
+            self.copy(got, param, param.words)?;
+        }
+        self.a.call(unit.entry);
+        self.copy(unit.ret, got, unit.ret.words)?;
+        for (off, words) in regions.into_iter().rev() {
+            self.restore(off, words)?;
+        }
+        self.copy(got, to, unit.ret.words)?;
+        self.top = mark;
+        Ok(())
+    }
+
+    /// 把帧里从第 `off` 个字节起的 `words` 个字压到栈上，高的先压：压完以后栈顶上是最低的那个字，顺序和帧里一样。
+    /// 一个字一个字压，栈是一页一页往下碰过去的。
+    fn save(&mut self, off: u64, words: u64) -> R<()> {
+        let end = words.checked_mul(8).and_then(|bytes| off.checked_add(bytes)).filter(|end| *end <= MAX_FRAME).ok_or(ODD)?;
+        if words <= 4 {
+            for i in (0..words).rev() {
+                self.a.load(Rax, at(Rbp, (off + 8 * i) as i32));
+                self.a.push(Rax);
+            }
+            return Ok(());
+        }
+        self.a.lea(Rsi, at(Rbp, end as i32));
+        self.a.movi(Rcx, words as i64);
+        let next = self.a.here();
+        self.a.alui(Alu::Sub, Rsi, 8);
+        self.a.load(Rax, at(Rsi, 0));
+        self.a.push(Rax);
+        self.a.alui(Alu::Sub, Rcx, 1);
+        self.a.jcc(Cc::Ne, next);
+        Ok(())
+    }
+
+    /// 把 [`Cx::save`] 压上去的放回帧里原来的地方，栈还回去。
+    fn restore(&mut self, off: u64, words: u64) -> R<()> {
+        if words.checked_mul(8).and_then(|bytes| off.checked_add(bytes)).is_none_or(|end| end > MAX_FRAME) {
+            return odd();
+        }
+        if words <= 4 {
+            for i in 0..words {
+                self.a.pop(Rax);
+                self.a.store(at(Rbp, (off + 8 * i) as i32), Rax);
+            }
+            return Ok(());
+        }
+        self.a.mov(Rsi, Rsp);
+        self.a.lea(Rdi, at(Rbp, off as i32));
+        self.a.movi(Rcx, words as i64);
+        self.a.rep_movsq();
+        self.a.mov(Rsp, Rsi);
         Ok(())
     }
 

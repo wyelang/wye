@@ -1,0 +1,10 @@
+// 期望 5:24 calls … else 后面只能是一个写死的值
+fn down(n: Int, depth: Int) -> Option<Int>
+    requires n >= 0 && n <= 100 && depth >= 0 && depth <= 8
+    decreases depth
+    calls 16 else Some(depth)
+{
+    if depth <= 0 { return Some(n); }
+    down(n, depth - 1)
+}
+probe t(line: Str max 64) -> Option<Int> budget steps 100_000 total { down(line.len(), 8) }

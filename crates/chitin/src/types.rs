@@ -23,8 +23,8 @@
 
 use wye_core::cost::{MAX_INPUT, MAX_PARAMS};
 use wye_core::expand;
-use wye_core::ir::{BinOp, Block, Expr, ExprKind, FnContract, Iter, LocalId, Need, Pat, Program, Rel, Stmt, UnOp};
-use wye_core::rules::{MAX_ARRAY, MAX_AXIOMS, MAX_AXIOM_STEPS, MAX_BUFFER, MAX_FUNCS, MAX_RELS};
+use wye_core::ir::{constant, BinOp, Block, Expr, ExprKind, FnContract, Iter, LocalId, Need, Pat, Program, Recur, Rel, Stmt, UnOp};
+use wye_core::rules::{MAX_ARRAY, MAX_AXIOMS, MAX_AXIOM_STEPS, MAX_BUFFER, MAX_FUNCS, MAX_RECUR_CALLS, MAX_RECUR_DEPTH, MAX_RELS};
 use std::sync::Arc;
 
 use wye_core::stdlib::{self, Func};
@@ -60,8 +60,10 @@ struct Cx<'a> {
     own: std::ops::Range<LocalId>,
     ret: Ty,
     unit: usize,
-    /// 第几个函数被调用过。
+    /// 第几个函数被别的函数（或者程序体）调用过。自己调用自己不算。
     called: Vec<bool>,
+    /// 现在核对的这个函数里，有没有调用自己的地方。
+    recursed: bool,
     /// 类型表里第几个定义被提到过。
     used: Vec<bool>,
 }
@@ -73,7 +75,7 @@ pub fn check(p: &Program) -> R<()> {
     let Some(starts) = p.starts() else { return Err("各个函数的变量个数和变量表对不上".into()) };
     // 程序体自己的变量排在最前面，到第一个函数的变量为止。
     let main = starts.first().copied().unwrap_or(p.locals.len() as LocalId);
-    let mut cx = Cx { program: p, life: vec![Life::Unborn; p.locals.len()], live: Vec::new(), loops: 0, fuel: cover::FUEL, starts, own: 0..0, ret: Ty::Never, unit: 0, called: vec![false; p.funcs.len()], used: vec![false; p.types.len()] };
+    let mut cx = Cx { program: p, life: vec![Life::Unborn; p.locals.len()], live: Vec::new(), loops: 0, fuel: cover::FUEL, starts, own: 0..0, ret: Ty::Never, unit: 0, called: vec![false; p.funcs.len()], recursed: false, used: vec![false; p.types.len()] };
     type_table(p)?;
     // 缓冲区只有探针里能有：检查和修复是装进程序包的，程序包里装不下它。
     if p.uses_buffers() && !p.is_probe() {
@@ -251,16 +253,60 @@ impl Cx<'_> {
             self.contract(k, c)?;
         }
         if f.outside.is_some() {
+            if f.recur.is_some() {
+                return Err(format!("第 {k} 个函数是公理，却写着它会调用自己"));
+            }
             self.outside(k)?;
             self.leave(0);
             return Ok(());
         }
+        if let Some(recur) = &f.recur {
+            self.recur(k, recur)?;
+        }
+        self.recursed = false;
         self.block(&f.body)?;
         if f.body.ty != Ty::Never {
             want(&f.body.ty, &f.ret, "函数最后")?;
         }
         // 参数也到头了：这个函数的变量，别处一个都用不了。
         self.leave(0);
+        if let Some(recur) = &f.recur {
+            // 写了就要用到：一个程序只有一种写法。
+            if !self.recursed {
+                return Err(format!("第 {k} 个函数写着会调用自己，函数体里却没有调用"));
+            }
+            // 次数用完以后交出的值：照平常的办法核对它的类型。这时候一个变量都不在，它也用不了变量。
+            self.value(&recur.otherwise)?;
+            want(&recur.otherwise.ty, &f.ret, "次数用完以后交出的值")?;
+        }
+        Ok(())
+    }
+
+    /// 第 `k` 个函数会调用自己：写明的那两样成不成样子。
+    ///
+    /// 只能在探针里（程序包里装不下它）；深度是一个 `Int` 参数，契约里写着它的范围，从不小于 0 的数到不超过
+    /// [`MAX_RECUR_DEPTH`] 的数——执行的一方照这个范围里有几个数留栈；次数在 1 到 [`MAX_RECUR_CALLS`] 之间；
+    /// 次数用完以后交出的值是写死的（算它用不着任何别的东西，也不会出错）。
+    /// 每一处调用自己给的深度都在变小，是在调用的地方核对的（见 `ExprKind::Invoke`）。
+    fn recur(&self, k: usize, recur: &Recur) -> R<()> {
+        let p = self.program;
+        let f = &p.funcs[k];
+        if !p.is_probe() {
+            return Err("调用自己的函数只能用在探针里".into());
+        }
+        if recur.depth >= f.params {
+            return Err(format!("第 {k} 个函数的深度不是它的参数"));
+        }
+        match f.depths() {
+            Some((_, hi)) if hi <= MAX_RECUR_DEPTH => {}
+            _ => return Err(format!("第 {k} 个函数会调用自己，深度的范围却没有写、或者写得不对")),
+        }
+        if recur.calls == 0 || recur.calls > MAX_RECUR_CALLS {
+            return Err(format!("第 {k} 个函数会调用自己，最多走几遍写得不对"));
+        }
+        if !constant(&recur.otherwise) {
+            return Err(format!("第 {k} 个函数次数用完以后交出的值不是写死的"));
+        }
         Ok(())
     }
 
@@ -621,8 +667,9 @@ impl Cx<'_> {
             }
             ExprKind::Invoke(k, args) => {
                 let k = *k as usize;
-                // 只能调用排在前面的：函数之间不会绕成圈，也就没有递归。
-                if k >= self.unit {
+                // 只能调用排在前面的：函数之间不会绕成圈。要递归只有一种：写明了最深几层、最多几次的函数调用自己。
+                let own = k == self.unit && self.program.funcs.get(k).is_some_and(|f| f.recur.is_some());
+                if k >= self.unit && !own {
                     return Err(format!("这里调用不了第 {k} 个函数：只能调用排在前面的"));
                 }
                 args.iter().try_for_each(|a| self.value(a))?;
@@ -633,7 +680,19 @@ impl Cx<'_> {
                 for (param, a) in self.program.locals[start..].iter().zip(args) {
                     want(&a.ty, &param.ty, "函数的参数")?;
                 }
-                self.called[k] = true;
+                match f.recur.as_ref().filter(|_| own) {
+                    // 调用自己：深度那个位置上给的，得是“自己的那个参数减一个正的数字”——参数不可变，所以它一定比这一层的小。
+                    // 它不小于下限，是第三层照平常核对契约的办法看的。
+                    Some(recur) => {
+                        let mine = start as LocalId + recur.depth;
+                        let lower = matches!(args.get(recur.depth as usize).map(|a| &a.kind), Some(ExprKind::Binary(BinOp::Sub, a, b)) if a.kind == ExprKind::Local(mine) && matches!(b.kind, ExprKind::Int(n) if n >= 1));
+                        if !lower {
+                            return Err(format!("第 {k} 个函数调用自己的时候，给的深度不是“自己的深度减一个正的数字”"));
+                        }
+                        self.recursed = true;
+                    }
+                    None => self.called[k] = true,
+                }
                 f.ret.clone()
             }
             ExprKind::Make(v, args) => {

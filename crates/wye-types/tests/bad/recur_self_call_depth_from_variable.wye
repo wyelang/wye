@@ -1,0 +1,11 @@
+// 期望 9:13 调用自己的时候，深度 `depth` 这个位置要写成 `depth - 1` 这样
+fn down(n: Int, depth: Int) -> Int
+    requires n >= 0 && n <= 100 && depth >= 0 && depth <= 8
+    decreases depth
+    calls 16 else 0
+{
+    if depth <= 0 { return n; }
+    let next = depth - 1;
+    down(n, next)
+}
+probe t(line: Str max 64) -> Int budget steps 100_000 total { down(line.len(), 8) }

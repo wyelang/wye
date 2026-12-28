@@ -1104,3 +1104,69 @@ fn a_probe_gives_its_own_types() {
         assert!(got == want && steps <= probe.steps(), "{line}：{got:?}（{steps} 步）");
     }
 }
+
+/// 调用自己的函数（S25）：带括号、带优先级的式子，要一层套一层地读。S25 验收的就是这个探针：
+/// 四层都过，几丁放行，算出来的数对，真的执行不超过算出来的最坏步数；套到写明的最深一层为止，再深就说太深。
+#[test]
+fn a_formula_with_brackets_is_read_by_a_function_that_calls_itself() {
+    let text = std::fs::read_to_string(format!("{}/../../examples/probes/calc.wye", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let probe = chitin::check(wye_bounds::check_source(&text, None).unwrap().0).unwrap();
+    let mut most = 0;
+    let mut calc = |line: &str| {
+        let (got, steps) = call(&probe, &[line]);
+        assert!(steps <= probe.steps(), "{line}：{steps} 步");
+        most = most.max(steps);
+        match got {
+            Ok(Datum::Ok(n)) => match *n {
+                Datum::Int(n) => Ok(n),
+                other => panic!("{line}：{other:?}"),
+            },
+            Ok(Datum::Err(e)) => match *e {
+                Datum::Form(k, inside) if inside.is_empty() => Err(["Bad", "TooDeep", "TooLong", "TooBig", "DivByZero"][k as usize]),
+                other => panic!("{line}：{other:?}"),
+            },
+            other => panic!("{line}：{other:?}"),
+        }
+    };
+    for (line, want) in [
+        ("1 + 2 * (3 - 4)", Ok(-1)),
+        ("2*3+4", Ok(10)),
+        ("2+3*4", Ok(14)),
+        ("10-4-3", Ok(3)),
+        ("100/7/2", Ok(7)),
+        ("2*(3+4)*5", Ok(70)),
+        ("(0-7)/2", Ok(-3)),
+        ("(((7)))", Ok(7)),
+        ("  42  ", Ok(42)),
+        ("( 1 + ( 2 ) ) * 3", Ok(9)),
+        ("1000*1000", Ok(1_000_000)),
+        ("1000*1000+1", Err("TooBig")),
+        ("1000001", Err("TooBig")),
+        ("99999999999999999999", Err("TooBig")),
+        ("8/(4-4)", Err("DivByZero")),
+        ("", Err("Bad")),
+        ("   ", Err("Bad")),
+        ("1+", Err("Bad")),
+        ("(1", Err("Bad")),
+        ("1)", Err("Bad")),
+        ("()", Err("Bad")),
+        ("1 1", Err("Bad")),
+        ("1 + * 2", Err("Bad")),
+        ("一", Err("Bad")),
+    ] {
+        assert_eq!(calc(line), want, "{line}");
+    }
+    // 深度从 64 起，每进一层括号减 1，减到 0 的那一层不再往下读：63 层括号读得了，64 层就是太深。
+    let nested = |n: usize| format!("{}1{}", "(".repeat(n), ")".repeat(n));
+    assert_eq!(calc(&nested(63)), Ok(1));
+    assert_eq!(calc(&nested(64)), Err("TooDeep"));
+    assert_eq!(calc(&nested(120)), Err("TooDeep"));
+    // 运算符也算一层：右边是一个只收更高一级的式子。但它读完就回来了，所以一长串加法不会越套越深。
+    let sum = "1+".repeat(127) + "1";
+    assert_eq!((sum.len(), calc(&sum)), (255, Ok(128)));
+    // 次数：这一行调用了 128 遍（外面一遍，每个加号一遍），写明的是 256。
+    let long = format!("{}{}", "1*".repeat(64), "1+".repeat(63)) + "1";
+    assert_eq!((long.len(), calc(&long)), (255, Ok(64)));
+    println!("最坏 {} 步，这些式子里最多用了 {most} 步", probe.steps());
+    assert_eq!(probe.steps(), 11_958_808);
+}

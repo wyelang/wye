@@ -33,8 +33,11 @@ fn comment(text: &str) -> String {
 
 /// 这个探针在生成的文件里占了哪些名字：它自己的，它定义的各个函数的，和它定义的各个类型的。公理不占：它们在别处。
 pub fn names(p: &Program) -> Vec<String> {
-    let e = Emit { p, axioms: "" };
-    std::iter::once(p.name.clone()).chain((0..).zip(&p.funcs).filter(|(_, f)| f.outside.is_none()).map(|(k, _)| e.helper(k))).chain(p.types.iter().map(|def| type_name(&p.name, def))).collect()
+    let e = Emit { p, axioms: "", me: None };
+    let helpers = (0..).zip(&p.funcs).filter(|(_, f)| f.outside.is_none()).map(|(k, _)| e.helper(k));
+    // 调用自己的函数写成两个：从外面调用的那一个，和一层一层往里走的那一个。
+    let again = (0..).zip(&p.funcs).filter(|(_, f)| f.recur.is_some()).map(|(k, _)| e.again(k));
+    std::iter::once(p.name.clone()).chain(helpers).chain(again).chain(p.types.iter().map(|def| type_name(&p.name, def))).collect()
 }
 
 /// 探针自己定义的类型在 Rust 里叫什么：“探针名__类型名”，从模块引入的是“探针名__模块名__类型名”。
@@ -161,7 +164,7 @@ fn within(t: &Ty, value: &str, max: u64, depth: usize) -> Option<String> {
 /// `axioms` 是生成的代码里去哪里找公理：一个模块的路径，比如 `super::axioms`。
 pub fn probe(file: &str, admitted: &Admitted, axioms: &str) -> R<String> {
     let p = admitted.program();
-    let e = Emit { p, axioms };
+    let e = Emit { p, axioms, me: None };
     let (name, ret) = (function(&p.name)?, ty(&p.ret, &p.name)?);
     let params: Vec<String> = (0..).take(p.params.len()).map(|i| format!("{}: &'a str", e.var(i))).collect();
     let mut out = format!("/// 来自 {}。最坏 {} 步（契约给了 {}）。\n", comment(file), admitted.steps(), p.contract.steps.map_or(0, |l| l.value));
@@ -186,7 +189,29 @@ pub fn probe(file: &str, admitted: &Admitted, axioms: &str) -> R<String> {
             let local = p.locals.get(id as usize).ok_or("函数的参数不在变量表里")?;
             params.push(format!("{}: {}", e.var(id), ty(&local.ty, &p.name)?));
         }
-        out += &format!("\nfn {}<'a>({}) -> Result<{}, Refused> {{\n    Ok({})\n}}\n", e.helper(k), params.join(", "), ty(&f.ret, &p.name)?, e.block(&f.body, 1)?);
+        let ret = ty(&f.ret, &p.name)?;
+        let Some(recur) = &f.recur else {
+            out += &format!("\nfn {}<'a>({}) -> Result<{ret}, Refused> {{\n    Ok({})\n}}\n", e.helper(k), params.join(", "), e.block(&f.body, 1)?);
+            continue;
+        };
+        // 调用自己的函数（S25）写成两个。外面调用的是头一个：它把次数给足，说深度最多到哪里。
+        // 一层一层往里走的是第二个，多带两样：这一层的深度得比 `above` 小（外面进来的是写明的上限加一，
+        // 自己调用自己的是调用那一层的深度）、不比下限小——几丁核对过，这里再比一遍，栈就是照这个层数算的；
+        // `calls` 是函数体还能再跑几遍，用完了不跑，交出写明的那个值。
+        let (lo, hi) = f.depths().ok_or("调用自己的函数没有写明深度的范围")?;
+        let depth = start.checked_add(recur.depth).filter(|_| recur.depth < f.params).ok_or("调用自己的函数没有深度这个参数")?;
+        let inner = Emit { p, axioms, me: Some((k, depth)) };
+        let names: Vec<String> = (start..start.saturating_add(f.params)).map(|id| e.var(id)).collect();
+        out += &format!("\nfn {}<'a>({}) -> Result<{ret}, Refused> {{\n    let mut calls = {}u64;\n    {}({}, {}, &mut calls)\n}}\n", e.helper(k), params.join(", "), recur.calls, e.again(k), names.join(", "), int(hi.saturating_add(1)));
+        out += &format!(
+            "\nfn {}<'a>({}, above: i64, calls: &mut u64) -> Result<{ret}, Refused> {{\n    if {depth} < {} || {depth} >= above {{\n        return Err(Refused::Broken);\n    }}\n    if *calls == 0 {{\n        return Ok({});\n    }}\n    *calls -= 1;\n    Ok({})\n}}\n",
+            e.again(k),
+            params.join(", "),
+            int(lo),
+            inner.expr(&recur.otherwise, 2)?,
+            inner.block(&f.body, 1)?,
+            depth = e.var(depth),
+        );
     }
     out += &types(p)?;
     Ok(out)
@@ -222,6 +247,8 @@ struct Emit<'a> {
     p: &'a Program,
     /// 去哪里找公理：一个模块的路径。
     axioms: &'a str,
+    /// 现在写的是哪个调用自己的函数的函数体，和它的深度是哪个变量。别的地方是 `None`。
+    me: Option<(u32, LocalId)>,
 }
 
 impl Emit<'_> {
@@ -265,6 +292,11 @@ impl Emit<'_> {
             (true, true) => format!("{}__{}__t{k}", self.p.name, base.replace("::", "__")),
             (false, _) => format!("{}__f{k}", self.p.name),
         }
+    }
+
+    /// 调用自己的第 `k` 个函数，一层一层往里走的那一个叫什么。
+    fn again(&self, k: u32) -> String {
+        format!("{}__again", self.helper(k))
     }
 
     /// 调用第 `k` 个函数，它是一条公理：调用外面那个同名的函数，交出来的值照契约再看一眼。
@@ -411,7 +443,13 @@ impl Emit<'_> {
             ExprKind::Call(f, args) => call(*f, &args.iter().map(sub).collect::<R<Vec<_>>>()?)?,
             ExprKind::Invoke(k, args) => match self.p.funcs.get(*k as usize) {
                 Some(f) if f.outside.is_some() => self.outside(*k, f, &args.iter().map(sub).collect::<R<Vec<_>>>()?)?,
-                _ => format!("{}({})?", self.helper(*k), all(args)?),
+                // 函数调用它自己：带上这一层的深度和剩下的次数。
+                Some(_) if self.me.is_some_and(|(me, _)| me == *k) => match self.me {
+                    Some((_, depth)) => format!("{}({}, {}, calls)?", self.again(*k), all(args)?, self.var(depth)),
+                    None => return Err("生成的 Rust 里这个函数不能调用自己".into()),
+                },
+                Some(_) if self.me.is_none_or(|(me, _)| *k < me) => format!("{}({})?", self.helper(*k), all(args)?),
+                _ => return Err("生成的 Rust 里这个函数不能这样调用".into()),
             },
             // 自己定义的类型。struct 的值外面套一层括号：Rust 在 if、match 后面不许直接写花括号的值。
             ExprKind::Make(Variant::Of(k), args) => match &e.ty {

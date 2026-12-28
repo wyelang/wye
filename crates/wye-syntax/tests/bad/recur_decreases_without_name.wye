@@ -1,0 +1,10 @@
+// 期望 4:15 这里应该是 decreases 后面的参数名
+fn down(n: Int, depth: Int) -> Int
+    requires n >= 0 && n <= 100 && depth >= 0 && depth <= 8
+    decreases 8
+    calls 16 else 0
+{
+    if depth <= 0 { return n; }
+    down(n, depth - 1)
+}
+probe t(line: Str max 64) -> Int budget steps 100_000 total { down(line.len(), 8) }

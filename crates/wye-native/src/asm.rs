@@ -482,6 +482,18 @@ mod tests {
             c(|a| a.lea(Rdi, at2(Rbp, Rax, 24)), &[0x48, 0x8D, 0xBC, 0x05, 24, 0, 0, 0], "lea rdi,[rbp+rax*1+0x18]"),
             c(|a| a.load(Rcx, at(Rbp, 16)), &[0x48, 0x8B, 0x8D, 16, 0, 0, 0], "mov rcx,QWORD PTR [rbp+0x10]"),
             c(|a| a.store(at(Rdi, 8), Rcx), &[0x48, 0x89, 0x8F, 8, 0, 0, 0], "mov QWORD PTR [rdi+0x8],rcx"),
+            // 函数调用自己用到的那几种。
+            c(|a| a.alui_m(Alu::Cmp, at(Rbp, 8), 0), &[0x48, 0x81, 0xBD, 8, 0, 0, 0, 0, 0, 0, 0], "cmp QWORD PTR [rbp+0x8],0x0"),
+            c(|a| a.alui_m(Alu::Sub, at(Rbp, 8), 1), &[0x48, 0x81, 0xAD, 8, 0, 0, 0, 1, 0, 0, 0], "sub QWORD PTR [rbp+0x8],0x1"),
+            c(|a| a.alui(Alu::Cmp, Rax, 64), &[0x48, 0x81, 0xF8, 64, 0, 0, 0], "cmp rax,0x40"),
+            c(|a| a.push(Rax), &[0x50], "push rax"),
+            c(|a| a.pop(Rax), &[0x58], "pop rax"),
+            c(|a| a.lea(Rsi, at(Rbp, 64)), &[0x48, 0x8D, 0xB5, 64, 0, 0, 0], "lea rsi,[rbp+0x40]"),
+            c(|a| a.lea(Rdi, at(Rbp, 64)), &[0x48, 0x8D, 0xBD, 64, 0, 0, 0], "lea rdi,[rbp+0x40]"),
+            c(|a| a.alui(Alu::Sub, Rsi, 8), &[0x48, 0x81, 0xEE, 8, 0, 0, 0], "sub rsi,0x8"),
+            c(|a| a.load(Rax, at(Rsi, 0)), &[0x48, 0x8B, 0x86, 0, 0, 0, 0], "mov rax,QWORD PTR [rsi+0x0]"),
+            c(|a| a.mov(Rsi, Rsp), &[0x48, 0x89, 0xE6], "mov rsi,rsp"),
+            c(|a| a.mov(Rsp, Rsi), &[0x48, 0x89, 0xF4], "mov rsp,rsi"),
         ]
     }
 

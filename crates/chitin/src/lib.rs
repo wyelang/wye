@@ -81,6 +81,7 @@ pub struct Admitted {
     program: Program,
     steps: u64,
     bytes: u64,
+    deep: u32,
 }
 
 impl Admitted {
@@ -96,6 +97,12 @@ impl Admitted {
     /// 最多读进这么多字节的文件内容。
     pub fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    /// 执行的时候最深套几层（[`wye_core::expand::Size::deep`]）。只有用了调用自己的函数的探针才会比程序包的嵌套上限深；
+    /// 执行它的一方照这个数留栈。
+    pub fn deep(&self) -> u32 {
+        self.deep
     }
 }
 
@@ -120,5 +127,7 @@ pub fn check_on_this_stack(program: Program) -> Result<Admitted, Refusal> {
     types::check(&program).map_err(refuse(Layer::Types))?;
     perms::check(&program).map_err(refuse(Layer::Perms))?;
     let (steps, bytes) = bounds::check(&program).map_err(refuse(Layer::Bounds))?;
-    Ok(Admitted { program, steps, bytes })
+    // 类型那一层已经照同一份规矩核对过大小，这里只是把数取出来。
+    let deep = wye_core::expand::check(&program).map_err(|(_, e)| Refusal { layer: Layer::Types, msg: e.msg })?.deep;
+    Ok(Admitted { program, steps, bytes, deep })
 }

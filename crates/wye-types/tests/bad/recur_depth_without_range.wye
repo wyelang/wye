@@ -1,0 +1,10 @@
+// 期望 4:15 深度 `depth` 的范围没有写
+fn down(n: Int, depth: Int) -> Int
+    requires n >= 0 && n <= 100
+    decreases depth
+    calls 16 else 0
+{
+    if depth <= 0 { return n; }
+    down(n, depth - 1)
+}
+probe t(line: Str max 64) -> Int budget steps 100_000 total { down(line.len(), 8) }

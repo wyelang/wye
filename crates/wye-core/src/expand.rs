@@ -13,6 +13,11 @@
 //!
 //! 没有函数的程序用不着这几条：它的层数读包时已经卡过，一个包最多 1 MB、每个表达式至少占两个字节，个数也到不了上限。
 //!
+//! 调用自己的函数（S25）带着契约，核对时也只走一遍：它函数体里调用自己的那一处只是一个表达式，层数照函数体自己的算。
+//! 执行时不一样：它同一时刻最多有 [`crate::ir::Function::levels`] 层在跑，一层套一层。所以层数另外记一个“执行时的”
+//! （[`Size::deep`]）：调用自己的函数是函数体的层数乘上层数，别的和核对时的一样。它有自己的上限（[`MAX_DEEP`]），
+//! 执行的一方照它留栈。没有这种函数的程序，两个数是一样的。
+//!
 //! 这是规矩，不是谁的结论：前端用它报错，几丁用同一份再核对一遍（和 `rules` 一样）。
 
 use crate::ir::{Block, Expr, ExprKind, Iter, Pat, Program, Stmt};
@@ -22,13 +27,19 @@ use crate::rules::Problem;
 /// 展开以后最多这么多个表达式。
 pub const MAX_EXPANDED: u64 = 1 << 20;
 
+/// 执行的时候最多套这么多层（调用自己的函数每多跑一层，它函数体的层数就再加一遍）。
+/// 只有用了这种函数的探针才可能比 [`MAX_NEST`] 深；执行它的一方要照这个数留栈。
+pub const MAX_DEEP: u32 = 8 * MAX_NEST;
+
 /// 一段代码展开以后的大小。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Size {
     /// 表达式的个数。
     pub nodes: u64,
-    /// 最深套了几层（块、表达式、模式各算一层，和读包时数的一样）。
+    /// 最深套了几层（块、表达式、模式各算一层，和读包时数的一样）。调用自己的函数只算一遍：核对的时候就是走这么深。
     pub depth: u32,
+    /// 执行的时候最深套几层：调用自己的函数照它最多同时跑几层乘进去。没有这种函数的程序，它和 `depth` 一样。
+    pub deep: u32,
 }
 
 /// 核对整个程序。给出程序体展开以后的大小；不行的话，说是第几个函数超了（`None` 是程序体）。
@@ -39,7 +50,15 @@ pub fn check(p: &Program) -> Result<Size, (Option<usize>, Problem)> {
     // 单独核对的那些函数，各自要走多少个表达式，加起来。
     let mut apart = 0u64;
     for (k, f) in p.funcs.iter().enumerate() {
-        let size = measure(&f.body, &done);
+        let mut size = measure(&f.body, &done);
+        // 调用自己的函数：它函数体里调用自己的那一处，上面当成了什么都没有调用。执行时最多同时跑这么多层。
+        // 次数用完以后交出的那个值也要算、也要走：它是在调用的那一处算的，和函数体在同一个位置上。
+        if let Some(recur) = &f.recur {
+            let mut m = Measure { done: &done, nodes: 0 };
+            let Deep(depth, deep) = m.expr(&recur.otherwise);
+            size = Size { nodes: size.nodes.saturating_add(m.nodes), depth: size.depth.max(depth), deep: size.deep.max(deep) };
+            size.deep = size.deep.saturating_mul(u32::try_from(f.levels().unwrap_or(1)).unwrap_or(u32::MAX));
+        }
         // 从程序包里读出来的函数没有名字。
         fits(size, &if f.name.is_empty() { format!("第 {k} 个函数") } else { format!("函数 `{}` ", f.name) }).map_err(|e| (Some(k), e))?;
         let once = f.contract.is_some();
@@ -67,6 +86,12 @@ fn fits(size: Size, what: &str) -> Result<(), Problem> {
     if size.depth > MAX_NEST {
         return Err(Problem { msg: format!("{what}把函数调用都展开以后套得太深：最多 {MAX_NEST} 层"), hint: "函数一层一层调用下去，层数是加起来的。少套几层花括号，或者少转几道手".into() });
     }
+    if size.deep > MAX_DEEP {
+        return Err(Problem {
+            msg: format!("{what}执行起来套得太深：调用自己的函数每多跑一层，它里面套的层数就再加一遍，加起来最多 {MAX_DEEP} 层，这里是 {}", size.deep),
+            hint: "把深度那个参数的上限写小一点；或者让调用自己的函数里面少套几层花括号——把不调用自己的那几段挪到另外的函数里".into(),
+        });
+    }
     if size.nodes > MAX_EXPANDED {
         return Err(Problem { msg: format!("{what}把函数调用都展开以后太大：最多 {MAX_EXPANDED} 个表达式"), hint: "每调用一次，函数体就算一遍。同一个函数不要在很多地方、一层套一层地调用".into() });
     }
@@ -75,8 +100,23 @@ fn fits(size: Size, what: &str) -> Result<(), Problem> {
 
 fn measure(body: &Block, done: &[Callee]) -> Size {
     let mut m = Measure { done, nodes: 0 };
-    let depth = m.block(body);
-    Size { nodes: m.nodes, depth }
+    let Deep(depth, deep) = m.block(body);
+    Size { nodes: m.nodes, depth, deep }
+}
+
+/// 套了几层：（核对的时候，执行的时候）。
+#[derive(Clone, Copy, Default)]
+struct Deep(u32, u32);
+
+impl Deep {
+    fn max(self, other: Deep) -> Deep {
+        Deep(self.0.max(other.0), self.1.max(other.1))
+    }
+
+    /// 外面再套一层。
+    fn wrapped(self) -> Deep {
+        Deep(self.0.saturating_add(1), self.1.saturating_add(1))
+    }
 }
 
 struct Measure<'a> {
@@ -86,13 +126,13 @@ struct Measure<'a> {
 }
 
 impl Measure<'_> {
-    fn block(&mut self, b: &Block) -> u32 {
-        let mut deep = 0;
+    fn block(&mut self, b: &Block) -> Deep {
+        let mut deep = Deep::default();
         for s in &b.stmts {
             let d = match s {
                 Stmt::Let { pat, init, else_ } => {
                     let d = depth_of(pat).max(self.expr(init));
-                    d.max(else_.as_ref().map_or(0, |b| self.block(b)))
+                    d.max(else_.as_ref().map_or(Deep::default(), |b| self.block(b)))
                 }
                 Stmt::For { pat, iter, body, .. } => {
                     let d = match iter {
@@ -110,17 +150,17 @@ impl Measure<'_> {
         if let Some(tail) = &b.tail {
             deep = deep.max(self.expr(tail));
         }
-        deep.saturating_add(1)
+        deep.wrapped()
     }
 
-    fn all(&mut self, items: &[Expr]) -> u32 {
-        items.iter().map(|e| self.expr(e)).fold(0, u32::max)
+    fn all(&mut self, items: &[Expr]) -> Deep {
+        items.iter().map(|e| self.expr(e)).fold(Deep::default(), Deep::max)
     }
 
-    fn expr(&mut self, e: &Expr) -> u32 {
+    fn expr(&mut self, e: &Expr) -> Deep {
         self.nodes = self.nodes.saturating_add(1);
         let inner = match &e.kind {
-            ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Local(_) | ExprKind::Break | ExprKind::Continue => 0,
+            ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Local(_) | ExprKind::Break | ExprKind::Continue => Deep::default(),
             ExprKind::Call(_, items) | ExprKind::Make(_, items) | ExprKind::Tuple(items) | ExprKind::Array(items) => self.all(items),
             // 调用一次，函数体就接在这里。带契约的函数核对时不接（它单独核对过了），执行时还是要走进去：个数不加，层数照加。
             ExprKind::Invoke(k, args) => {
@@ -128,31 +168,31 @@ impl Measure<'_> {
                 if !callee.once {
                     self.nodes = self.nodes.saturating_add(callee.size.nodes);
                 }
-                self.all(args).max(callee.size.depth)
+                self.all(args).max(Deep(callee.size.depth, callee.size.deep))
             }
             ExprKind::Field(inner, _) | ExprKind::Unary(_, inner) | ExprKind::Return(inner) | ExprKind::Index(_, inner) => self.expr(inner),
             ExprKind::Binary(_, a, b) => self.expr(a).max(self.expr(b)),
             ExprKind::Block(b) => self.block(b),
             ExprKind::If(cond, then, other) => {
                 let d = self.expr(cond).max(self.block(then));
-                d.max(other.as_ref().map_or(0, |o| self.expr(o)))
+                d.max(other.as_ref().map_or(Deep::default(), |o| self.expr(o)))
             }
             ExprKind::Match(subject, arms) => {
                 let mut d = self.expr(subject);
                 for arm in arms {
-                    d = d.max(depth_of(&arm.pat)).max(arm.guard.as_ref().map_or(0, |g| self.expr(g))).max(self.expr(&arm.body));
+                    d = d.max(depth_of(&arm.pat)).max(arm.guard.as_ref().map_or(Deep::default(), |g| self.expr(g))).max(self.expr(&arm.body));
                 }
                 d
             }
         };
-        inner.saturating_add(1)
+        inner.wrapped()
     }
 }
 
-fn depth_of(p: &Pat) -> u32 {
+fn depth_of(p: &Pat) -> Deep {
     let inner = match p {
-        Pat::Wild | Pat::Bind(_) | Pat::Int(_) | Pat::Str(_) | Pat::Bool(_) => 0,
-        Pat::Variant(_, subs) | Pat::Tuple(subs) | Pat::Or(subs) => subs.iter().map(depth_of).fold(0, u32::max),
+        Pat::Wild | Pat::Bind(_) | Pat::Int(_) | Pat::Str(_) | Pat::Bool(_) => Deep::default(),
+        Pat::Variant(_, subs) | Pat::Tuple(subs) | Pat::Or(subs) => subs.iter().map(depth_of).fold(Deep::default(), Deep::max),
     };
-    inner.saturating_add(1)
+    inner.wrapped()
 }

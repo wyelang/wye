@@ -145,17 +145,28 @@ impl<F: Fn(&str, &[Datum]) -> Option<Datum>> Axioms for F {
 /// 正式用的探针是生成 Rust 编进程序里的（`wye-rust`），不走这里。这里是它的参照：两边的结果必须一样。
 /// 这里没有外面的代码：探针用了公理的话，走到那里就停（用 [`call_with`]）。
 pub fn call(program: &Admitted, inputs: &[&str]) -> (Result<Datum, Stop>, u64) {
-    chitin::stack::on_own_stack(|| eval::call(program.program(), inputs, &Sandbox::default(), None)).unwrap_or_else(|e| (Err(Stop::Env(e)), 0))
+    chitin::stack::with_stack(stack_for(program), || eval::call(program.program(), inputs, &Sandbox::default(), None)).unwrap_or_else(|e| (Err(Stop::Env(e)), 0))
 }
 
-/// 就在当前线程的栈上调用。
+/// 执行这个程序要留多大的栈。平常就是 [`chitin::stack::STACK`]：它是照程序包的嵌套上限留的。
+/// 用了调用自己的函数的探针（S25）执行起来可以更深（[`Admitted::deep`]），深几倍就留几倍。
+/// 只是预留地址空间，用到多少才真占多少。
+pub fn stack_for(program: &Admitted) -> usize {
+    let times = program.deep().div_ceil(wye_core::pack::MAX_NEST).max(1);
+    chitin::stack::STACK.saturating_mul(times as usize)
+}
+
+/// 不管是哪个探针，[`stack_for`] 给的数都不超过这个。一条线程上连着调用很多个探针的，照它开一次栈就行。
+pub const MOST_STACK: usize = chitin::stack::STACK * (wye_core::expand::MAX_DEEP / wye_core::pack::MAX_NEST) as usize;
+
+/// 就在当前线程的栈上调用。用了调用自己的函数的探针要的栈比平常多（[`stack_for`]），调用的一方自己留够。
 pub fn call_on_this_stack(program: &Admitted, inputs: &[&str]) -> (Result<Datum, Stop>, u64) {
     eval::call(program.program(), inputs, &Sandbox::default(), None)
 }
 
 /// 调用一个用了公理的探针：`axioms` 给出外面的那几个函数。
 pub fn call_with(program: &Admitted, inputs: &[&str], axioms: &(dyn Axioms + Sync)) -> (Result<Datum, Stop>, u64) {
-    chitin::stack::on_own_stack(|| eval::call(program.program(), inputs, &Sandbox::default(), Some(axioms))).unwrap_or_else(|e| (Err(Stop::Env(e)), 0))
+    chitin::stack::with_stack(stack_for(program), || eval::call(program.program(), inputs, &Sandbox::default(), Some(axioms))).unwrap_or_else(|e| (Err(Stop::Env(e)), 0))
 }
 
 /// 同上，就在当前线程的栈上调用。

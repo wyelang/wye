@@ -274,6 +274,28 @@ fn a_probe_whose_axiom_hands_back_text_says_so_too() {
     assert_eq!(check_source(&shorter, None).unwrap().2.steps(), (348 * 64 + 4 * (63 + 4096) + 11 + 3 * (63 + 63) + 9 + 9 + 5u64).div_ceil(64));
 }
 
+/// 有函数调用自己的探针 `examples/probes/calc.wye`（S25）：卡片和清单说得出它凭什么会停、步数是怎么记的。
+#[test]
+fn a_probe_with_a_function_that_calls_itself_says_why_it_stops() {
+    let text = std::fs::read_to_string(dir().join("probes").join("calc.wye")).unwrap();
+    let (program, card, bounds) = check_source(&text, None).unwrap_or_else(|d| panic!("{}", d.msg));
+    assert_eq!((bounds.steps(), bounds.bytes(), bounds.budget_steps(), program.proofs.len()), (11_958_808, 0, 12_000_000, 10));
+    let full = wye_bounds::card(&card, &bounds);
+    assert!(full.ends_with("\n上限（已核对：最坏情况也不会超过）\n  步数：最坏 11,958,808 步，预算 12,000,000 步\n  内存：不读文件\n  一定终止：循环都有上界，调用自己的函数最深几层、最多几遍都有上限；不会除以零，算术不会溢出，下标不会越界\n"), "{full}");
+    let listed = wye_bounds::trust(&program, &card, &bounds);
+    assert!(listed.contains("\n  调用自己的函数：每调用一次深度至少减 1、减不到下限以下，所以最深几层是定死的；最多进几遍是程序里写的数，用完了就交出写好的那个值\n"), "{listed}");
+    assert!(listed.contains("\n    （这个步数里，调用自己的函数是照“最多几遍 × 走一遍最坏多少步”记的，通常比真的花的多得多）\n"), "{listed}");
+    // 步数跟着写的遍数走：少一半遍数，差的正好是 128 遍函数体。
+    let half = check_source(&text.replace("calls 256", "calls 128"), None).unwrap().2.steps();
+    let quarter = check_source(&text.replace("calls 256", "calls 64"), None).unwrap().2.steps();
+    assert!((bounds.steps() - half).abs_diff(2 * (half - quarter)) <= 2, "{half} {quarter}");
+    // 没有这种函数的，卡片和清单上一个字也不提。
+    for (name, text) in examples() {
+        let (program, card, bounds) = check_source(&text, None).unwrap();
+        assert!(!wye_bounds::card(&card, &bounds).contains("调用自己") && !wye_bounds::trust(&program, &card, &bounds).contains("调用自己"), "{name}");
+    }
+}
+
 /// 数字每三位一个逗号，和卡片上印的一样。
 fn group(n: u64) -> String {
     let digits = n.to_string();

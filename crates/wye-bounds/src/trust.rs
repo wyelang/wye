@@ -42,7 +42,11 @@ pub fn trust(program: &Program, card: &Card, bounds: &Bounds) -> String {
     if !axioms.is_empty() {
         out += "  每一处调用公理，给的参数都满足它写的要求（文字不超过 max，数在 requires 的范围里）\n";
     }
-    out += if program.uses_arrays() || crate::indexed(program) { "  每个循环都有上界；不会除以零，算术不会溢出，下标不会越界\n" } else { "  每个循环都有上界；不会除以零，算术不会溢出\n" };
+    let index = if program.uses_arrays() || crate::indexed(program) { "，下标不会越界" } else { "" };
+    out += &format!("  每个循环都有上界；不会除以零，算术不会溢出{index}\n");
+    if program.uses_recursion() {
+        out += "  调用自己的函数：每调用一次深度至少减 1、减不到下限以下，所以最深几层是定死的；最多进几遍是程序里写的数，用完了就交出写好的那个值\n";
+    }
     let memory = match (bounds.bytes(), bounds.arrays()) {
         (0, _) => "不读文件".to_string(),
         (bytes, 0) => format!("最多读进 {} 文件内容", size(bytes)),
@@ -52,6 +56,9 @@ pub fn trust(program: &Program, card: &Card, bounds: &Bounds) -> String {
     out += &format!("  最坏 {} 步，不超过预算 {} 步；{memory}\n", thousands(bounds.steps()), thousands(bounds.budget_steps()));
     if !axioms.is_empty() {
         out += "    （这个步数里，公理是照程序里写的数记的，见下面）\n";
+    }
+    if program.uses_recursion() {
+        out += "    （这个步数里，调用自己的函数是照“最多几遍 × 走一遍最坏多少步”记的，通常比真的花的多得多）\n";
     }
     if !program.proofs.is_empty() {
         out += &format!("  带着 {} 条理由：有的地方靠变量之间的关系才算得出来。理由是写程序的一侧找的，不用信——几丁照着它们再算一遍，算不出来就拒\n", program.proofs.len());

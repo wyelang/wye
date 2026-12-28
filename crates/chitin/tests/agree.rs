@@ -87,7 +87,7 @@ fn the_program_on_the_website_costs_what_the_website_says() {
 /// 前端在权限、预算两层拦住的每一个负例：绕过那两层直接递给几丁，几丁也要拦住，而且是同一层拦的。
 #[test]
 fn what_the_front_end_refuses_chitin_refuses_too() {
-    for (dir, layer, count) in [("../wye-perms/tests/bad", Layer::Perms, 88), ("../wye-bounds/tests/bad", Layer::Bounds, 134)] {
+    for (dir, layer, count) in [("../wye-perms/tests/bad", Layer::Perms, 88), ("../wye-bounds/tests/bad", Layer::Bounds, 147)] {
         let files = wye_files(dir);
         assert_eq!(files.len(), count, "{dir}");
         for (name, text) in files {

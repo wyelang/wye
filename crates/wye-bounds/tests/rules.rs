@@ -1679,3 +1679,107 @@ fn own_types_cost_what_tuples_cost_and_carry_their_ranges() {
     // 只有一个成员的类型一个套一个，账上每套一层多 8 字节：A 16，B 24，C 32；变量和写出来的数组各 1 × 32。
     assert_eq!(with_fns("struct Aa { n: Int } struct Bb { a: Aa } struct Cc { b: Bb }", "", &format!("let xs = [Cc {{ b: Bb {{ a: Aa {{ n: 1 }} }} }}]; for c in xs {{ if c.b.a.n > 0 {{ }} }} {PASS}")).unwrap().bytes, 32 + 32);
 }
+
+/// 调用自己的函数（S25）。它带着契约，单独核对一次，函数体只走一遍：
+///
+/// - 函数体里调用自己的那一处：调用 1 步、各个参数照算，再加“次数用完时交出的那个值”的步数（次数用完了，算的就是它）；
+///   交回来的值只知道类型和 `ensures`；
+/// - 从外面调用一次：调用 1 步、各个参数照算，再加 **最多走几遍 × 函数体走一遍最坏多少步**。
+///
+/// 和深度的范围没有关系（深度只管同一时刻有几层），和这一次给的参数也没有关系。
+#[test]
+fn a_function_that_calls_itself_costs_its_body_times_its_calls() {
+    let probe = |fns: &str, body: &str| {
+        let text = format!("{fns} probe p(a: Str max 64) -> Int {{ {body} }}");
+        let mut core = wye_types::check_source(&text).unwrap_or_else(|d| panic!("{text}\n{}", d.msg));
+        wye_bounds::prove(&mut core)?;
+        measure(&core).map(|m| (m, text))
+    };
+    let steps = |fns: &str, body: &str| probe(fns, body).unwrap_or_else(|d| panic!("{fns}\n{body}\n{}", d.msg)).0.steps;
+    let down = "fn down(n: Int, depth: Int) -> Int requires n >= 0 && n <= 100 && depth >= 0 && depth <= 8 decreases depth calls 16 else 0 { if depth <= 0 { return n; } down(n, depth - 1) }";
+    // 函数体走一遍：头一句是 语句 1、if 1、比较 3、那一支里 语句 1、return 1、n 1，一共 8 步；
+    // 最后调用自己：调用 1、n 1、depth - 1 是 3，再加次数用完时交出的那个 0 的 1 步，一共 6 步。14 步。
+    // 从外面调用：调用 1、a.len() 2、8 是 1，一共 4 步，再加 16 遍。
+    assert_eq!(steps(down, "down(a.len(), 8)"), 4 + 16 * 14);
+    // 给的深度小一点、别的参数换一个数，都是这个数：账是照契约里最坏的算的。
+    // if 1、a.is_empty() 2、调用 3 步加 16 遍；else 那一支便宜。
+    assert_eq!(steps(down, "if a.is_empty() { down(7, 0) } else { 0 }"), 6 + 16 * 14);
+    // 深度的范围写到最大，步数不变。
+    assert_eq!(steps(&down.replace("depth <= 8", "depth <= 64"), "down(a.len(), 64)"), 4 + 16 * 14);
+    // 步数跟着“最多走几遍”走。
+    assert_eq!(steps(&down.replace("calls 16", "calls 1"), "down(a.len(), 8)"), 4 + 14);
+    assert_eq!(steps(&down.replace("calls 16", "calls 1_048_576"), "down(a.len(), 8)"), 4 + 1_048_576 * 14);
+    // 从外面调用两次，各有各的次数：if 1、比较 1、两次各 4 步加 16 遍；贵的是 else 那一支，它的块也是一个节点，2 步。
+    assert_eq!(steps(down, "if down(a.len(), 8) > down(a.len(), 3) { 1 } else { 0 }"), 4 + 2 * (4 + 16 * 14));
+    // 它交出来的有一路是调用自己交回来的，没有写 ensures 就什么数都可能：外面拿去接着算被拒。
+    assert_eq!(probe(down, "down(a.len(), 8) + 1").unwrap_err().msg, "这里可能算出超出 Int 范围的数");
+    // 次数用完时交出的值不止一步的，每处调用自己都照它算：`-1` 是 2 步（负号、数字），(0, 0) 是 3 步。
+    assert_eq!(steps(&down.replace("else 0", "else -1"), "down(a.len(), 8)"), 4 + 16 * 15);
+    let pair = "fn pair(n: Int, depth: Int) -> (Int, Int) requires n >= 0 && n <= 100 && depth >= 0 && depth <= 8 decreases depth calls 16 else (0, 0) { if depth <= 0 { return (n, n); } pair(n, depth - 1) }";
+    // 函数体：语句 1、if 1、比较 3、那一支 语句 1、return 1、元组 3；调用自己 5 步加那个值 3 步。18 步。
+    // 探针：语句 1、模式 3、调用 4 步加 16 遍；最后 if 1、比较 3、else 那一支 2。
+    assert_eq!(steps(pair, "let (x, y) = pair(a.len(), 8); if x > y { 1 } else { 0 }"), 8 + 16 * 18 + 6);
+
+    // 收文字的：函数体里扫这段文字，每走一遍都照参数上写的最长长度收——不摊，也不看这一次给的有多长。
+    let scan = "fn scan(t: Str max 64, depth: Int) -> Int requires depth >= 0 && depth <= 8 decreases depth calls 16 else 0 { if depth <= 0 { if t == \"x\" { return 1; } return 0; } scan(t, depth - 1) }";
+    // 函数体：语句 1、if 1、比较 3；那一支里 语句 1、if 1、比较 3（扫 63 + 64 + 1 粒）、return 1 2 步 加语句 1，再 语句 1、return 0 2 步；调用自己 5 + 1。
+    let body = (5 + (1 + 1 + 3 + 3) + 3 + 6) * 64 + 63 + 64 + 1;
+    assert_eq!(steps(scan, "scan(a, 8)"), from_grains(3 * 64 + 16 * body));
+    // 给一段写在程序里的两个字节的文字，还是照 64 字节收：if 1、a.is_empty() 2、调用 3、16 遍；else 那一支便宜。
+    assert_eq!(steps(scan, "if a.is_empty() { scan(\"ab\", 8) } else { 0 }"), from_grains(6 * 64 + 16 * body));
+    // 给的文字可能比参数上写的长，照旧拒。
+    assert_eq!(probe(&scan.replace("max 64", "max 32"), "scan(a, 8)").unwrap_err().msg, "函数 `scan` 的参数 `t` 最长 32 字节，这里给的文字可能有 64 字节");
+
+    // 调用自己交回来的数只知道类型：接着算就被拒；写了 ensures，就照 ensures。
+    let count = |ensures: &str, cap: &str| format!("fn count(n: Int, depth: Int) -> Int requires n >= 0 && n <= 100 && depth >= 0 && depth <= 8 {ensures} decreases depth calls 16 else 0 {{ if depth <= 0 {{ return 0; }} let rest = count(n, depth - 1); {cap} rest + 1 }}");
+    let d = probe(&count("", ""), "count(a.len(), 8)").unwrap_err();
+    assert_eq!(d.msg, "这里可能算出超出 Int 范围的数");
+    // 保证是归纳着核对的：里面那一层交回来的在 0 到 9 之间，这一层交出去的也得在。不把 9 拦住，交出去的就可能是 10。
+    let d = probe(&count("ensures result >= 0 && result <= 9", ""), "count(a.len(), 8)").unwrap_err();
+    assert_eq!(d.msg, "函数 `count` 交出来的可能是 0 到 10 之间的数，ensures 保证的却是 0 到 9 之间的数");
+    // 函数体：头一句 8 步；第二句 语句 1、模式 1、调用自己 5 + 1，8 步；第三句 语句 1、if 1、比较 3、那一支 3，8 步；最后的加法 3 步。27 步。
+    let kept = count("ensures result >= 0 && result <= 9", "if rest >= 9 { return 9; }");
+    assert_eq!(steps(&kept, "count(a.len(), 8)"), 4 + 16 * 27);
+    // 外面拿到的是算出来的范围（0 到 9）：拿它当圈数，最多 9 圈，一圈 2 步。for 1、起点的 0、调用 4 步加 16 遍、最后的 0。
+    assert_eq!(steps(&kept, "for _ in 0..count(a.len(), 8) { } 0"), 2 + 4 + 16 * 27 + 9 * 2 + 1);
+    // 次数用完时交出的值也要守保证，也并在“可能交出来的”里面。
+    let d = probe(&kept.replace("else 0", "else 10"), "count(a.len(), 8)").unwrap_err();
+    assert_eq!(d.msg, "calls … else 后面的值是 10，ensures 保证的却是 0 到 9 之间的数");
+    let wide = count("ensures result >= -5 && result <= 9", "if rest >= 9 { return 9; }").replace("else 0", "else -5").replace("if depth <= 0 { return 0; }", "if depth <= 0 { return 3; }");
+    // 算出来的范围是 -5 到 9：-5 是次数用完时的那个值带进来的。加 10 不会是负的，所以拿来当圈数过得去，最多 19 圈。
+    // 函数体多 1 步（`-5` 是 2 步）。for 1、起点的 0；终点是 加 1、调用 4 步加 16 遍、10 是 1；19 圈；最后的 0。
+    assert_eq!(steps(&wide, "for _ in 0..count(a.len(), 8) + 10 { } 0"), 2 + (1 + 4 + 16 * 28 + 1) + 19 * 2 + 1);
+
+    // 深度：每一处调用自己，给的深度都要还在 requires 写的范围里——所以要先看它还够不够减。
+    let unguarded = down.replace("if depth <= 0 { return n; }", "if n <= 0 { return n; }");
+    let (d, text) = (probe(&unguarded, "down(a.len(), 8)").unwrap_err(), unguarded.clone());
+    assert_eq!(d.msg, "调用自己的时候，深度 `depth` 可能减到 -1 到 7 之间的数，requires 里写的是 0 到 8 之间的数");
+    assert!(d.hint.as_deref().unwrap().contains("if depth <= 0 { return …; }"), "{:?}", d.hint);
+    assert_eq!((d.span.start as usize, d.via), (text.find("depth - 1").unwrap(), None));
+    // `==` 不收窄范围。
+    assert!(probe(&down.replace("depth <= 0 {", "depth == 0 {"), "down(a.len(), 8)").is_err());
+    // 下限不是 0 的，照它的下限看。
+    let from_one = down.replace("depth >= 0", "depth >= 1");
+    assert!(probe(&from_one, "down(a.len(), 8)").is_err());
+    assert_eq!(steps(&from_one.replace("depth <= 0 {", "depth <= 1 {"), "down(a.len(), 8)"), 4 + 16 * 14);
+    // 从外面给的深度也照 requires 核对。
+    assert_eq!(probe(down, "down(a.len(), 9)").unwrap_err().msg, "函数 `down` 要求参数 `depth` 是 0 到 8 之间的数，这里给的可能是 9");
+    // 别的参数，调用自己的时候也要满足 requires。
+    assert_eq!(probe(&down.replace("down(n, depth - 1)", "down(n + 1, depth - 1)"), "down(a.len(), 8)").unwrap_err().msg, "函数 `down` 要求参数 `n` 是 0 到 100 之间的数，这里给的可能是 1 到 101 之间的数");
+    assert_eq!(steps(&down.replace("down(n, depth - 1)", "if n >= 100 { return n; } down(n + 1, depth - 1)"), "down(a.len(), 8)"), 4 + 16 * (14 + 8 + 2));
+}
+
+/// 调用自己的函数里的数组：同一时刻有几层在跑，就有几份。
+#[test]
+fn arrays_in_a_function_that_calls_itself_count_once_per_level() {
+    let bytes = |top: u32, entry: u32| {
+        let text = format!("fn down(n: Int, depth: Int) -> Int requires n >= 0 && n <= 100 && depth >= 0 && depth <= {top} decreases depth calls 16 else 0 {{ if depth <= 0 {{ return n; }} let pair = [n, depth]; if pair.len() > 2 {{ return 0; }} down(n, depth - 1) }} probe p(a: Str max 64) -> Int {{ down(a.len(), {entry}) }}");
+        measure(&wye_types::check_source(&text).unwrap()).unwrap().bytes
+    };
+    // 一层：pair 这个变量 2 × 8，写出来的那个式子 2 × 8。深度 0 到 8 是 9 层。
+    assert_eq!(bytes(8, 8), 9 * 32);
+    // 照契约里写的范围算，不照这一次给的深度。
+    assert_eq!(bytes(8, 2), 9 * 32);
+    assert_eq!(bytes(64, 64), 65 * 32);
+    assert_eq!(bytes(1, 1), 2 * 32);
+}

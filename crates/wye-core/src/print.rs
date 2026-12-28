@@ -56,7 +56,11 @@ pub fn program(p: &Program) -> S {
         match f.outside {
             // 公理没有函数体：印出来的是它的契约，和调用一次记多少步。
             Some(outside) => S::list("axiom", head.chain(outside.max.map(|max| S::list("max", [S::atom(max.to_string())]))).chain([S::list("steps", [S::atom(outside.steps.to_string())])])),
-            None => S::list("fn", head.chain([block(&f.body)])),
+            // 调用自己的函数：哪个参数是深度、最多走几遍、走完了交什么，印在函数体前面。
+            None => {
+                let recur = f.recur.as_ref().map(|r| S::list("recur", [S::list("decreases", [S::atom(format!("p{}", r.depth))]), S::list("calls", [S::atom(r.calls.to_string())]), S::list("else", [expr(&r.otherwise)])]));
+                S::list("fn", head.chain(recur).chain([block(&f.body)]))
+            }
         }
     });
     // 理由：说的是第几个表达式、是什么，然后是 mu 和（第几条关系，乘数）。

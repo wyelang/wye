@@ -1,0 +1,3 @@
+// 期望 2:31 公理上不写 decreases
+axiom fn width(n: Int) -> Int decreases n budget steps 5;
+probe t(line: Str max 64) -> Int budget steps 100 total { width(line.len()) }

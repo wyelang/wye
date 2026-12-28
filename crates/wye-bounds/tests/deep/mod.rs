@@ -1,4 +1,4 @@
-//! 嵌套到上限的程序，34 种写法。前端和几丁、解释器的栈测试共用。
+//! 嵌套到上限的程序，35 种写法。前端和几丁、解释器的栈测试共用。
 
 const PASS: &str = "Finding::pass()";
 
@@ -96,6 +96,12 @@ pub fn shape(name: &str, n: usize) -> String {
             let (open, close) = ("if xs.len() < 64 { xs.push(1); for _ in 0..1 { ".repeat(n), "} } ".repeat(n));
             return format!("probe t(line: Str max 1) -> Int budget steps 100_000, bytes 2K total {{ let mut xs: [Int; max 64] = []; xs.push(line.len()); {open}if xs[0] > 0 {{ return 1; }} {close}xs.len() }}");
         }
+        // 一个调用自己的函数，调用自己的那一处在一层套一层的最里面，四十五层同时在跑：核对的时候函数体只走一遍，
+        // 执行的时候四十五份摞在一起，一直摞到“执行起来最多套几层”的上限跟前。每一份都真的走到最里面。
+        "recur" => {
+            let (open, close) = ("(match !(1 > 0) { _ => { if true { ".repeat(n), " } else { 0 } } })".repeat(n));
+            return format!("probe t(line: Str max 1) -> Int budget steps 100_000 total {{ if line.is_empty() {{ 0 }} else {{ down(44) }} }} fn down(depth: Int) -> Int requires depth >= 0 && depth <= 44 decreases depth calls 45 else 0 {{ if depth <= 0 {{ return 1; }} {open}down(depth - 1){close} }}");
+        }
         // 自己定义的类型：造一个值、里面再造一个、取成员、拆开，一层套一层。语法上一直深到上限。
         "own" => {
             types = " enum Kind { Nil, Num(Int) } struct Pair { left: Int, right: Int }".to_string();
@@ -123,7 +129,7 @@ pub fn shape(name: &str, n: usize) -> String {
     format!("check t() -> Finding {grants}budget steps 100_000{bytes} total {{ {body} }}{types}")
 }
 
-pub const SHAPES: [&str; 34] = ["buffer", "own", "defs", "owngap", "fix", "receipt", "counter", "byte", "index", "array", "rel", "fn", "generic", "contract", "lets", "paren", "block", "not", "chain", "sum", "type", "some", "gap", "tuple", "if", "ifelse", "match", "for", "letelse", "mixed", "call", "lines", "cond", "narrow"];
+pub const SHAPES: [&str; 35] = ["recur", "buffer", "own", "defs", "owngap", "fix", "receipt", "counter", "byte", "index", "array", "rel", "fn", "generic", "contract", "lets", "paren", "block", "not", "chain", "sum", "type", "some", "gap", "tuple", "if", "ifelse", "match", "for", "letelse", "mixed", "call", "lines", "cond", "narrow"];
 
 /// 这种形状最深能写到几层（再深就被“太深了”拒掉）。
 pub fn deepest(name: &str) -> usize {
@@ -147,6 +153,14 @@ pub fn deepest(name: &str) -> usize {
         let why = |n: usize| wye_types::check_source(&shape(name, n)).err().map(|d| d.msg).filter(|m| m.contains("太深"));
         let deepest = (1..30).rev().find(|&n| why(n).is_none()).unwrap();
         assert!(why(deepest + 1).is_some_and(|m| m.contains("展开以后套得太深")) && deepest >= 4, "{name}: {deepest}");
+        return deepest;
+    }
+    // 这一种可能先碰到语法的嵌套上限，也可能先碰到“执行起来最多套几层”：能写几层算几层，但要离后一个上限不远。
+    if name == "recur" {
+        let deep = |n: usize| wye_types::check_source(&shape(name, n)).ok().map(|p| wye_core::expand::check(&p).unwrap().deep);
+        let deepest = (1..70).rev().find(|&n| deep(n).is_some()).unwrap();
+        let reached = deep(deepest).unwrap();
+        assert!(reached > 7 * wye_core::pack::MAX_NEST, "只套到 {reached} 层");
         return deepest;
     }
     let too_deep = |n: usize| matches!(wye_syntax::parse(&shape(name, n)), Err(d) if d.msg.contains("太深了"));

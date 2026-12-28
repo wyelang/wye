@@ -68,6 +68,8 @@ struct Helper {
     called: bool,
     /// 契约里写了两个参数之间的关系的话，是第几个和第几个：调用的时候多半照着给。
     tied: Option<(usize, usize)>,
+    /// 会调用自己的话：深度是第几个参数，写明的范围是多少。从外面调用的时候多半给这个范围里的一个数。
+    depth: Option<(usize, i64, i64)>,
 }
 
 /// 能进出函数、能由探针交出来的类型，和它们的写法。
@@ -411,6 +413,71 @@ pub const BUFFERS: &[&str] = &[
     r#"probe ledgers(p: Str max 60) -> (Int, Option<Str>, Result<Int, Str>) budget steps 1 total { let mut names: [Option<Str>; max 5] = []; let mut codes: [Result<Int, Str>; max 5] = []; for w in p.split(" ") { if names.len() >= 5 || codes.len() >= 5 { break; } names.push(if w.is_empty() { None } else { Some(w) }); match w.parse_int() { Some(n) => { codes.push(Ok(n)); } None => { codes.push(Err(w)); } } } if names.len() < 2 || codes.len() < 2 { return (names.len(), None, Err("短")); } names[0] = names[1]; codes[1] = Err("改过"); (names.len() + codes.len(), names[0], codes[0]) }"#,
 ];
 
+/// 手写的调用自己的函数（S25）：每种情况至少一次。解释器、写成 Rust 的那条路、直接出机器码的那条路都拿它们互相比。
+#[allow(dead_code)]
+pub const RECURSIVE: &[&str] = &[
+    // 交出的值写到一半的时候调用自己（元组的第二个成员）：这一层已经写进去的那一半，里面那一层回来以后还得在。同一个探针里从外面调用两回，次数各给各的。
+    r#"fn pair(n: Int, depth: Int) -> (Int, Int) requires n >= 0 && n <= 100 && depth >= 0 && depth <= 9 decreases depth calls 30 else (-1, -1) {
+           if depth <= 0 || n >= 100 { return (n, 0); }
+           (n, match pair(n + 1, depth - 1) { (a, b) => if a > 1000 || a < 0 || b > 1000 || b < 0 { 0 } else { a + b } })
+       }
+       probe pairs(p: Str max 40) -> ((Int, Int), (Int, Int)) budget steps 1 total { (pair(p.len(), 9), pair(0, 3)) }"#,
+    // 循环里调用自己：走到一半的那一串、累加的数，里面那一层回来以后接着用。次数不够用：用完了以后的那些调用交出的是写明的 -1。
+    r#"fn tree(text: Str max 64, depth: Int) -> Int requires depth >= 0 && depth <= 6 decreases depth calls 50 else -1 {
+           if depth <= 0 { return 1; }
+           let mut total = 0;
+           for part in text.split(",") {
+               let n = tree(part.trim(), depth - 1);
+               if n > 0 && n < 1000 { total += n; }
+           }
+           total
+       }
+       probe trees(p: Str max 64) -> (Int, Int) budget steps 1 total { (tree(p, 6), tree(p, 2)) }"#,
+    // 收文字、交文字；次数只有三遍；用完了交出的是写在程序里的文字。
+    r#"fn pick(text: Str max 40, depth: Int) -> Str requires depth >= 0 && depth <= 5 decreases depth calls 3 else "完" {
+           if depth <= 0 { return text; }
+           match text.split_once(",") { Some((a, b)) => if a.is_empty() { pick(b, depth - 1) } else { a }, None => "" }
+       }
+       probe picks(p: Str max 40) -> (Str, Str) budget steps 1 total { (pick(p, 5), pick(p.trim(), 1)) }"#,
+    // 函数里有缓冲区：每一层各是各的，里面那一层回来以后这一层的还是原来那几个成员。
+    r#"fn kept(text: Str max 40, depth: Int) -> Int requires depth >= 0 && depth <= 4 decreases depth calls 5 else 7 {
+           let mut xs: [Int; max 4] = [];
+           xs.push(depth);
+           xs.push(text.len());
+           if depth <= 0 { return xs.len(); }
+           let inner = kept(text.trim(), depth - 1);
+           xs.push(3);
+           if inner < 0 || inner > 1000 { return xs.len(); }
+           let a = xs[0];
+           let b = xs[1];
+           if a != depth || b != text.len() { return -1; }
+           inner + depth * 10 + xs.len()
+       }
+       probe keeps(p: Str max 40) -> Int budget steps 1 total { kept(p, 4) }"#,
+    // 两个调用自己的函数，一个里面调用另一个（直接的，和隔着一个普通函数的）；深度的下限不是 0；带着 ensures 的那个，调用自己交回来的数照保证的范围用。
+    r#"fn inner(n: Int, depth: Int) -> Int requires n >= 0 && n <= 50 && depth >= 0 && depth <= 3 ensures result >= 0 && result <= 200 decreases depth calls 8 else 200 {
+           if depth <= 0 { return n; }
+           let got = inner(n, depth - 1);
+           if got > 100 { return 100; }
+           got + 1
+       }
+       fn helper(n: Int) -> Int { if n < 0 || n > 50 { 0 } else { inner(n, 2) } }
+       fn outer(text: Str max 40, depth: Int) -> Int requires depth >= 1 && depth <= 4 decreases depth calls 8 else -5 {
+           let here = helper(text.len()) + inner(1, 3);
+           if depth <= 1 { return here; }
+           let rest = outer(text.trim(), depth - 1);
+           if rest < -5 || rest > 1000 { return here; }
+           here + rest
+       }
+       probe both(p: Str max 40) -> (Int, Int) budget steps 1 total { (outer(p, 4), helper(p.len())) }"#,
+    // 一条道走到底，最里面那一层把一串值收进数组：栈用得最深的就是这一条路，说好的上限正好用完。
+    r#"fn down(text: Str max 40, depth: Int) -> Int requires depth >= 0 && depth <= 9 decreases depth calls 10 else 0 {
+           if depth <= 0 { return match text.split(",").collect(max: 4) { Some(xs) => xs.len(), None => 9 }; }
+           down(text, depth - 1)
+       }
+       probe deep(p: Str max 40) -> Int budget steps 1 total { down(p, 9) }"#,
+];
+
 pub const FILES: [&str; 3] = ["/etc/a", "/etc/b", "/etc/c"];
 pub const DIR: &str = "/etc/d/";
 
@@ -450,6 +517,8 @@ pub struct Gen {
     buffers: bool,
     /// 每个缓冲区最多放几个（名字不重复，出了作用域的也留着）。
     caps: Vec<(String, u32)>,
+    /// 造的是探针、而且它的函数里可以有调用自己的（S25）。检查和修复里不能有。
+    recursion: bool,
 }
 
 /// 一项修复里放回执和结论的变量最多这么多个（`wye_core::rules::MAX_ONCE`）。
@@ -998,14 +1067,53 @@ impl Gen {
                 };
             }
         }
+        // 调用自己的函数：深度多半给一个写明的范围里的数。
+        let deep = self.helpers[k].depth;
         let mut args = Vec::new();
         for (i, ty) in params.iter().enumerate() {
-            args.push(match tied.iter().find(|t| t.0 == i) {
-                Some((_, given)) => given.clone(),
-                None => self.expr(*ty, depth),
+            args.push(match (tied.iter().find(|t| t.0 == i), deep) {
+                (Some((_, given)), _) => given.clone(),
+                (None, Some((at, lo, hi))) if at == i && self.rng.chance(92) => (lo + self.rng.below((hi - lo + 1) as usize) as i64).to_string(),
+                (None, _) => self.expr(*ty, depth),
             });
         }
         format!("{name}({})", args.join(", "))
+    }
+
+    /// 次数用完以后交出的那个值：写死的，类型是函数交出来的那一种。
+    fn spare(&mut self, ty: T) -> &'static str {
+        let of: &[&'static str] = match ty {
+            T::Int => &["0", "-1", "7", "0"],
+            T::Bool => &["false", "true"],
+            T::Str => &["\"\"", "\"完\""],
+            T::OptInt => &["None", "Some(3)", "Some(-2)"],
+            T::OptStr => &["None", "Some(\"x\")"],
+            T::OptPair => &["None", "Some((\"a\", \"\"))"],
+            T::Pair => &["(\"k\", 1)", "(\"\", -1)"],
+            T::Kind => &["Kind::Nil", "Kind::Both(\"b\", 2)", "Kind::Num(-4)"],
+            T::Tok => &["Tok { kind: Kind::Nil, text: \"t\", at: 0 }"],
+            _ => &["Nest { tok: Tok { kind: Kind::Name(\"n\"), text: \"\", at: 1 }, alt: Some(Kind::Nil), on: true }"],
+        };
+        self.rng.pick(of)
+    }
+
+    /// 函数 `name` 调用它自己的一句：结果放进一个新的变量。参数多半原样往下传（一定合契约），深度多半减一。
+    /// 调用自己交回来的数，核对的时候只知道是个整数（或者在保证的范围里）：当成什么数都可能的来用。
+    fn again(&mut self, name: &str, params: &[(String, T, String, bool)], ret: T) -> String {
+        let mut args = Vec::new();
+        for (i, (v, ty, _, _)) in params.iter().enumerate() {
+            args.push(if i + 1 == params.len() {
+                // 减得多了会比下限还小：那样的程序两边都该拒，少造。
+                if self.rng.chance(3) { format!("{v} - 2") } else { format!("{v} - 1") }
+            } else if self.rng.chance(88) {
+                v.clone()
+            } else {
+                self.expr(*ty, 1)
+            });
+        }
+        let v = self.fresh();
+        self.declare(&v, ret, false, ret == T::Int);
+        format!("let {v} = {name}({}); ", args.join(", "))
     }
 
     /// 造几个函数，给出它们各自的源文本。纯计算：不碰系统、不下结论；后造的可以调用先造的。
@@ -1018,7 +1126,9 @@ impl Gen {
             let (ret, ret_text) = DATA[self.datum()];
             // 带不带契约。带的话：有文字的参数写明最长多少，整数参数多半给个范围，交出整数的有时给个保证。
             // 范围和长度大多给得宽（调用的地方给什么都行），少数给得窄——那样的程序两边都该拒。
-            let contracted = self.rng.chance(45);
+            // 会不会调用自己（只在探针里）：会的话一定带契约，最后多一个整数参数当深度。
+            let recursive = self.recursion && self.rng.chance(45);
+            let contracted = recursive || self.rng.chance(45);
             // 每个参数：名字，类型，类型的写法（带着 max），是不是什么数都可能。
             let mut params: Vec<(String, T, String, bool)> = Vec::new();
             let mut requires: Vec<String> = Vec::new();
@@ -1041,8 +1151,16 @@ impl Gen {
                 }
                 params.push((v, ty, text, wild));
             }
-            // 两个整数参数之间的关系，结果和参数之间的关系：只看各自的范围是核对不了的。
+            // 两个整数参数之间的关系，结果和参数之间的关系：只看各自的范围是核对不了的。深度不算在里面：它每一层都在变。
             let ints: Vec<usize> = (0..params.len()).filter(|i| params[*i].1 == T::Int).collect();
+            let mut deep = None;
+            if recursive {
+                let (v, lo) = (self.fresh(), [0, 0, 0, 1][self.rng.below(4)]);
+                let hi = lo + [1, 2, 5, 9][self.rng.below(4)];
+                requires.push(format!("{v} >= {lo} && {v} <= {hi}"));
+                deep = Some((params.len(), lo, hi));
+                params.push((v, T::Int, "Int".into(), false));
+            }
             let tied = (contracted && ints.len() >= 2 && self.rng.chance(60)).then(|| (ints[0], ints[1]));
             if let Some((a, b)) = tied {
                 let form = self.rng.pick(&["A <= B", "A <= B", "A < B", "A + 3 <= B", "A <= B && B - A <= 50", "A == B", "2 * A <= B + B", "A - B < 1"]);
@@ -1050,7 +1168,8 @@ impl Gen {
             }
             let mut contract = if requires.is_empty() { String::new() } else { format!(" requires {}", requires.join(" && ")) };
             let mut answers = Vec::new();
-            if contracted && ret == T::Int && !ints.is_empty() && self.rng.chance(45) {
+            // 调用自己的函数不写“结果和参数的关系”：次数用完以后交出的那个写死的值守不住它。
+            if contracted && !recursive && ret == T::Int && !ints.is_empty() && self.rng.chance(45) {
                 let (a, b) = (params[ints[0]].0.clone(), params[*ints.last().unwrap()].0.clone());
                 let form = self.rng.pick(&["result >= A", "result == A", "result >= A && result <= A + 10", "result - A <= 5 && A <= result", "result >= A && result <= B", "A <= result && result <= 1000000000000", "result <= B"]);
                 contract += &format!(" ensures {}", form.replace('A', &a).replace('B', &b));
@@ -1063,8 +1182,30 @@ impl Gen {
             self.answers = answers;
             params.iter().for_each(|(v, ty, _, wild)| self.declare(v, *ty, false, *wild));
             let mut body = String::new();
+            if let Some((at, lo, _)) = deep {
+                contract += &format!(" decreases {} calls {} else {}", params[at].0, [1, 2, 5, 40][self.rng.below(4)], self.spare(ret));
+                // 深度到了下限就不再往下走。偶尔不写这一句：那样的程序两边都该拒（深度可能减到下限以下）。
+                if !self.rng.chance(4) {
+                    body += &format!("if {} <= {lo} {{ return {}; }} ", params[at].0, self.finding());
+                }
+            }
+            let mut calls = 0;
             for _ in 0..self.rng.below(4) {
                 body += &self.stmt(2);
+                if deep.is_some() && self.rng.chance(45) {
+                    calls += 1;
+                    // 有时在循环里调用：走到一半的循环，里面那一层回来以后要接着走。
+                    if self.rng.chance(30) {
+                        let mark = self.vars.len();
+                        let call = self.again(&format!("f{k}"), &params, ret);
+                        body += &format!("for _ in 0..{} {{ {call}{}}} ", 1 + self.rng.below(3), self.close(mark));
+                    } else {
+                        body += &self.again(&format!("f{k}"), &params, ret);
+                    }
+                }
+            }
+            if deep.is_some() && calls == 0 {
+                body += &self.again(&format!("f{k}"), &params, ret);
             }
             let last = self.finding();
             body += &self.close(0);
@@ -1072,7 +1213,7 @@ impl Gen {
             self.answers.clear();
             let list: Vec<String> = params.iter().map(|(v, _, text, _)| format!("{v}: {text}")).collect();
             out.push(format!("fn f{k}({}) -> {ret_text}{contract} {{ {body}{last} }} ", list.join(", ")));
-            self.helpers.push(Helper { name: format!("f{k}"), params: params.iter().map(|p| p.1).collect(), ret, called: false, tied });
+            self.helpers.push(Helper { name: format!("f{k}"), params: params.iter().map(|p| p.1).collect(), ret, called: false, tied, depth: deep });
         }
         out
     }
@@ -1822,7 +1963,7 @@ impl Gen {
     }
 
     fn new(seed: u64) -> Gen {
-        let mut g = Gen { probe: None, outside: false, answers: Vec::new(), helpers: Vec::new(), rng: Rng(seed | 1), vars: Vec::new(), count: 0, loops: 0, reads: [false; 3], stats: [false; 3], dir: false, ports: false, procs: false, fix: false, acts: [None; 3], held: Vec::new(), once: 0, frugal: false, plain: false, buffers: false, caps: Vec::new() };
+        let mut g = Gen { probe: None, outside: false, answers: Vec::new(), helpers: Vec::new(), rng: Rng(seed | 1), vars: Vec::new(), count: 0, loops: 0, reads: [false; 3], stats: [false; 3], dir: false, ports: false, procs: false, fix: false, acts: [None; 3], held: Vec::new(), once: 0, frugal: false, plain: false, buffers: false, caps: Vec::new(), recursion: false };
         g.plain = g.rng.chance(33);
         (0..20).for_each(|_| _ = g.rng.below(2));
         g
@@ -1845,6 +1986,7 @@ impl Gen {
         let mut g = Gen::new(seed);
         g.outside = outside;
         g.buffers = g.rng.chance(60);
+        g.recursion = g.rng.chance(50);
         let helpers = g.helpers();
         let (ty, ret) = DATA[g.datum()];
         let max = [0; 2].map(|_| [1, 3, 64, 65, 200][g.rng.below(5)]);

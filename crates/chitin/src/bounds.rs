@@ -109,6 +109,7 @@ fn worst(p: &Program) -> R<(u128, u128)> {
 }
 
 /// 带契约的函数单独走过一遍以后，记下来给调用的地方用的。
+#[derive(Clone)]
 struct Once {
     /// 固定花多少粒。
     flat: u128,
@@ -130,6 +131,14 @@ fn once(p: &Program, notes: &Notes) -> R<Vec<Option<Once>>> {
             ExprKind::Invoke(j, _) => most = most.max(written.get(*j as usize).copied().unwrap_or(0)),
             _ => {}
         });
+        // 调用自己的函数：次数用完以后交出的那个值里写着的文字也算。
+        if let Some(recur) = &f.recur {
+            walk::exprs_of(&recur.otherwise, &mut |e| {
+                if let ExprKind::Str(s) = &e.kind {
+                    most = most.max(s.len() as u64);
+                }
+            });
+        }
         // 公理没有函数体：它交出来的文字最长多少，是它自己写的那个数。
         written.push(f.outside.and_then(|o| o.max).map_or(most, |max| most.max(max)));
         let Some(c) = &f.contract else {
@@ -479,6 +488,9 @@ struct Run<'a> {
     /// 单独走的是哪个函数；它交出来的值是哪几个表达式（只有契约里对结果有保证的才记）。
     alone: Option<usize>,
     results: HashSet<*const Expr>,
+    /// 单独走的函数会调用自己的话：它是第几个，和它函数体里调用自己的那一处照什么算——
+    /// 账只有“算次数用完以后交出的那个值”的那几粒（函数体的账在外面乘次数的时候算），交出来的值只知道类型和保证的范围。
+    inside: Option<(usize, Once)>,
 }
 
 /// 理由说的范围（`None` 是那一头没有说）和算出来的范围取重叠的部分。不重叠，说明这里走不到：留着算出来的。
@@ -525,7 +537,7 @@ fn results(f: &Function) -> HashSet<*const Expr> {
 impl<'a> Run<'a> {
     fn new(program: &'a Program, longest: u64, spans: Vec<Span>, strict: bool, once: &'a [Option<Once>], notes: &'a Notes<'a>) -> Run<'a> {
         let n = program.locals.len();
-        Run { program, longest, spans, strict, vals: vec![None; n], len: vec![0; n], sources: Vec::new(), set: vec![None; n], pushed: vec![(0, 0); n], undo: Vec::new(), times: 1, bytes: 0, starts: program.starts().unwrap_or_default(), returned: Vec::new(), once, notes, known: Vec::new(), frame: 0, held: Vec::new(), held_frame: 0, flips: Vec::new(), place: vec![0; program.invariants.len()], mentions: vec![Vec::new(); n], shifts: Vec::new(), here: vec![false; n], scope: Vec::new(), loops: Vec::new(), loops_frame: 0, watch: None, caught: None, alone: None, results: HashSet::new() }
+        Run { program, longest, spans, strict, vals: vec![None; n], len: vec![0; n], sources: Vec::new(), set: vec![None; n], pushed: vec![(0, 0); n], undo: Vec::new(), times: 1, bytes: 0, starts: program.starts().unwrap_or_default(), returned: Vec::new(), once, notes, known: Vec::new(), frame: 0, held: Vec::new(), held_frame: 0, flips: Vec::new(), place: vec![0; program.invariants.len()], mentions: vec![Vec::new(); n], shifts: Vec::new(), here: vec![false; n], scope: Vec::new(), loops: Vec::new(), loops_frame: 0, watch: None, caught: None, alone: None, results: HashSet::new(), inside: None }
     }
 
     // ── 关系和理由 ────────────────────────────────────────
@@ -945,11 +957,28 @@ impl<'a> Run<'a> {
         if !c.promises.is_empty() {
             (self.alone, self.results) = (Some(k), results(f));
         }
+        // 调用自己的函数。次数用完以后交出的那个值也是它可能交出来的：它要守保证，也并进交出来的值里。
+        // 函数体里调用自己的那一处不往里走：给的参数照契约核对（深度不小于下限就是在这里看的），交出来的值只知道类型和保证的范围。
+        // 这是照“调用了多少层”归纳的：里面那一层守契约的话，这一层核对下来也守。层数有限，是类型那一层核对的（深度每层都在变小）。
+        let mut spare = None;
+        if let Some(recur) = &f.recur {
+            let (v, price) = self.expr(&recur.otherwise)?;
+            self.kept(&recur.otherwise, &v)?;
+            let mut back = self.any(&f.ret);
+            if let (Some(promise), Val::Int(_)) = (&c.ensures, &back) {
+                back = Val::Int(Span(promise.lo, promise.hi));
+            }
+            self.inside = Some((k, Once { flat: price.flat, by_param: vec![0; f.params as usize], out: back }));
+            spare = Some(v);
+        }
         self.returned.push(Val::Void);
         let (tail, mut bill) = self.block(&f.body)?;
         let early = self.returned.pop().unwrap_or(Val::Void);
         let mut out = join(tail, early)?;
-        let by_param: Vec<u128> = params.clone().map(|id| bill.take(id)).collect();
+        if let Some(v) = spare {
+            out = join(out, v)?;
+        }
+        let mut by_param: Vec<u128> = params.clone().map(|id| bill.take(id)).collect();
         // 账里不该再有别的变量；万一有，按上限算。
         let left: Vec<LocalId> = bill.by_len.iter().map(|(v, _)| *v).collect();
         self.settle(&left, &mut bill);
@@ -960,7 +989,18 @@ impl<'a> Run<'a> {
                 self.refuse("函数交出来的数可能不在它保证的范围里", ())?;
             }
         }
-        Ok(Once { flat: bill.flat, by_param, out })
+        // 调用自己的函数：上面是函数体走一遍的账。从外面调用一次，函数体最多走 `calls` 遍（执行的一方数着），每一遍给的文字
+        // 都不比参数上写的最长长度长：一遍最坏多少（文字都按最长算）乘上遍数，就是这一次调用的账，和这一次给的文字多长无关。
+        let mut flat = bill.flat;
+        if let Some(recur) = &f.recur {
+            for (per, need) in by_param.iter().zip(&c.needs) {
+                let max = if let Need::Max(max) = need { *max } else { self.longest };
+                flat = flat.saturating_add(per.saturating_mul(u128::from(max)));
+            }
+            flat = flat.saturating_mul(u128::from(recur.calls));
+            by_param.iter_mut().for_each(|per| *per = 0);
+        }
+        Ok(Once { flat, by_param, out })
     }
 
     /// 调用带契约的函数：这一次给的参数要满足它的要求；满足的话，账和交出来的值照它单独走那一遍的结果来。
@@ -1831,6 +1871,12 @@ impl<'a> Run<'a> {
         let (Some(f), Some(start)) = (self.program.funcs.get(k as usize), self.starts.get(k as usize).copied()) else { return Err(format!("没有第 {k} 个函数")) };
         if vals.len() != f.params as usize {
             return Err(SHAPE.into());
+        }
+        // 正在单独走的函数调用它自己。
+        if let (Some(c), Some((_, once))) = (&f.contract, self.inside.clone().filter(|(me, _)| *me == k as usize)) {
+            let (val, inside) = self.by_contract(f, start, c, &once, &vals, (call, args))?;
+            bill.add(inside);
+            return Ok((val, bill));
         }
         if let Some(c) = &f.contract {
             // 带契约的函数排在前面，已经单独走过了。

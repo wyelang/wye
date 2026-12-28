@@ -2086,3 +2086,205 @@ fn damaging_an_own_type_is_refused() {
         assert!(refusal.layer == Layer::Bounds && refusal.msg.contains("步"), "{refusal}");
     }
 }
+
+/// 调用自己的函数（S25）：深度是哪个参数、它的范围、最多走几遍、走完了交出什么、每一处调用自己给的深度，改动任何一处都拒。
+/// 它只有探针里能有，装不进程序包。
+#[test]
+fn damaging_a_function_that_calls_itself_is_refused() {
+    let text = "fn count(n: Int, depth: Int) -> Int requires n >= 0 && n <= 100 && depth >= 0 && depth <= 8 ensures result >= 0 && result <= 9 decreases depth calls 16 else 0 { if depth <= 0 { return 0; } let rest = count(n, depth - 1); if rest >= 9 { return 9; } rest + 1 } probe t(line: Str max 64) -> Int budget steps 436 total { count(line.len(), 8) }";
+    let p = wye_bounds::check_source(text, None).unwrap().0;
+    // 预算是对着价目表手算的，一点不宽（算法见 wye-bounds/tests/rules.rs 里调用自己的函数那一条）：
+    //   函数体走一遍 27 步，最多 16 遍；从外面调用 4 步。
+    let ok = check(p.clone()).unwrap();
+    assert_eq!((ok.steps(), ok.bytes()), (4 + 16 * 27, 0));
+    // 执行的时候最多套几层：函数体 5 层（块 → if → 它的块 → return → 数字），9 层同时在跑，外面再 2 层。
+    assert_eq!(ok.deep(), 9 * 5 + 2);
+    assert!(p.uses_recursion() && pack::encode(&p).is_none());
+
+    let refused = |what: &str, layer: Layer, why: &str, edit: &dyn Fn(&mut Program)| {
+        let mut q = p.clone();
+        edit(&mut q);
+        let refusal = check(q).expect_err(what);
+        assert!(refusal.layer == layer && refusal.msg.contains(why), "{what}: {refusal}");
+    };
+    let admitted = |what: &str, steps: u64, edit: &dyn Fn(&mut Program)| {
+        let mut q = p.clone();
+        edit(&mut q);
+        q.contract.steps.as_mut().unwrap().value = steps;
+        assert_eq!(check(q.clone()).unwrap_or_else(|e| panic!("{what}: {e}")).steps(), steps, "{what}");
+        q.contract.steps.as_mut().unwrap().value = steps - 1;
+        assert_eq!(check(q).expect_err(what).layer, Layer::Bounds, "{what}");
+    };
+    let int = |n: i64| Expr { ty: Ty::Int, at: Default::default(), kind: ExprKind::Int(n) };
+    let local = |name: &str| p.locals.iter().position(|l| l.name == name).unwrap() as LocalId;
+    let (n, depth, rest) = (local("n"), local("depth"), local("rest"));
+    let var = |id: LocalId| Expr { ty: Ty::Int, at: Default::default(), kind: ExprKind::Local(id) };
+    let recur = |q: &mut Program, edit: &dyn Fn(&mut wye_core::ir::Recur)| edit(q.funcs[0].recur.as_mut().unwrap());
+    let needs = |q: &mut Program, k: usize, need: Need| q.funcs[0].contract.as_mut().unwrap().needs[k] = need;
+
+    // 写明的那两样。
+    refused("拿掉“最深几层、最多几次”", Layer::Types, "", &|q| q.funcs[0].recur = None);
+    refused("深度指到参数外面", Layer::Types, "深度不是它的参数", &|q| recur(q, &|r| r.depth = 2));
+    refused("深度指到另一个参数", Layer::Types, "深度的范围却没有写、或者写得不对", &|q| recur(q, &|r| r.depth = 0));
+    // 另一个参数的范围也改成成样子的：这回是调用自己的那一处给的不是“它减一个数”。
+    refused("深度指到另一个参数，范围也跟着改", Layer::Types, "给的深度不是“自己的深度减一个正的数字”", &|q| {
+        recur(q, &|r| r.depth = 0);
+        needs(q, 0, Need::Within(0, 8));
+    });
+    for calls in [0, (1 << 20) + 1, u64::MAX] {
+        refused("最多走几遍不成样子", Layer::Types, "最多走几遍写得不对", &|q| recur(q, &|r| r.calls = calls));
+    }
+    refused("多许一遍，预算不跟着改", Layer::Bounds, "", &|q| recur(q, &|r| r.calls = 17));
+    // 多一遍、少一遍是另一个守规矩的程序：步数正好差一遍函数体。
+    admitted("多许一遍", 4 + 17 * 27, &|q| recur(q, &|r| r.calls = 17));
+    admitted("少许一遍", 4 + 15 * 27, &|q| recur(q, &|r| r.calls = 15));
+    admitted("最多的遍数", 4 + (1 << 20) * 27, &|q| recur(q, &|r| r.calls = 1 << 20));
+    // 走完了交出的值。
+    refused("交出的值不是写死的", Layer::Types, "不是写死的", &|q| recur(q, &|r| r.otherwise = var(n)));
+    refused("交出的值是算出来的", Layer::Types, "不是写死的", &|q| recur(q, &|r| r.otherwise = Expr { ty: Ty::Int, at: Default::default(), kind: ExprKind::Binary(wye_core::ir::BinOp::Add, Box::new(int(1)), Box::new(int(1))) }));
+    refused("交出的值类型不对", Layer::Types, "", &|q| recur(q, &|r| r.otherwise = Expr { ty: Ty::Bool, at: Default::default(), kind: ExprKind::Bool(true) }));
+    refused("交出的值写着的类型不对", Layer::Types, "", &|q| recur(q, &|r| r.otherwise.ty = Ty::Bool));
+    for out in [-1, 10, i64::MAX, i64::MIN] {
+        refused("交出的值不守保证", Layer::Bounds, "", &|q| recur(q, &|r| r.otherwise = int(out)));
+    }
+    // 在保证的范围里的另一个值，是另一个守规矩的程序。
+    admitted("交出另一个值", 4 + 16 * 27, &|q| recur(q, &|r| r.otherwise = int(9)));
+
+    // 深度的范围。
+    for need in [Need::Any, Need::Within(-1, 8), Need::Within(0, 65), Need::Within(0, i64::MAX), Need::Within(i64::MIN, 8), Need::Within(9, 8), Need::Max(8)] {
+        refused("深度的范围不成样子", Layer::Types, "", &|q| needs(q, 1, need));
+    }
+    refused("深度的范围窄了：外面给的 8 进不来", Layer::Bounds, "", &|q| needs(q, 1, Need::Within(0, 7)));
+    refused("深度的下限抬高了：调用自己的时候可能减到它下面", Layer::Bounds, "", &|q| needs(q, 1, Need::Within(1, 8)));
+    refused("深度的范围只有一个数", Layer::Bounds, "", &|q| needs(q, 1, Need::Within(8, 8)));
+    // 范围宽一点是另一个守规矩的程序：步数不变，执行的时候多几层。
+    for top in [9, 64] {
+        let mut q = p.clone();
+        needs(&mut q, 1, Need::Within(0, top));
+        let wider = check(q).unwrap();
+        assert_eq!((wider.steps(), i64::from(wider.deep())), (436, (top + 1) * 5 + 2), "{top}");
+    }
+    refused("契约整个拿掉", Layer::Types, "", &|q| q.funcs[0].contract = None);
+
+    // 调用自己的那一处：第二句 `let rest = count(n, depth - 1);`。
+    let call = |q: &mut Program, edit: &dyn Fn(&mut Vec<Expr>)| {
+        let Stmt::Let { init, .. } = &mut q.funcs[0].body.stmts[1] else { panic!() };
+        let ExprKind::Invoke(0, args) = &mut init.kind else { panic!() };
+        edit(args);
+    };
+    let minus = |a: Expr, b: Expr| Expr { ty: Ty::Int, at: Default::default(), kind: ExprKind::Binary(wye_core::ir::BinOp::Sub, Box::new(a), Box::new(b)) };
+    let plus = |a: Expr, b: Expr| Expr { ty: Ty::Int, at: Default::default(), kind: ExprKind::Binary(wye_core::ir::BinOp::Add, Box::new(a), Box::new(b)) };
+    for (what, given) in [
+        ("深度原样传下去", var(depth)),
+        ("深度加一", plus(var(depth), int(1))),
+        ("深度加负一", plus(var(depth), int(-1))),
+        ("深度减零", minus(var(depth), int(0))),
+        ("深度减负一", minus(var(depth), int(-1))),
+        ("深度减一个变量", minus(var(depth), var(n))),
+        ("拿别的参数减一", minus(var(n), int(1))),
+        ("一减深度", minus(int(1), var(depth))),
+        ("写死一个数", int(0)),
+        ("减两回", minus(minus(var(depth), int(1)), int(1))),
+    ] {
+        refused(what, Layer::Types, "给的深度不是“自己的深度减一个正的数字”", &|q| call(q, &|args| args[1] = given.clone()));
+    }
+    refused("深度减二：可能减到下限以下", Layer::Bounds, "", &|q| call(q, &|args| args[1] = minus(var(depth), int(2))));
+    refused("深度减得太多", Layer::Bounds, "", &|q| call(q, &|args| args[1] = minus(var(depth), int(i64::MAX))));
+    refused("别的参数不满足要求", Layer::Bounds, "", &|q| call(q, &|args| args[0] = plus(var(n), int(1))));
+    refused("少给一个参数", Layer::Types, "", &|q| call(q, &|args| _ = args.pop()));
+    refused("函数体里不再调用自己", Layer::Types, "函数体里却没有调用", &|q| {
+        let Stmt::Let { init, .. } = &mut q.funcs[0].body.stmts[1] else { panic!() };
+        *init = int(0);
+    });
+    // 先看深度够不够减的那一句。
+    refused("拿掉看深度的那一句", Layer::Bounds, "", &|q| _ = q.funcs[0].body.stmts.remove(0));
+    refused("看深度的那一句比的数小了", Layer::Bounds, "", &|q| {
+        let Stmt::Expr(e) = &mut q.funcs[0].body.stmts[0] else { panic!() };
+        let ExprKind::If(cond, ..) = &mut e.kind else { panic!() };
+        let ExprKind::Binary(_, _, zero) = &mut cond.kind else { panic!() };
+        **zero = int(-1);
+    });
+    // 调用自己交回来的数只知道保证的范围：拿掉把 9 拦住的那一句，交出去的就可能是 10。
+    refused("拿掉把结果拦住的那一句", Layer::Bounds, "", &|q| _ = q.funcs[0].body.stmts.remove(2));
+    refused("保证窄了", Layer::Bounds, "", &|q| q.funcs[0].contract.as_mut().unwrap().ensures.as_mut().unwrap().hi = 8);
+    // 不写保证是另一个守规矩的程序：交回来的数什么都可能，可是过了“不小于 9 就交出 9”那一句，加 1 溢不出去。
+    admitted("不写保证", 436, &|q| q.funcs[0].contract.as_mut().unwrap().ensures = None);
+    // 那一句也拿掉就不行了。
+    refused("不写保证，也不拦", Layer::Bounds, "", &|q| {
+        q.funcs[0].contract.as_mut().unwrap().ensures = None;
+        q.funcs[0].body.stmts.remove(2);
+    });
+    assert!(rest > depth);
+
+    // 从外面调用的那一处。
+    let entry = |q: &mut Program, edit: &dyn Fn(&mut Vec<Expr>)| {
+        let Some(tail) = &mut q.body.tail else { panic!() };
+        let ExprKind::Invoke(0, args) = &mut tail.kind else { panic!() };
+        edit(args);
+    };
+    refused("从外面给的深度大了", Layer::Bounds, "", &|q| entry(q, &|args| args[1] = int(9)));
+    refused("从外面给的深度是负的", Layer::Bounds, "", &|q| entry(q, &|args| args[1] = int(-1)));
+    // 给小一点的深度是另一个守规矩的程序，步数不变：账是照契约算的。
+    admitted("从外面给的深度小一点", 436, &|q| entry(q, &|args| args[1] = int(0)));
+    refused("步数少一步", Layer::Bounds, "", &|q| q.contract.steps.as_mut().unwrap().value = 435);
+
+    // 只有探针里能有：同一个函数放进检查里，类型那一层就拒。
+    let mut q = wye_bounds::check_source("fn count(n: Int, depth: Int) -> Int requires n >= 0 && n <= 100 && depth >= 0 && depth <= 8 ensures result >= 0 && result <= 9 { if depth <= 0 { return 0; } let rest = n; if rest >= 9 { return 9; } rest + 1 } check t() -> Finding budget steps 1000 total { if count(3, 8) > 0 { } Finding::pass() }", None).unwrap().0;
+    assert!(check(q.clone()).is_ok() && pack::encode(&q).is_some());
+    // 检查自己没有变量，函数的 n、depth 就是 $0、$1。
+    let Stmt::Let { init, .. } = &mut q.funcs[0].body.stmts[1] else { panic!() };
+    *init = Expr { ty: Ty::Int, at: Default::default(), kind: ExprKind::Invoke(0, vec![var(0), minus(var(1), int(1))]) };
+    q.funcs[0].recur = Some(wye_core::ir::Recur { depth: 1, calls: 16, otherwise: int(0) });
+    assert!(pack::encode(&q).is_none(), "调用自己的函数装不进程序包");
+    let refusal = check(q).expect_err("放进检查里");
+    assert!(refusal.layer == Layer::Types && refusal.msg.contains("调用自己的函数只能用在探针里"), "{refusal}");
+    // 公理没有函数体，谈不上调用自己。
+    let trusting = wye_bounds::check_source("axiom fn width(n: Int) -> Int requires n >= 0 && n <= 8 budget steps 5; probe t(line: Str max 8) -> Int budget steps 8 total { width(line.len()) }", None).unwrap().0;
+    let mut q = trusting.clone();
+    q.funcs[0].recur = Some(wye_core::ir::Recur { depth: 0, calls: 4, otherwise: int(0) });
+    let refusal = check(q).expect_err("公理写着会调用自己");
+    assert!(refusal.layer == Layer::Types && refusal.msg.contains("是公理，却写着它会调用自己"), "{refusal}");
+    // 不调用自己的函数写上这两样也不行。
+    let plain = wye_bounds::check_source("fn same(n: Int) -> Int requires n >= 0 && n <= 8 { n } probe t(line: Str max 8) -> Int budget steps 4 total { same(line.len()) }", None).unwrap().0;
+    let mut q = plain.clone();
+    q.funcs[0].recur = Some(wye_core::ir::Recur { depth: 0, calls: 4, otherwise: int(0) });
+    let refusal = check(q).expect_err("不调用自己却写着会");
+    assert!(refusal.layer == Layer::Types && refusal.msg.contains("函数体里却没有调用"), "{refusal}");
+
+    // 数组：同一时刻有几层在跑就有几份。一层 32 字节（变量 2 × 8，写出来的式子 2 × 8），9 层。
+    let text = "fn down(n: Int, depth: Int) -> Int requires n >= 0 && n <= 100 && depth >= 0 && depth <= 8 decreases depth calls 16 else 0 { if depth <= 0 { return n; } let pair = [n, depth]; if pair.len() > 2 { return 0; } down(n, depth - 1) } probe t(line: Str max 64) -> Int budget steps 1000, bytes 288 total { down(line.len(), 8) }";
+    let arrays = wye_bounds::check_source(text, None).unwrap().0;
+    assert_eq!(check(arrays.clone()).unwrap().bytes(), 9 * 32);
+    let mut q = arrays.clone();
+    q.contract.bytes.as_mut().unwrap().value = 287;
+    assert_eq!(check(q).expect_err("内存少一个字节").layer, Layer::Bounds);
+    // 深度的范围宽一层，内存就多一份。
+    let mut q = arrays.clone();
+    q.funcs[0].contract.as_mut().unwrap().needs[1] = Need::Within(0, 9);
+    assert_eq!(check(q.clone()).expect_err("多一层，内存不跟着改").layer, Layer::Bounds);
+    q.contract.bytes.as_mut().unwrap().value = 320;
+    assert_eq!(check(q).unwrap().bytes(), 10 * 32);
+
+    // 执行的时候套得太深：函数体里一层套一层的 if 十四个、深度 0 到 64。前端在类型那一层拒；
+    // 十三个的放行，再把深度的范围……它已经是最宽的了，所以换成往函数体里多套一层块。
+    let nested = |k: usize| format!("fn down(n: Int, depth: Int) -> Int requires n >= 0 && n <= 100 && depth >= 0 && depth <= 64 decreases depth calls 16 else 0 {{ if depth <= 0 {{ return n; }} {}return down(n, depth - 1);{} n }} probe t(line: Str max 64) -> Int budget steps 10000 total {{ down(line.len(), 64) }}", "if n > 0 { ".repeat(k), " }".repeat(k));
+    let deepest = wye_bounds::check_source(&nested(13), None).unwrap().0;
+    assert_eq!(check(deepest.clone()).unwrap().deep(), 65 * (2 * 13 + 5) + 2);
+    let mut q = deepest.clone();
+    // 调用自己的那一处外面包一层块，再包一层：函数体就多两层，乘上 65 层就过了上限。
+    fn innermost(e: &mut Expr) -> Option<&mut Expr> {
+        match &mut e.kind {
+            ExprKind::Return(inner) if matches!(inner.kind, ExprKind::Invoke(..)) => Some(&mut **inner),
+            ExprKind::If(_, then, _) => then.stmts.iter_mut().filter_map(|s| if let Stmt::Expr(e) = s { Some(e) } else { None }).chain(then.tail.as_deref_mut()).find_map(innermost),
+            _ => None,
+        }
+    }
+    let Stmt::Expr(outer) = &mut q.funcs[0].body.stmts[1] else { panic!() };
+    let call = innermost(outer).unwrap();
+    for _ in 0..2 {
+        let inner = std::mem::replace(call, int(0));
+        *call = Expr { ty: Ty::Int, at: Default::default(), kind: ExprKind::Block(Block { stmts: Vec::new(), tail: Some(Box::new(inner)), ty: Ty::Int }) };
+    }
+    let refusal = check(q).expect_err("执行起来套得太深");
+    assert!(refusal.layer == Layer::Types && refusal.msg.contains("执行起来套得太深"), "{refusal}");
+}

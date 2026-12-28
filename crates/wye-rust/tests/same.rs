@@ -27,6 +27,8 @@ fn admit_typed(text: &str, typed: Result<wye_core::ir::Program, wye_syntax::Diag
     let mut program = match typed {
         Ok(p) => p,
         Err(d) if d.msg.contains("永远走不到") => return None,
+        // 随机写的函数调用自己，执行起来的层数会超过上限：类型那一层就拒了。
+        Err(d) if d.msg.contains("执行起来套得太深") && text.contains(" decreases ") => return None,
         Err(d) => panic!("{}\n{text}", d.msg),
     };
     let at = Default::default();
@@ -213,13 +215,13 @@ fn main() {
 #[test]
 fn the_rust_and_the_interpreter_agree() {
     // 几万次调用都在这一条线程上做，不用每次开一条。
-    chitin::stack::on_own_stack(compare).unwrap();
+    chitin::stack::with_stack(chitin_run::MOST_STACK, compare).unwrap();
 }
 
 fn compare() {
     let count: u64 = std::env::var("WYE_RANDOM").ok().and_then(|n| n.parse().ok()).unwrap_or(120);
     let first: u64 = std::env::var("WYE_SEED").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
-    let mut probes: Vec<(String, Admitted)> = WRITTEN.iter().chain(TRUSTING).chain(gen::BUFFERS).map(|t| (t.to_string(), admit(t).unwrap_or_else(|| panic!("手写的要能过：{t}")))).collect();
+    let mut probes: Vec<(String, Admitted)> = WRITTEN.iter().chain(TRUSTING).chain(gen::BUFFERS).chain(gen::RECURSIVE).map(|t| (t.to_string(), admit(t).unwrap_or_else(|| panic!("手写的要能过：{t}")))).collect();
     let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/probes");
     for e in std::fs::read_dir(examples).unwrap() {
         let text = std::fs::read_to_string(e.unwrap().path()).unwrap();
@@ -284,7 +286,7 @@ fn compare() {
     let (mut input, mut want) = (String::new(), Vec::new());
     let mut lied = 0;
     for (i, (source, a)) in probes.iter().enumerate() {
-        for _ in 0..if i < WRITTEN.len() + TRUSTING.len() + gen::BUFFERS.len() + 1 { 400 } else { 40 } {
+        for _ in 0..if i < WRITTEN.len() + TRUSTING.len() + gen::BUFFERS.len() + gen::RECURSIVE.len() + 1 { 400 } else { 40 } {
             let texts: Vec<String> = a.program().params.iter().map(|max| text(&mut rng, *max as usize)).collect();
             let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
             let (outcome, steps) = call_with_on_this_stack(a, &refs, &gen::outside);
@@ -323,11 +325,13 @@ fn compare() {
     }
     let trusting = probes.iter().filter(|(_, a)| a.program().axioms().next().is_some()).count();
     let buffered = probes.iter().filter(|(_, a)| a.program().uses_buffers()).count();
-    println!("探针 {} 个（另有 {refused} 个被拒），其中 {trusting} 个用了公理、{buffered} 个用了缓冲区；比了 {} 次，公理不守保证被看出来 {lied} 次", probes.len(), want.len());
+    let recursive = probes.iter().filter(|(_, a)| a.program().uses_recursion()).count();
+    println!("探针 {} 个（另有 {refused} 个被拒），其中 {trusting} 个用了公理、{buffered} 个用了缓冲区、{recursive} 个有函数调用自己；比了 {} 次，公理不守保证被看出来 {lied} 次", probes.len(), want.len());
     assert!(lied > 0 && kinds["Broken"] >= lied, "{kinds:?}");
     assert!(kinds["TooLong"] > 0 && kinds["None"] > 0 && kinds["Some"] > 0, "{kinds:?}");
     assert!(probes.len() as u64 > count / 3, "造出来的大多没过：{}", probes.len());
     assert!(buffered as u64 > count / 10, "用了缓冲区的太少：{buffered}");
+    assert!(recursive as u64 > count / 40, "有函数调用自己的太少：{recursive}");
 }
 
 #[test]

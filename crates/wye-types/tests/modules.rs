@@ -104,6 +104,16 @@ fn the_modules_used_by_the_bad_cases_are_what_they_claim() {
     let probe = "use buffered::{count_words};\nprobe t(line: Str max 64) -> Int budget steps 100, bytes 128 total { count_words(line) }";
     let program = check_sources(&mut Sources::new("main.wye", probe), &find).unwrap();
     assert!(program.uses_buffers() && names(&program) == ["buffered::count_words"]);
+    // 会调用自己的函数也一样：模块单独查过得了，探针引入得了。接进来以后和写在探针的文件里是同一个程序。
+    assert_eq!(alone("climb").unwrap(), ["climb::climb"]);
+    let probe = "probe t(line: Str max 64) -> Int budget steps 1000 total { climb(line.len(), 8) }";
+    let program = check_sources(&mut Sources::new("main.wye", format!("use climb::{{climb}};\n{probe}")), &find).unwrap();
+    assert!(program.uses_recursion() && names(&program) == ["climb::climb"]);
+    let module = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mods/lib/climb.wye")).unwrap();
+    let mut inline = check_source(&format!("{module}{probe}")).unwrap();
+    assert_eq!(names(&inline), ["climb"]);
+    inline.funcs[0].name = "climb::climb".into();
+    assert_eq!(wye_core::print::program(&inline).compact(), wye_core::print::program(&program).compact());
 }
 
 #[test]
@@ -221,7 +231,7 @@ fn a_module_on_its_own() {
     assert_eq!(alone("fn a() -> Int { b() } fn b() -> Int { 2 }", &[]).unwrap(), ["m::b", "m::a"]);
     // 它引入的模块里，用到的带上。second 是 first(rest(…))：先算的是里面的 rest。
     assert_eq!(alone("use text::{second}; fn a(s: Str) -> Str { second(s) }", &[("text", TEXT)]).unwrap(), ["text::rest", "text::first", "text::second", "m::a"]);
-    assert_eq!(alone("fn a() -> Int { a() }", &[]).unwrap_err(), "函数 `m::a` 调用了自己");
+    assert_eq!(alone("fn a() -> Int { a() }", &[]).unwrap_err(), "函数 `m::a` 调用了自己，却没有写明最深几层、最多几次");
     assert_eq!(alone("use text::{second}; fn a() -> Int { 1 }", &[("text", TEXT)]).unwrap_err(), "引入了 `second`，却没有用到");
     assert_eq!(alone("use gone::{x}; fn a() -> Int { x() }", &[]).unwrap_err(), "找不到模块 `gone`");
     // 它引入的模块又引入了它：读进来的那一份不算，就是眼前这一个。

@@ -62,9 +62,11 @@ struct Vm<'p, 's> {
     procs: Option<Rc<[Proc]>>,
     /// 各个函数的变量从哪个编号开始。
     starts: Vec<LocalId>,
-    /// 现在在第几个函数里（程序体算排在所有函数后面的那一个）。只能调用排在前面的：
+    /// 现在在第几个函数里（程序体算排在所有函数后面的那一个）。只能调用排在前面的，或者——写明了的函数——调用自己：
     /// 几丁核对过，这里再看一眼，所以就算几丁有错，也不会一层层调用到栈用光。
     unit: usize,
+    /// 调用自己的函数（S25）：从外面调用的这一次，它的函数体还能再跑几遍。从外面每调用一次重新给足。
+    left: Vec<u64>,
     /// 这一次执行里做了的改动，按先后。修复没有给出“改了”就照着它倒着改回去。
     journal: Vec<Change>,
     /// 契约里的第几个动作已经做过了。每个最多做一次：几丁核对过，这里再看一眼。
@@ -166,6 +168,7 @@ impl<'p, 's> Vm<'p, 's> {
             procs: None,
             starts: program.starts().unwrap_or_default(),
             unit: program.funcs.len(),
+            left: vec![0; program.funcs.len()],
             journal: Vec::new(),
             acted: vec![false; c.acts().count()],
             axioms: None,
@@ -561,19 +564,61 @@ impl<'p> Vm<'p, '_> {
                 let vals = self.all(args)?;
                 let program = self.program;
                 let (Some(f), Some(start)) = (program.funcs.get(k), self.starts.get(k).copied()) else { return broken("没有这个函数") };
-                if k >= self.unit || vals.len() != f.params as usize {
+                // 调用自己：只有写明了最深几层、最多几次的函数可以。
+                let again = k == self.unit && f.recur.is_some();
+                if (k >= self.unit && !again) || vals.len() != f.params as usize {
                     return broken("这个函数不能这样调用");
                 }
                 if let Some(outside) = f.outside {
                     return self.outside(f, outside, &vals);
                 }
-                // 没有递归，一个函数同一时刻只在跑一次：参数直接放进它自己的那几个变量里。
+                let mut saved = None;
+                if let Some(recur) = &f.recur {
+                    // 深度。几丁核对过，这里再看一眼：从外面进来的在写明的范围里；调用自己的比这一层的小、不比下限小。
+                    // 这样同一时刻在跑的层数到不了写明的那个数以上，栈就是照它留的。
+                    let (Some((lo, hi)), Some(Value::Int(depth))) = (f.depths(), vals.get(recur.depth as usize)) else { return broken("调用自己的函数没有深度") };
+                    let below = if again {
+                        match self.locals.get(start as usize + recur.depth as usize) {
+                            Some(Some(Value::Int(now))) => *now,
+                            _ => return broken("调用自己的函数没有深度"),
+                        }
+                    } else {
+                        hi.saturating_add(1)
+                    };
+                    if *depth < lo || *depth >= below {
+                        return broken("调用自己的函数，深度不在说好的范围里");
+                    }
+                    // 次数。从外面进来的给足；每跑一遍函数体减一；用完了函数体不跑，交出写明的那个值。
+                    let Some(left) = self.left.get_mut(k) else { return broken("没有这个函数") };
+                    if !again {
+                        *left = recur.calls;
+                    }
+                    if *left == 0 {
+                        return self.expr(&recur.otherwise);
+                    }
+                    *left -= 1;
+                    // 这一层的变量先收起来，里面那一层跑完再放回去：同一个函数的各层用的是同一组编号。
+                    if again {
+                        let own = start as usize..start as usize + f.locals as usize;
+                        let (Some(locals), Some(buffers)) = (self.locals.get_mut(own.clone()), self.buffers.get_mut(own.clone())) else { return broken("没有这个变量") };
+                        saved = Some((own.start, locals.iter_mut().map(std::mem::take).collect::<Vec<_>>(), buffers.iter_mut().map(std::mem::take).collect::<Vec<_>>()));
+                    }
+                }
+                // 参数直接放进它自己的那几个变量里。
                 for (id, v) in (start..).zip(vals) {
                     self.set(id, v)?;
                 }
                 let outer = std::mem::replace(&mut self.unit, k);
                 let out = self.block(&f.body);
                 self.unit = outer;
+                if let Some((at, locals, buffers)) = saved {
+                    for (slot, v) in self.locals.iter_mut().skip(at).zip(locals) {
+                        *slot = v;
+                    }
+                    for (slot, v) in self.buffers.iter_mut().skip(at).zip(buffers) {
+                        *slot = v;
+                    }
+                }
                 match out {
                     Ok(v) | Err(Exit::Return(v)) => v,
                     Err(Exit::Stop(s)) => return Err(Exit::Stop(s)),

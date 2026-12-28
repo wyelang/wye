@@ -92,16 +92,35 @@ pub fn held(ty: &Ty) -> u64 {
 /// 程序里的数组一共最多占多少字节：每个变量一份，每个表达式一份（读变量的那种不算——它手里的就是变量里放着的那一份）。
 ///
 /// 为什么这就够了：任何时刻还活着的数组，要么放在某个变量里，要么是某个表达式刚算出来、还没交给上一层的值。
-/// 没有递归，同一个变量、同一个表达式同一时刻只有一个值；放数组的变量不可变的，读出来的值活不过变量自己；
+/// 不调用自己的函数同一时刻只在跑一次，同一个变量、同一个表达式同一时刻只有一个值；放数组的变量不可变的，读出来的值活不过变量自己；
 /// 可变的（缓冲区）不能整个读出来，只能一个一个取，地方就是变量自己的那一份：上限乘一个成员的宽度。
+///
+/// 调用自己的函数同一时刻最多有 [`crate::ir::Function::levels`] 层在跑，每层各有一份：它自己的变量、
+/// 它函数体里的表达式，都乘上这个层数。（它调用的别的函数不乘：那些函数跑完才回来，同一时刻还是只有一份。）
 pub fn array_bytes(p: &Program) -> u64 {
-    let mut total = p.locals.iter().map(|l| held(&l.ty)).fold(0, u64::saturating_add);
-    crate::walk::exprs(p, &mut |e| {
-        // 缓冲区开头的那个空数组里什么都没有：地方算在放它的变量名下。
-        if !matches!(&e.kind, ExprKind::Local(_)) && !matches!(&e.kind, ExprKind::Array(items) if items.is_empty()) {
-            total = total.saturating_add(held(&e.ty));
+    let mut total = 0u64;
+    // 每个变量同一时刻最多有几份：程序体的是 1，函数的看它会不会调用自己。
+    let mut copies = vec![1u64; p.locals.len()];
+    if let Some(starts) = p.starts() {
+        for (f, start) in p.funcs.iter().zip(starts) {
+            let levels = f.levels().unwrap_or(1);
+            copies.iter_mut().skip(start as usize).take(f.locals as usize).for_each(|n| *n = levels);
         }
-    });
+    }
+    for (l, n) in p.locals.iter().zip(copies) {
+        total = total.saturating_add(held(&l.ty).saturating_mul(n));
+    }
+    let mut of = |body: &crate::ir::Block, levels: u64| {
+        crate::walk::exprs_in(body, &mut |e| {
+            // 缓冲区开头的那个空数组里什么都没有：地方算在放它的变量名下。
+            if !matches!(&e.kind, ExprKind::Local(_)) && !matches!(&e.kind, ExprKind::Array(items) if items.is_empty()) {
+                total = total.saturating_add(held(&e.ty).saturating_mul(levels));
+            }
+        });
+    };
+    // 次数用完以后交出的值是函数的返回类型，里面不会有数组。
+    p.funcs.iter().for_each(|f| of(&f.body, f.levels().unwrap_or(1)));
+    of(&p.body, 1);
     total
 }
 

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use wye_core::cost::MAX_PARAMS;
 use wye_core::expand;
 use wye_core::ir::{self, At, LocalId};
-use wye_core::rules::{self, MAX_ARRAY, MAX_AXIOMS, MAX_AXIOM_STEPS, MAX_BUFFER, MAX_FUNCS, MAX_RELS};
+use wye_core::rules::{self, MAX_ARRAY, MAX_AXIOMS, MAX_AXIOM_STEPS, MAX_BUFFER, MAX_FUNCS, MAX_RECUR_DEPTH, MAX_RELS};
 use wye_core::stdlib::{self, Field, Func, Variant};
 use wye_core::ty::{DefError, Ty, TypeDef, VariantDef, MAX_FIELDS, MAX_TUPLE, MAX_TYPES, MAX_TY_DEPTH, MAX_TY_NODES, MAX_VARIANTS};
 use wye_core::walk;
@@ -64,6 +64,61 @@ const BUFFER_USES: &str = "缓冲区能做的只有四样：xs.push(值);（往�
 /// 缓冲区写在了检查或者修复里。
 fn probes_only(span: Span) -> Diag {
     Diag::new(span, "缓冲区只能用在探针里").hint("检查和修复是装进程序包、交给别的机器去跑的，缓冲区还装不进程序包。要存一组值，用数组：….collect(max: N)，最多 256 个，造出来就不变")
+}
+
+/// 调用自己的函数怎么写。
+const RECUR_SHAPE: &str = "会调用自己的函数要在函数头上写明两样：decreases depth（depth 是一个 Int 参数，requires 里写着它的范围，每一处调用自己都给它 depth - 1）和 calls 4096 else None（从外面调用一次，函数体最多走 4096 遍；走完了再调用，交出的就是 else 后面那个写死的值）";
+
+/// 调用自己的函数写在了检查或者修复里。
+fn recursion_probes_only(span: Span) -> Diag {
+    Diag::new(span, "调用自己的函数只能用在探针里").hint("检查和修复是装进程序包、交给别的机器去跑的，调用自己的函数还装不进程序包。改成 for 循环，圈数写明上界")
+}
+
+/// `calls N else 值` 里的值只能是写死的：数字、布尔、文字，和拿它们拼成的变体、元组、struct 的值。
+fn fixed(e: &ast::Expr) -> R<()> {
+    let ok = match &e.kind {
+        ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Bool(_) => true,
+        ExprKind::Unary { op: UnOp::Neg, expr } => matches!(expr.kind, ExprKind::Int(_)),
+        ExprKind::Path(segs) => segs.last().is_some_and(|s| upper(&s.name)),
+        ExprKind::Call { callee, args } if callee.last().is_some_and(|s| upper(&s.name)) => return args.iter().try_for_each(|a| fixed(&a.value)),
+        ExprKind::Tuple(items) => return items.iter().try_for_each(fixed),
+        ExprKind::Record { fields, .. } => return fields.iter().try_for_each(|f| fixed(&f.value)),
+        _ => false,
+    };
+    if ok {
+        return Ok(());
+    }
+    Err(Diag::new(e.span, "calls … else 后面只能是一个写死的值").hint("次数用完的时候函数体没有在跑，参数和变量都不在手上，所以这里不能有名字、运算和调用。能写的是数字、true / false、引号里的文字，和拿它们拼成的 None、Some(0)、Err(ParseError::TooLong)、(0, 0)、Token { kind: 0 } 这样的值"))
+}
+
+/// 函数头上的 `decreases 参数`、`calls N else 值`：深度是第几个参数，最多走几遍。没有写就是 `None`。
+///
+/// 深度那个参数得是 `Int`，`requires` 里写着它的范围，从不小于 0 的数到不超过 [`MAX_RECUR_DEPTH`] 的数：
+/// 同一时刻最多有几层在跑，就是这个范围里有几个数。
+fn recursion(f: &ast::FnDef, params: &[(String, Ty)], contract: Option<&ir::FnContract>) -> R<Option<(u32, u64)>> {
+    let (Some(name), Some(calls)) = (&f.decreases, &f.calls) else { return Ok(None) };
+    if let Some(g) = f.generics.first() {
+        return Err(Diag::new(g.name.span, "泛型函数不能调用自己").hint("去掉类型参数，把要用的那一种类型直接写出来。泛型函数是照着用到的类型各出一份的，它调用自己的时候要是换了一种类型，就一份一份出不完"));
+    }
+    let Some(i) = params.iter().position(|(n, _)| *n == name.name) else {
+        return Err(Diag::new(name.span, format!("decreases 后面的 `{}` 不是这个函数的参数", name.name)).hint(RECUR_SHAPE));
+    };
+    if params[i].1 != Ty::Int {
+        return Err(Diag::new(name.span, format!("decreases 后面要是一个 Int 参数，`{}` 是 {}", name.name, params[i].1)).hint(RECUR_SHAPE));
+    }
+    match contract.and_then(|c| c.needs.get(i)) {
+        Some(ir::Need::Within(lo, hi)) if *lo >= 0 && *hi <= MAX_RECUR_DEPTH => Ok(Some((i as u32, calls.value))),
+        // 只写了一头的：另一头是 Int 能装下的最大、最小的数，印出来没有人看得懂。
+        Some(ir::Need::Within(lo, hi)) if *lo == i64::MIN || *hi == i64::MAX => {
+            let missing = if *hi == i64::MAX { "最大多少" } else { "最小多少" };
+            Err(Diag::new(name.span, format!("深度 `{}` 的范围只写了一头，没有写{missing}", name.name)).hint(format!("在 requires 里把两头都写明：requires {0} >= 0 && {0} <= {MAX_RECUR_DEPTH}。最多套几层就是从这个范围来的", name.name)))
+        }
+        Some(ir::Need::Within(lo, hi)) => Err(Diag::new(name.span, format!("深度 `{}` 的范围要在 0 到 {MAX_RECUR_DEPTH} 之间，requires 里写的是 {lo} 到 {hi}", name.name)).hint(format!(
+            "同一时刻最多有几层在跑，就是这个范围里有几个数；执行的一方是照它留栈的，所以不能大。写成 requires {0} >= 0 && {0} <= {MAX_RECUR_DEPTH}",
+            name.name
+        ))),
+        _ => Err(Diag::new(name.span, format!("深度 `{}` 的范围没有写", name.name)).hint(format!("在 requires 里写明它最小多少、最大多少：requires {0} >= 0 && {0} <= {MAX_RECUR_DEPTH}。最多套几层就是从这个范围来的", name.name))),
+    }
 }
 
 /// 泛型函数照着用到的类型各出一份。所有泛型函数加起来最多出这么多份。
@@ -231,7 +286,9 @@ fn program(file: &ast::File, modules: &[ast::Module], available: bool) -> R<ir::
 /// 程序自己定义的函数都要被调用到。泛型函数照着某几种类型出的那一份被调用了，就算它被调用了。
 fn all_called(units: &[Option<Unit>], calls: &[(usize, Span)], sigs: &[Sig], own: usize) -> R<()> {
     let mut called = vec![false; sigs.len()];
-    for (k, _) in units.iter().flatten().flat_map(|u| &u.calls).chain(calls) {
+    // 自己调用自己不算：只有它自己调用的函数，等于没有人调用。
+    let inside = units.iter().enumerate().flat_map(|(owner, u)| u.iter().flat_map(move |u| u.calls.iter().filter(move |(k, _)| *k != owner)));
+    for (k, _) in inside.chain(calls) {
         called[*k] = true;
         if let Some((def, _)) = &sigs[*k].of {
             called[*def] = true;
@@ -281,7 +338,7 @@ fn instances(cx: &mut Cx, units: &mut Vec<Option<Unit>>) -> R<()> {
 /// 第 0 个文件是要查的那个（程序，或者单独查的模块），它的函数排在总表的最前面。
 /// 给出的 `Cx` 里，看得见的是第 0 个文件的那些。
 fn prepare<'a>(files: &[Source<'a>], check: Option<&ast::Check>, available: bool) -> R<(Cx<'a>, Vec<usize>)> {
-    let mut cx = Cx { locals: Vec::new(), vars: Vec::new(), scopes: Vec::new(), loops: 0, fuel: exhaust::FUEL, ret: Ty::Finding, fix: check.is_some_and(|c| c.fix), probe: check.is_none_or(|c| c.probe), buffer: None, sigs: Vec::new(), defs: Vec::new(), bound: Vec::new(), open: false, comparable: Vec::new(), compared: Vec::new(), calls: Vec::new(), params: 0, files: Vec::new(), file: 0, modules: files.iter().filter_map(|f| f.module.map(str::to_string)).collect(), tdecls: Vec::new(), tdefs: Vec::new(), tnames: Vec::new(), tfiles: Vec::new(), owners: files.iter().map(|f| f.module.map(str::to_string)).collect() };
+    let mut cx = Cx { locals: Vec::new(), vars: Vec::new(), scopes: Vec::new(), loops: 0, fuel: exhaust::FUEL, ret: Ty::Finding, fix: check.is_some_and(|c| c.fix), probe: check.is_none_or(|c| c.probe), buffer: None, sigs: Vec::new(), defs: Vec::new(), bound: Vec::new(), open: false, comparable: Vec::new(), compared: Vec::new(), calls: Vec::new(), params: 0, me: None, recursed: false, files: Vec::new(), file: 0, modules: files.iter().filter_map(|f| f.module.map(str::to_string)).collect(), tdecls: Vec::new(), tdefs: Vec::new(), tnames: Vec::new(), tfiles: Vec::new(), owners: files.iter().map(|f| f.module.map(str::to_string)).collect() };
     // 每句 use 指的是哪个文件。
     let targets: Vec<Vec<usize>> = (0..files.len()).map(|i| targets(files, i, available)).collect::<R<_>>()?;
     // 类型在前：函数的参数、返回值里要用到它们。
@@ -691,7 +748,8 @@ fn signature(cx: &Cx, module: Option<&str>, f: &ast::FnDef, open: Option<&Sig>) 
             }
         }
         let contract = fn_contract(f, &params, &ret, needs, open)?;
-        Ok(Sig { name: name.clone(), module: module.map(str::to_string), span: f.name.span, params, ret, contract, generics, eq, of: None, asked: None, axiom: f.axiom.map(|a| ir::Outside { steps: a.steps, max: f.ret_max.map(|m| m.value) }) })
+        let recur = recursion(f, &params, contract.as_ref())?;
+        Ok(Sig { name: name.clone(), module: module.map(str::to_string), span: f.name.span, params, ret, contract, generics, eq, of: None, asked: None, axiom: f.axiom.map(|a| ir::Outside { steps: a.steps, max: f.ret_max.map(|m| m.value) }), recur })
     }
 }
 
@@ -1025,10 +1083,16 @@ fn link(mut program: ir::Program, units: Vec<Unit>, calls: Vec<(usize, Span)>, s
         if let Some(span) = unit.buffer.filter(|_| !buffers) {
             return Err(probes_only(span));
         }
+        // 调用自己的函数也只有探针里能有（`buffers` 说的就是“这是探针，或者单独查的模块”）。
+        if sig.recur.is_some() && !buffers {
+            return Err(recursion_probes_only(sig.span));
+        }
         let mut body = unit.body;
         renumber_block(&mut body, program.locals.len() as LocalId, &index);
         let outside = sig.axiom;
-        program.funcs.push(ir::Function { name: sig.listed(names), at: at(sig.span), locals: unit.locals.len() as u32, params: sig.params.len() as u32, ret: sig.ret.clone(), contract: sig.contract.clone(), outside, body });
+        // 次数用完以后交出的值是写死的：里面没有变量，也没有调用，编号不用改。
+        let recur = sig.recur.zip(unit.otherwise).map(|((depth, calls), otherwise)| ir::Recur { depth, calls, otherwise });
+        program.funcs.push(ir::Function { name: sig.listed(names), at: at(sig.span), locals: unit.locals.len() as u32, params: sig.params.len() as u32, ret: sig.ret.clone(), contract: sig.contract.clone(), outside, recur, body });
         program.locals.extend(unit.locals);
     }
     retype(&mut program, names)?;
@@ -1074,6 +1138,9 @@ fn retype(program: &mut ir::Program, names: &[String]) -> R<()> {
     for f in &mut program.funcs {
         f.ret = to(&f.ret);
         retype_block(&mut f.body, &to);
+        if let Some(recur) = &mut f.recur {
+            retype_expr(&mut recur.otherwise, &to);
+        }
     }
     retype_block(&mut program.body, &to);
     program.types = fresh;
@@ -1205,6 +1272,7 @@ enum State {
 }
 
 /// 先排它调用的，再排它自己。走回到一个还没排完的函数，就是递归。
+/// 写明了最深几层、最多几次的函数（`Sig::recur`）调用自己不算：它照旧排在它调用的别的函数后面。
 /// 最多走到读进来的函数个数那么深：十七个文件、每个 [`MAX_FUNCS`] 个，每层只占几十个字节。
 fn visit(k: usize, edges: &[Vec<(usize, Span)>], sigs: &[Sig], state: &mut [State], order: &mut Vec<usize>) -> R<()> {
     if state[k] != State::New {
@@ -1212,9 +1280,15 @@ fn visit(k: usize, edges: &[Vec<(usize, Span)>], sigs: &[Sig], state: &mut [Stat
     }
     state[k] = State::Open;
     for (callee, span) in &edges[k] {
+        if *callee == k && sigs[k].recur.is_some() {
+            continue;
+        }
         if state[*callee] == State::Open {
-            let msg = if *callee == k { format!("函数 `{}` 调用了自己", sigs[k].title()) } else { format!("函数 `{}` 绕了一圈又调用了自己（经过 `{}`）", sigs[*callee].title(), sigs[k].title()) };
-            return Err(Diag::new(*span, msg).hint("Wye 没有递归：要递归几层事先说不出来，就算不出它一定会停、最多花多少步。改成 for 循环，圈数写明上界"));
+            if *callee == k {
+                return Err(Diag::new(*span, format!("函数 `{}` 调用了自己，却没有写明最深几层、最多几次", sigs[k].title())).hint(format!("{RECUR_SHAPE}。不写这两样，就算不出它一定会停、最多花多少步。只有探针里能这样写；检查和修复里改成 for 循环，圈数写明上界")));
+            }
+            let msg = format!("函数 `{}` 绕了一圈又调用了自己（经过 `{}`）", sigs[*callee].title(), sigs[k].title());
+            return Err(Diag::new(*span, msg).hint("Wye 里的递归只有一种：一个函数自己调用自己，写明最深几层、最多几次。几个函数绕着圈互相调用不行：把它们合成一个函数（多一个参数说现在做的是哪一件事），或者改成 for 循环"));
         }
         visit(*callee, edges, sigs, state, order)?;
     }
@@ -1416,6 +1490,10 @@ struct Cx<'a> {
     calls: Vec<(usize, Span)>,
     /// 现在查的是函数的话，它有几个参数（最前面的几个变量）。
     params: usize,
+    /// 现在查的是函数的话，它是总表里的第几个：认“调用自己”用的。
+    me: Option<usize>,
+    /// 现在查的这个函数里有没有调用自己的地方。
+    recursed: bool,
     /// 写出来的每个类型（各个文件的排在一起）：它的语法树，和它是第几个文件里的。
     tdecls: Vec<(&'a ast::TypeDef, usize)>,
     /// 和上面一一对应：查完的定义。定义里的编号是查的先后（被提到的在前），接成程序的时候再换（`retype`）。
@@ -1460,6 +1538,8 @@ struct Sig {
     asked: Option<Span>,
     /// 这是一条公理：调用一次记多少步，交出来的文字最长多少。
     axiom: Option<ir::Outside>,
+    /// 它会调用自己：深度是第几个参数，从外面调用一次函数体最多走几遍。
+    recur: Option<(u32, u64)>,
 }
 
 impl Sig {
@@ -1512,6 +1592,8 @@ struct Unit {
     calls: Vec<(usize, Span)>,
     /// 它里面头一个缓冲区是在哪里声明的。没有就是 `None`。
     buffer: Option<Span>,
+    /// 调用自己的函数：次数用完以后交出的值。
+    otherwise: Option<ir::Expr>,
 }
 
 fn at(span: Span) -> At {
@@ -1710,8 +1792,10 @@ impl<'a> Cx<'a> {
         // 公理没有函数体可查：它的变量就是那几个参数。
         if sig.axiom.is_some() {
             let locals = params.into_iter().map(|(name, ty)| ir::Local { name, ty, mutable: false }).collect();
-            return Ok(Unit { locals, body: ir::Block { stmts: Vec::new(), tail: None, ty: Ty::Unit }, calls: Vec::new(), buffer: None });
+            return Ok(Unit { locals, body: ir::Block { stmts: Vec::new(), tail: None, ty: Ty::Unit }, calls: Vec::new(), buffer: None, otherwise: None });
         }
+        let recur = sig.recur;
+        (self.me, self.recursed) = (Some(k), false);
         self.bound = match &sig.of {
             Some((def, types)) => self.sigs[*def].generics.iter().copied().zip(types.iter().cloned()).collect(),
             None => sig.generics.iter().map(|c| (*c, Ty::Param(*c))).collect(),
@@ -1742,7 +1826,30 @@ impl<'a> Cx<'a> {
         self.bound.clear();
         self.open = false;
         self.comparable.clear();
-        Ok(Unit { locals, body, calls: std::mem::take(&mut self.calls), buffer: self.buffer.take() })
+        self.me = None;
+        // 写了 decreases 和 calls 就要真的调用自己：不然这两样什么都没有管住，读的人还以为它会递归。
+        let otherwise = match (recur, &f.decreases, &f.calls) {
+            (Some(_), Some(name), Some(_)) if !self.recursed => {
+                return Err(Diag::new(name.span, format!("函数 `{}` 写了 decreases 和 calls，函数里却没有调用自己", f.name.name)).hint("不调用自己的函数不用写这两样：去掉 decreases 和 calls"));
+            }
+            (Some(_), _, Some(calls)) => Some(self.otherwise(calls, &ret)?),
+            _ => None,
+        };
+        Ok(Unit { locals, body, calls: std::mem::take(&mut self.calls), buffer: self.buffer.take(), otherwise })
+    }
+
+    /// `calls N else 值` 里的那个值：写死的，类型就是函数的返回类型。查它的时候手上没有任何变量。
+    fn otherwise(&mut self, calls: &ast::Calls, ret: &Ty) -> R<ir::Expr> {
+        fixed(&calls.otherwise)?;
+        self.scopes.push(Vec::new());
+        let value = self.value(&calls.otherwise, Some(ret));
+        self.scopes.clear();
+        let value = value?;
+        same(&value.ty, ret, value_span(&calls.otherwise), "calls … else 后面的值")?;
+        if !ir::constant(&value) {
+            return Err(Diag::new(calls.otherwise.span, "calls … else 后面只能是一个写死的值").hint("能写的是数字、true / false、引号里的文字，和拿它们拼成的 None、Some(0)、Err(ParseError::TooLong)、(0, 0) 这样的值"));
+        }
+        Ok(value)
     }
 
     /// 泛型函数照着这几种类型出的那一份是总表里的第几个。还没有就添上：先只有签名，函数体等 `instances` 来查。
@@ -2006,6 +2113,18 @@ impl<'a> Cx<'a> {
             out.push(value);
         }
         if letters.is_empty() {
+            // 调用自己：深度那个位置上给的，得是“自己的那个参数减一个正的数字”。这样写，一眼就看得出它每一层都在变小；
+            // 它会不会小过头（小于 requires 里写的下限），是预算那一层照平常核对 requires 的办法看的。
+            if let (true, Some((depth, _))) = (self.me == Some(k), self.sigs[k].recur) {
+                let lower = matches!(&out[depth as usize].kind, ir::ExprKind::Binary(ir::BinOp::Sub, a, b) if a.kind == ir::ExprKind::Local(depth) && matches!(b.kind, ir::ExprKind::Int(n) if n >= 1));
+                if !lower {
+                    let param = &params[depth as usize].0;
+                    return Err(Diag::new(value_span(&args[depth as usize].value), format!("调用自己的时候，深度 `{param}` 这个位置要写成 `{param} - 1` 这样")).hint(format!(
+                        "decreases {param} 说的是每调用一层 {param} 都变小。这里只认一种写法：参数 {param} 自己，减去一个不小于 1 的数字（{param} - 1、{param} - 2）。先算好放进变量里再传、写成别的式子都不行；调用之前要先看它还够不够减：if {param} <= 0 {{ return …; }}"
+                    )));
+                }
+                self.recursed = true;
+            }
             self.calls.push((k, name));
             return Ok((ret, ir::ExprKind::Invoke(k as u32, out)));
         }

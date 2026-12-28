@@ -49,6 +49,8 @@ pub struct Bounds {
     budget_steps: u64,
     budget_bytes: Option<u64>,
     indexed: bool,
+    /// 有没有调用自己的函数。
+    recursive: bool,
 }
 
 impl Bounds {
@@ -89,7 +91,9 @@ impl Bounds {
             (bytes, budget) if files == 0 => format!("  内存：不读文件，数组最多占 {}，预算 {}\n", size(bytes), size(budget.unwrap_or(bytes))),
             (bytes, budget) => format!("  内存：最多读进 {} 文件内容，数组最多占 {}，预算 {}\n", size(files), size(self.arrays), size(budget.unwrap_or(bytes))),
         };
-        out += if self.arrays == 0 && !self.indexed { "  一定终止：循环都有上界；不会除以零，算术不会溢出\n" } else { "  一定终止：循环都有上界；不会除以零，算术不会溢出，下标不会越界\n" };
+        let loops = if self.recursive { "循环都有上界，调用自己的函数最深几层、最多几遍都有上限" } else { "循环都有上界" };
+        let index = if self.arrays == 0 && !self.indexed { "" } else { "，下标不会越界" };
+        out += &format!("  一定终止：{loops}；不会除以零，算术不会溢出{index}\n");
         out
     }
 
@@ -143,7 +147,7 @@ pub fn check_on_this_stack(program: &Program) -> Result<Bounds, Diag> {
     if !c.total {
         return Err(Diag::new(name, "契约里没有写 total").hint("total 的意思是：不崩溃、一定终止。这一条已经核对过了，在契约的最后加上 total"));
     }
-    Ok(Bounds { steps, bytes, arrays, budget_steps, budget_bytes: c.bytes.map(|l| l.value), indexed: indexed(program) })
+    Ok(Bounds { steps, bytes, arrays, budget_steps, budget_bytes: c.bytes.map(|l| l.value), indexed: indexed(program), recursive: program.uses_recursion() })
 }
 
 /// 程序里有没有按下标取的地方（数组的成员，或者文字的第几个字节）。卡片和清单上“下标不会越界”那半句看它：

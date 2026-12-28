@@ -85,8 +85,22 @@ pub struct FnDef {
     pub ensures: Option<Expr>,
     /// `axiom fn …;`：这是一条公理，函数体在程序外面。这时 `body` 是空的。
     pub axiom: Option<Axiom>,
+    /// `decreases 参数名`：这个函数会调用自己，这个参数每调用一层都变小。和 `calls` 一起写。
+    pub decreases: Option<Ident>,
+    /// `calls N else 值`：从外面调用一次，函数体最多走 N 遍；走完了，再调用交出的就是这个值。
+    pub calls: Option<Calls>,
     pub body: Block,
     pub span: Span,
+}
+
+/// 调用自己的函数头上的 `calls N else 值`。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Calls {
+    pub value: u64,
+    /// `calls N` 那一段。
+    pub span: Span,
+    /// 次数用完以后交出的值。能写什么（只能是写死的值）由类型那一层说。
+    pub otherwise: Expr,
 }
 
 /// 一个类型参数：`T`，或者带着约束的 `T: Eq`。

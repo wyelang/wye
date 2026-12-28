@@ -101,7 +101,8 @@ fn func(d: &FnDef) -> S {
     let params = list("params", d.params.iter().map(|p| list(&p.name.name, [ty(&p.ty)].into_iter().chain(p.max.map(|m| list("max", [atom(m.value.to_string())]))))));
     let contract = d.requires.iter().map(|e| list("requires", [expr(e)])).chain(d.ensures.iter().map(|e| list("ensures", [expr(e)])));
     let generics = (!d.generics.is_empty()).then(|| list("generics", d.generics.iter().map(|g| if g.eq.is_some() { list(&g.name.name, [atom("Eq")]) } else { atom(&g.name.name) })));
-    let head = [atom(&d.name.name)].into_iter().chain(generics).chain([params, list("->", [ty(&d.ret)].into_iter().chain(d.ret_max.map(|m| list("max", [atom(m.value.to_string())]))))]).chain(contract);
+    let recur = d.decreases.iter().map(|name| list("decreases", [atom(&name.name)])).chain(d.calls.iter().map(|c| list("calls", [atom(c.value.to_string()), list("else", [expr(&c.otherwise)])])));
+    let head = [atom(&d.name.name)].into_iter().chain(generics).chain([params, list("->", [ty(&d.ret)].into_iter().chain(d.ret_max.map(|m| list("max", [atom(m.value.to_string())]))))]).chain(contract).chain(recur);
     match d.axiom {
         Some(axiom) => list("axiom", head.chain([list("steps", [atom(axiom.steps.to_string())])])),
         None => list("fn", head.chain([block(&d.body)])),

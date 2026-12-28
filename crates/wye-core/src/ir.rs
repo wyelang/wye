@@ -67,9 +67,11 @@ pub struct Program {
     /// 程序里别处出现的 [`Ty::Def`] 都得是这张表里的某一个（几丁核对）。大多数程序一个也没有。
     pub types: Vec<Arc<TypeDef>>,
     /// 全部变量。程序体自己的排在最前面，后面是各个函数的，一个函数的挨在一起（见 [`Program::starts`]）。
-    /// 变量的编号在整个程序里不重复：没有递归，一个函数同一时刻只在跑一次，所以不用给每次调用另开一份。
+    /// 变量的编号在整个程序里不重复：核对的时候一个函数只走一遍，用不着给每次调用另开一份。
+    /// （调用自己的函数执行起来同一时刻不止一份变量：那是执行的一方的事，见 [`Recur`]。）
     pub locals: Vec<Local>,
-    /// 程序自己定义的函数。一个函数只能调用排在它前面的，所以不会有递归。
+    /// 程序自己定义的函数。一个函数只能调用排在它前面的；写了 [`Function::recur`] 的另外还能调用自己。
+    /// 所以函数之间绕不成圈，要递归只有“自己调用自己、写明最深几层最多几次”这一种。
     pub funcs: Vec<Function>,
     pub body: Block,
     /// 理由：某个地方的算术为什么不会出错，写成“把前面哪几条已知的关系各乘上多少、加起来”。
@@ -100,7 +102,61 @@ pub struct Function {
     pub contract: Option<FnContract>,
     /// 这是一条公理：函数体在程序外面，这里只有它的契约。`body` 是空的，`locals` 就是参数。
     pub outside: Option<Outside>,
+    /// 这个函数会调用自己（S25）：最深几层、最多几次都写在这里。只有写了它的函数，函数体里才能调用自己。
+    pub recur: Option<Recur>,
     pub body: Block,
+}
+
+/// 调用自己的函数要写明的两样（S25）。两样合起来，它一定会停、最多花多少步也算得出来：
+///
+/// - **深度**：第 `depth` 个参数是一个只减不增的数。契约里它的范围是 `lo..=hi`（`lo ≥ 0`）；函数体里每一处调用自己，
+///   这个位置上给的都是“自己的那个参数减一个正的数字”，而且不小于 `lo`。所以同一时刻最多有 `hi − lo + 1` 层在跑
+///   （[`Function::levels`]）：执行的一方要留多少栈，是照它算的。
+/// - **次数**：从函数外面调用一次，函数体最多走 `calls` 遍——不管是在哪一层、在不在循环里调用的自己。
+///   办法是一个看不见的计数器：从外面调用时拨到 `calls`；每次调用（外面的、自己的）先看它，是 0 就不走函数体、
+///   直接交出 `otherwise`，不是 0 就减一再走。最坏的步数就是“函数体走一遍最坏多少”乘上 `calls`。
+///
+/// 只有探针能用：程序包里装不下它，节点上也就不会有。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Recur {
+    /// 第几个参数是深度。它是 `Int`，契约里写着范围。
+    pub depth: u32,
+    /// 从外面调用一次，函数体最多走这么多遍。至少是 1。
+    pub calls: u64,
+    /// 次数用完以后，调用交出来的值。是写死的（[`constant`]），类型就是函数的返回类型。
+    pub otherwise: Expr,
+}
+
+/// 是不是一个写死的值：数字（前面可以带负号）、布尔、文字，和拿它们拼成的变体、元组、自己定义的类型的值。
+/// 里面没有变量、没有调用、没有运算——算它用不着任何别的东西，也不会出错。
+pub fn constant(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Str(_) => true,
+        ExprKind::Unary(UnOp::Neg, inner) => matches!(inner.kind, ExprKind::Int(n) if n != i64::MIN),
+        ExprKind::Make(_, items) | ExprKind::Tuple(items) => items.iter().all(constant),
+        _ => false,
+    }
+}
+
+impl Function {
+    /// 调用自己的函数同一时刻最多有几层在跑：深度那个参数的范围里有几个数。
+    /// 不是调用自己的函数、或者契约里没有给那个参数写从 0 起的范围，就是 `None`。
+    pub fn levels(&self) -> Option<u64> {
+        let recur = self.recur.as_ref()?;
+        match self.contract.as_ref()?.needs.get(recur.depth as usize)? {
+            Need::Within(lo, hi) if *lo >= 0 && lo <= hi => Some((hi - lo) as u64 + 1),
+            _ => None,
+        }
+    }
+
+    /// 深度那个参数的范围（两头都含）。
+    pub fn depths(&self) -> Option<(i64, i64)> {
+        let recur = self.recur.as_ref()?;
+        match self.contract.as_ref()?.needs.get(recur.depth as usize)? {
+            Need::Within(lo, hi) if *lo >= 0 && lo <= hi => Some((*lo, *hi)),
+            _ => None,
+        }
+    }
 }
 
 /// 公理：程序外面的一个函数。它做什么这里看不到，**没有谁核对过**：
@@ -282,6 +338,11 @@ impl Program {
     /// 程序有没有自己定义类型（S23）。
     pub fn uses_types(&self) -> bool {
         !self.types.is_empty()
+    }
+
+    /// 程序里有没有调用自己的函数（S25）。只有探针能用；程序包里装不下。
+    pub fn uses_recursion(&self) -> bool {
+        self.funcs.iter().any(|f| f.recur.is_some())
     }
 
     /// 带特性位的版本（9、10）里，版本号后面的那个字节。

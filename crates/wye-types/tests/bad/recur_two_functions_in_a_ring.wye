@@ -1,0 +1,18 @@
+// 期望 16:23 函数 `ping` 绕了一圈又调用了自己（经过 `pong`）
+fn ping(depth: Int) -> Int
+    requires depth >= 0 && depth <= 8
+    decreases depth
+    calls 16 else 0
+{
+    if depth <= 0 { return 0; }
+    ping(depth - 1) + pong(depth - 1)
+}
+fn pong(depth: Int) -> Int
+    requires depth >= 0 && depth <= 8
+    decreases depth
+    calls 16 else 0
+{
+    if depth <= 0 { return 0; }
+    pong(depth - 1) + ping(depth - 1)
+}
+probe t(line: Str max 64) -> Int budget steps 100_000 total { if line.is_empty() { 0 } else { ping(8) } }

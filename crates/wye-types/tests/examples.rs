@@ -118,7 +118,7 @@ fn all_examples_type_check() {
     }
     // 探针的样例在 examples/probes/ 里：不碰系统，只读一行文字。
     let probes = examples_in("probes");
-    assert_eq!(probes.len(), 10);
+    assert_eq!(probes.len(), 11);
     for (name, text) in &probes {
         let core = check_source(text).unwrap_or_else(|d| panic!("{}", d.render(&Source::new(text), name)));
         assert!(core.is_probe() && core.contract.total && core.contract.steps.is_some(), "{name}");

@@ -500,3 +500,43 @@ fn deep_nesting_and_huge_files_are_refused_without_blowing_the_stack() {
     let huge = format!("check t() -> Finding {{ {} x }}", "// 填充\n".repeat(MAX_SOURCE / 8));
     assert!(parse(&huge).unwrap_err().msg.contains("上限"));
 }
+
+/// 调用自己的函数（S25）：函数头上多两样，`decreases 参数`、`calls N else 值`，写在 requires、ensures 的后面。
+#[test]
+fn a_function_that_calls_itself_says_how_deep_and_how_often() {
+    let show = |text: &str| dump::file(&parse(text).unwrap()).compact();
+    let probe = "probe p(a: Str max 8) -> Int { down(a.len(), 8) }";
+    assert_eq!(
+        show(&format!("fn down(n: Int, depth: Int) -> Int requires depth >= 0 && depth <= 8 decreases depth calls 16 else 0 {{ if depth <= 0 {{ return n; }} down(n, depth - 1) }} {probe}")),
+        "(file (fn down (params (n Int) (depth Int)) (-> Int) (requires (&& (>= depth 0) (<= depth 8))) (decreases depth) (calls 16 (else 0)) (block (if (<= depth 0) (block (return n))) (value (call down n (- depth 1))))) (probe p (params (a 8)) (-> Int) (block (value (call down (.len a) 8)))))"
+    );
+    // else 后面是一个普通的表达式：到花括号为止。写的是不是“写死的值”，类型检查时才看。
+    let tail = |value: &str| {
+        let text = show(&format!("fn f(depth: Int) -> Int ensures result >= 0 decreases depth calls 1_000 else {value} {{ f(depth - 1) }} {probe}"));
+        let (_, rest) = text.split_once("(calls 1000 (else ").unwrap();
+        rest.split_once(")) (block ").unwrap().0.to_string()
+    };
+    assert_eq!(tail("None"), "None");
+    assert_eq!(tail("-1"), "(neg 1)");
+    assert_eq!(tail("Err(ParseError::TooLong)"), "(call Err ParseError::TooLong)");
+    assert_eq!(tail("(0, \"\")"), "(tuple 0 \"\")");
+    assert_eq!(tail("Pair { a: 0, b: 0 }"), "(record Pair (a: 0) (b: 0))");
+    assert_eq!(tail("n + 1"), "(+ n 1)");
+    // 不调用自己的函数印出来和以前一样。
+    assert!(!show(&format!("fn f(n: Int) -> Int {{ n }} {probe}")).contains("decreases"));
+    // `decreases` 是保留字；`calls` 不是，只在函数头上那个位置有这个意思，别处照旧是普通的名字。
+    assert!(err("let decreases = 1;").msg.contains("`decreases` 是保留字"));
+    assert_eq!(expr("calls + 1"), "(+ calls 1)");
+    assert!(parse(&format!("fn calls(calls: Int) -> Int requires calls >= 0 {{ calls }} {probe}")).is_ok());
+    // 次数的上限和核心表示那边是同一个数。
+    let e = |src: &str| parse(&format!("{src} {probe}")).unwrap_err().msg;
+    assert!(parse(&format!("fn f(d: Int) -> Int decreases d calls 1048576 else 0 {{ f(d - 1) }} {probe}")).is_ok());
+    assert!(e("fn f(d: Int) -> Int decreases d calls 1048577 else 0 { f(d - 1) }").contains("1 到 1048576 之间"));
+    // 两样都要写，先 decreases 后 calls，都在 requires、ensures 的后面；check、probe、fix 上没有。
+    assert!(e("fn f(d: Int) -> Int decreases d { f(d - 1) }").contains("写了 decreases，却没有写 calls"));
+    assert!(e("fn f(d: Int) -> Int calls 4 else 0 { f(d - 1) }").contains("写了 calls，却没有写 decreases"));
+    assert!(e("fn f(d: Int) -> Int calls 4 else 0 decreases d { f(d - 1) }").contains("decreases 要写在 calls 的前面"));
+    assert!(e("fn f(d: Int) -> Int decreases d calls 4 else 0 ensures result > 0 { f(d - 1) }").contains("ensures 要写在 decreases 和 calls 的前面"));
+    assert!(parse("probe p(a: Str max 8) -> Int decreases a { 1 }").is_err());
+    assert!(parse("check c() -> Finding decreases n { x }").is_err());
+}

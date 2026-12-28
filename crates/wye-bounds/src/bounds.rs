@@ -257,6 +257,14 @@ fn summaries(program: &Program, notes: &Notes) -> R<Vec<Option<Summary>>> {
             ExprKind::Invoke(k, _) => most = most.max(written.get(*k as usize).copied().unwrap_or(0)),
             _ => {}
         });
+        // 调用自己的函数：次数用完以后交出的那个值里写着的文字也算。
+        if let Some(recur) = &func.recur {
+            walk::exprs_of(&recur.otherwise, &mut |e| {
+                if let ExprKind::Str(s) = &e.kind {
+                    most = most.max(s.len() as u64);
+                }
+            });
+        }
         // 公理没有函数体：它交出来的文字最长多少，是它自己写的那个数。
         written.push(func.outside.and_then(|o| o.max).map_or(most, |max| most.max(max)));
     }
@@ -415,6 +423,9 @@ struct Cx<'a> {
     /// 正在单独核对的是第几个函数，和它可能交出来的值是哪几个表达式。只有写了 `ensures` 的才有。
     promising: Option<usize>,
     leaves: HashSet<*const Expr>,
+    /// 正在单独核对的函数会调用自己的话：它是第几个，和它函数体里调用自己的那一处照什么算——
+    /// 账只有“算次数用完以后交出的那个值”的那几步（函数体的账在外面乘次数的时候算），交出来的值只知道类型和 `ensures`。
+    inside: Option<(usize, Summary)>,
 }
 
 /// 算术出了什么事。
@@ -476,7 +487,7 @@ fn leaves(func: &Function) -> HashSet<*const Expr> {
 impl<'a> Cx<'a> {
     fn new(program: &'a Program, longest: u64, ranges: Vec<Range>, quiet: bool, summaries: &'a [Option<Summary>], notes: &'a Notes) -> Cx<'a> {
         let n = program.locals.len();
-        Cx { program, quiet, longest, vals: vec![None; n], ranges, seen: vec![Seen::default(); n], root_max: vec![0; n], roots: Vec::new(), undo: Vec::new(), times: 1, bytes: 0, starts: program.starts().unwrap_or_default(), returned: Vec::new(), summaries, notes, known: Vec::new(), dead: Vec::new(), base: 0, held: Vec::new(), held_base: 0, flips: Vec::new(), place: HashMap::new(), mentions: vec![Vec::new(); n], shifts: Vec::new(), here: vec![false; n], scope: Vec::new(), rings: Vec::new(), rings_base: 0, watch: None, caught: None, stamp: notes.stamp(), promising: None, leaves: HashSet::new() }
+        Cx { program, quiet, longest, vals: vec![None; n], ranges, seen: vec![Seen::default(); n], root_max: vec![0; n], roots: Vec::new(), undo: Vec::new(), times: 1, bytes: 0, starts: program.starts().unwrap_or_default(), returned: Vec::new(), summaries, notes, known: Vec::new(), dead: Vec::new(), base: 0, held: Vec::new(), held_base: 0, flips: Vec::new(), place: HashMap::new(), mentions: vec![Vec::new(); n], shifts: Vec::new(), here: vec![false; n], scope: Vec::new(), rings: Vec::new(), rings_base: 0, watch: None, caught: None, stamp: notes.stamp(), promising: None, leaves: HashSet::new(), inside: None }
     }
 
     /// 是不是在找理由：只在正式的那一遍找。
@@ -959,6 +970,27 @@ impl<'a> Cx<'a> {
         if contract.ensures.is_some() || !contract.promises.is_empty() {
             (self.promising, self.leaves) = (Some(k), leaves(func));
         }
+        // 调用自己的函数（S25）。次数用完以后交出的那个值也是它可能交出来的：它要守 `ensures`，也并进交出来的值里。
+        // 函数体里调用自己的那一处不再往里走：给的参数照契约核对（深度不小于下限就在这里），交出来的值只知道类型和 `ensures`
+        // ——这是照“调用了多少层”归纳的：里面那一层要是守契约，这一层核对下来也守。
+        let mut spare = None;
+        if let Some(recur) = &func.recur {
+            let (mut value, price) = self.expr(&recur.otherwise)?;
+            // 这个值自己就不在保证的范围里：报在它上面，比最后说“函数交出来的可能是…”好找。
+            if let (Some(promise), Abs::Int(got)) = (&contract.ensures, &value) {
+                if got.lo < promise.lo || got.hi > promise.hi {
+                    let want = Range { lo: promise.lo, hi: promise.hi };
+                    self.fail(recur.otherwise.at, &format!("calls … else 后面的值是{}，ensures 保证的却是{}", describe(*got), describe(want)), "次数用完的时候函数交出的就是这个值，它也要守 ensures。换一个在保证的范围里的值；或者把 ensures 放宽", ())?;
+                }
+            }
+            self.kept(&recur.otherwise, &mut value)?;
+            let mut back = self.top(&func.ret);
+            if let (Some(promise), Abs::Int(_)) = (&contract.ensures, &back) {
+                back = Abs::Int(Range { lo: promise.lo, hi: promise.hi });
+            }
+            self.inside = Some((k, Summary { fixed: price.fixed, per: vec![0; func.params as usize], value: back }));
+            spare = Some(value);
+        }
         self.returned.push(None);
         let body = self.block(&func.body);
         let early = self.returned.pop().flatten();
@@ -967,7 +999,10 @@ impl<'a> Cx<'a> {
             Some(early) => join(tail, early).unwrap_or_else(|| self.top(&func.ret)),
             None => tail,
         };
-        let per: Vec<u128> = params.clone().map(|id| cost.take(id)).collect();
+        if let Some(spare) = spare {
+            abs = join(abs, spare).unwrap_or_else(|| self.top(&func.ret));
+        }
+        let mut per: Vec<u128> = params.clone().map(|id| cost.take(id)).collect();
         // 账里不该再有别的变量；万一有，按它的上限算。
         let left: Vec<LocalId> = cost.per.keys().copied().collect();
         cost.settle(&left, &self.root_max);
@@ -982,7 +1017,18 @@ impl<'a> Cx<'a> {
                 self.fail(promise.at, &format!("函数 `{}` 交出来的可能是{}，ensures 保证的却是{}", func.name, describe(*got), describe(Range { lo: promise.lo, hi: promise.hi })), &hint, ())?;
             }
         }
-        Ok(Summary { fixed: cost.fixed, per, value: abs })
+        // 调用自己的函数：上面得到的是函数体走一遍的账。从外面调用一次，函数体最多走 `calls` 遍，每一遍给的文字
+        // 都不比参数上写的 max 长：一遍最坏多少（文字都按最长算）乘上遍数，就是这一次调用的账，和这一次给的文字多长无关。
+        let mut fixed = cost.fixed;
+        if let Some(recur) = &func.recur {
+            for (c, need) in per.iter().zip(contract.needs.iter().chain(std::iter::repeat(&Need::Any))) {
+                let max = if let Need::Max(max) = need { *max } else { self.longest };
+                fixed = fixed.saturating_add(c.saturating_mul(u128::from(max)));
+            }
+            fixed = fixed.saturating_mul(u128::from(recur.calls));
+            per.iter_mut().for_each(|c| *c = 0);
+        }
+        Ok(Summary { fixed, per, value: abs })
     }
 
     /// 调用带契约的函数：核对这一次给的参数满足契约，再把它核对时得到的那笔账套到这一次的参数上。函数体不再走。
@@ -1004,6 +1050,12 @@ impl<'a> Cx<'a> {
                         continue;
                     }
                     let fits = condition("x", want).unwrap_or_default();
+                    // 调用自己的时候深度减过了头：最常见的是忘了先看它还够不够减。
+                    if func.recur.as_ref().is_some_and(|r| r.depth as usize == i) && self.inside.is_some() && got.lo < *lo {
+                        let hint = format!("调用自己之前先看深度还够不够减，不够就不往下走了：if {param} <= {lo} {{ return …; }}（写 {param} == {lo} 不行：它只说明“不等于”，范围收不窄）");
+                        self.fail(arg.at, &format!("调用自己的时候，深度 `{param}` 可能减到{}，requires 里写的是{}", describe(got), describe(want)), &hint, ())?;
+                        continue;
+                    }
                     self.fail(arg.at, &format!("{kind} `{}` 要求参数 `{param}` 是{}，这里给的可能是{}", func.name, describe(want), describe(got)), &format!("调用之前先把要传的数限制住：if {fits} {{ … }}（x 是要传进去的那个数）。{wider}"), ())?;
                 }
                 (Need::Max(max), abs) => {
@@ -2098,6 +2150,12 @@ impl<'a> Cx<'a> {
         let (vals, mut cost) = self.all(args)?;
         let program = self.program;
         let (Some(func), Some(start)) = (program.funcs.get(k as usize), self.starts.get(k as usize).copied()) else { return Ok((self.top(&e.ty), cost)) };
+        // 正在单独核对的函数调用它自己。
+        if let (Some(contract), Some((_, summary))) = (&func.contract, self.inside.clone().filter(|(me, _)| *me == k as usize)) {
+            let (abs, inside) = self.by_contract(func, start, contract, &summary, &vals, (e, args))?;
+            cost.add(&inside);
+            return Ok((abs, cost));
+        }
         let summaries = self.summaries;
         if let (Some(contract), Some(Some(summary))) = (&func.contract, summaries.get(k as usize)) {
             let (abs, inside) = self.by_contract(func, start, contract, summary, &vals, (e, args))?;

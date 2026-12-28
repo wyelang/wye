@@ -17,6 +17,9 @@ pub const MAX_DEPTH: u32 = 64;
 /// 探针的一个参数、带契约的函数的一个参数，最长这么多字节。和 `wye_core::cost::MAX_INPUT` 一样（测试卡着）。
 pub const MAX_INPUT: u64 = 1 << 20;
 
+/// 调用自己的函数头上 `calls N` 的 N 最大这么大。和 `wye_core::rules::MAX_RECUR_CALLS` 一样（测试卡着）。
+pub const MAX_RECUR_CALLS: u64 = 1 << 20;
+
 /// 一个泛型函数最多这么多个类型参数。
 pub const MAX_TPARAMS: usize = 4;
 
@@ -500,7 +503,9 @@ impl Parser {
 
     /// `fn 名字(a: Str, n: Int) -> 类型 { … }`。`fn` 只在文件的最外层有这个意思，别处还是保留字。
     /// 返回类型后面可以接 `requires 条件`、`ensures 条件`，各最多一次，`requires` 在前。
+    /// 会调用自己的函数再接两样，两样都要写：`decreases 参数名`、`calls N else 值`，照这个先后。
     fn func(&mut self) -> R<FnDef> {
+        const RECUR: &str = "会调用自己的函数要写明两样，写在 requires、ensures 的后面、花括号的前面：decreases depth（哪个参数每调用一层都变小）和 calls 4096 else None（从外面调用一次，函数体最多走几遍；走完了再调用，交出的就是 else 后面那个写死的值）";
         const SHAPE: &str = "写成 fn 名字(a: Str, n: Int) -> 类型 { … }";
         const ORDER: &str = "写成 fn 名字(…) -> 类型 requires 条件 ensures 条件 { … }：先说要求什么，再说保证什么";
         const AXIOM: &str = "写成 axiom fn 名字(text: Str max 64) -> Int ensures result >= 0 budget steps 200;  公理是程序外面的代码：这里写它收什么、交什么、保证什么、调用一次记多少步，没有函数体";
@@ -546,10 +551,42 @@ impl Parser {
             ret_max = Some(Max { value, span });
         }
         let (mut requires, mut ensures) = (None, None);
+        let (mut decreases, mut calls): (Option<Ident>, Option<Calls>) = (None, None);
         loop {
             let at = self.span();
             match self.peek() {
                 Tok::Reserved(word @ ("requires" | "ensures")) if cost.is_some() => return Err(Diag::new(at, format!("{word} 要写在 budget 的前面")).hint(AXIOM)),
+                Tok::Reserved(word @ ("requires" | "ensures")) if decreases.is_some() || calls.is_some() => return Err(Diag::new(at, format!("{word} 要写在 decreases 和 calls 的前面")).hint(RECUR)),
+                Tok::Reserved("decreases") if is_axiom => return Err(Diag::new(at, "公理上不写 decreases").hint("公理的函数体在程序外面，它里面怎么调用，这里看不到也核对不了。公理只写参数上的 max、requires、ensures 和 budget steps")),
+                Tok::Ident(word) if is_axiom && word == "calls" => return Err(Diag::new(at, "公理上不写 calls").hint("公理的函数体在程序外面，它里面怎么调用，这里看不到也核对不了。公理只写参数上的 max、requires、ensures 和 budget steps")),
+                Tok::Reserved("decreases") if decreases.is_some() => return Err(Diag::new(at, "decreases 写了两次").hint("只有一个参数能当深度：每一处调用自己，都要把它减小")),
+                Tok::Reserved("decreases") if calls.is_some() => return Err(Diag::new(at, "decreases 要写在 calls 的前面").hint(RECUR)),
+                Tok::Reserved("decreases") => {
+                    self.bump();
+                    if !matches!(self.peek(), Tok::Ident(_)) {
+                        return Err(self.unexpected(" decreases 后面的参数名").hint(RECUR));
+                    }
+                    decreases = Some(self.ident("参数的名字")?);
+                }
+                Tok::Ident(word) if word == "calls" => {
+                    if calls.is_some() {
+                        return Err(Diag::new(at, "calls 写了两次").hint(RECUR));
+                    }
+                    self.bump();
+                    let Tok::Int(value) = *self.peek() else { return Err(self.unexpected(" calls 后面的次数，一个整数").hint(RECUR)) };
+                    let span = at.to(self.bump().span);
+                    if value == 0 || value > MAX_RECUR_CALLS {
+                        return Err(Diag::new(span, format!("calls 后面的次数要在 1 到 {MAX_RECUR_CALLS} 之间")).hint("这个数是从外面调用一次、函数体最多走几遍。最坏的步数就是函数体走一遍的步数乘上它，所以够用就行，不要往大里写"));
+                    }
+                    if !self.at(&Tok::Else) {
+                        return Err(Diag::new(self.prev_end(), "calls 后面少了 else 和一个值").hint(format!("次数用完以后再调用，函数体不走了，交出的就是这个值。比如 calls {value} else None、calls {value} else Err(ParseError::TooLong)、calls {value} else -1")));
+                    }
+                    self.bump();
+                    if self.at(&Tok::LBrace) {
+                        return Err(Diag::new(self.span(), "else 后面没有写值").hint(format!("写一个写死的值，类型是这个函数的返回类型。比如 calls {value} else None")));
+                    }
+                    calls = Some(Calls { value, span, otherwise: self.expr()? });
+                }
                 Tok::Reserved("requires") if ensures.is_some() => return Err(Diag::new(at, "requires 要写在 ensures 的前面").hint(ORDER)),
                 Tok::Reserved("requires") if requires.is_some() => return Err(Diag::new(at, "requires 写了两次").hint("合成一条，用 && 连起来：requires n >= 0 && n <= 64")),
                 Tok::Reserved("ensures") if ensures.is_some() => return Err(Diag::new(at, "ensures 写了两次").hint("合成一条，用 && 连起来：ensures result >= 0 && result <= 64")),
@@ -589,10 +626,16 @@ impl Parser {
                 return Err(Diag::new(self.prev_end(), "公理这一句后面少了分号 `;`").hint(AXIOM));
             }
             let end = self.bump().span;
-            return Ok(FnDef { span: start.to(end), name, generics, params, ret, ret_max, requires, ensures, axiom: cost, body: Block { stmts: Vec::new(), tail: None, span: end } });
+            return Ok(FnDef { span: start.to(end), name, generics, params, ret, ret_max, requires, ensures, axiom: cost, decreases: None, calls: None, body: Block { stmts: Vec::new(), tail: None, span: end } });
+        }
+        // 两样要一起写：只写一样，另一样是什么没有默认的说法。
+        match (&decreases, &calls) {
+            (Some(name), None) => return Err(Diag::new(name.span, "写了 decreases，却没有写 calls").hint(RECUR)),
+            (None, Some(c)) => return Err(Diag::new(c.span, "写了 calls，却没有写 decreases").hint(RECUR)),
+            _ => {}
         }
         let body = self.block()?;
-        Ok(FnDef { span: start.to(body.span), name, generics, params, ret, ret_max, requires, ensures, axiom: None, body })
+        Ok(FnDef { span: start.to(body.span), name, generics, params, ret, ret_max, requires, ensures, axiom: None, decreases, calls, body })
     }
 
     /// 函数名后面的 `<T, U: Eq>`：类型参数。每个是一个大写字母；后面可以带一个约束，只有 `Eq` 这一种。

@@ -9,8 +9,15 @@ use crate::ir::{Block, Expr, ExprKind, Iter, LocalId, Program, Stmt};
 use crate::ty::Ty;
 
 /// 对程序里的每个表达式调用一次 `f`：先是各个函数里的，再是程序体里的。
+///
+/// 调用自己的函数（[`crate::ir::Recur`]）另有一个“次数用完以后交出的值”，紧跟在它的函数体后面走。
 pub fn exprs<'a>(program: &'a Program, f: &mut dyn FnMut(&'a Expr)) {
-    program.funcs.iter().for_each(|func| block(&func.body, false, &mut |e, _| f(e), &mut |_| {}));
+    for func in &program.funcs {
+        block(&func.body, false, &mut |e, _| f(e), &mut |_| {});
+        if let Some(recur) = &func.recur {
+            expr(&recur.otherwise, false, &mut |e, _| f(e), &mut |_| {});
+        }
+    }
     block(&program.body, false, &mut |e, _| f(e), &mut |_| {});
 }
 
@@ -19,6 +26,7 @@ pub fn types<'a>(program: &'a Program, f: &mut dyn FnMut(&'a Ty)) {
     let mut seen: Vec<&'a Ty> = Vec::new();
     {
         let mut of_block = |b: &'a Block| seen.push(&b.ty);
+        // 次数用完以后交出的值是写死的，里面没有块。
         program.funcs.iter().for_each(|func| block(&func.body, false, &mut |_, _| {}, &mut of_block));
         block(&program.body, false, &mut |_, _| {}, &mut of_block);
     }
@@ -41,6 +49,11 @@ pub fn numbering(program: &Program) -> HashMap<*const Expr, u32> {
 /// 只走这一段代码（调用到的函数不跟进去）。
 pub fn exprs_in<'a>(body: &'a Block, f: &mut dyn FnMut(&'a Expr)) {
     block(body, false, &mut |e, _| f(e), &mut |_| {});
+}
+
+/// 只走这一个表达式（连同它里面的）。
+pub fn exprs_of<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
+    expr(e, false, &mut |e, _| f(e), &mut |_| {});
 }
 
 /// 和 [`exprs_in`] 一样，另外告诉 `f` 这个表达式在不在某个循环的里面。

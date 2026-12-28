@@ -1,0 +1,6 @@
+// 期望 climb.wye:2:4 调用自己的函数只能用在探针里
+use climb::{climb};
+check t() -> Finding budget steps 1000 total {
+    if climb(3, 8) > 0 { }
+    Finding::pass()
+}

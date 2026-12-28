@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 use chitin::Admitted;
 use chitin_run::{call_with_on_this_stack, Datum, Stop};
-use wye_core::ir::Limit;
+use wye_core::ir::{ExprKind, Limit};
 use wye_native::{compile, compile_typed, BROKEN, TOO_LONG};
 
 mod jit;
@@ -32,6 +32,8 @@ fn admit_typed(text: &str, typed: Result<wye_core::ir::Program, wye_syntax::Diag
     let mut program = match typed {
         Ok(p) => p,
         Err(d) if d.msg.contains("永远走不到") => return None,
+        // 随机写的函数调用自己，执行起来的层数会超过上限：类型那一层就拒了。
+        Err(d) if d.msg.contains("执行起来套得太深") && text.contains(" decreases ") => return None,
         Err(d) => panic!("{}\n{text}", d.msg),
     };
     let at = Default::default();
@@ -252,8 +254,8 @@ fn load(source: &str, a: &Admitted) -> Loaded {
 
 #[test]
 fn the_machine_code_and_the_interpreter_agree() {
-    // 几十万次调用都在这一条线程上做，不用每次开一条。
-    chitin::stack::on_own_stack(compare).unwrap();
+    // 几十万次调用都在这一条线程上做，不用每次开一条。栈照最深的探针留：调用自己的函数在解释器里是一层套一层走进去的。
+    chitin::stack::with_stack(chitin_run::MOST_STACK, compare).unwrap();
 }
 
 fn compare() {
@@ -268,7 +270,7 @@ fn compare() {
     };
 
     // 手写的、样例里的、用了模块的：每个喂几百段随机的文字。
-    let mut probes: Vec<(String, Admitted)> = WRITTEN.iter().chain(TRUSTING).chain(gen::BUFFERS).map(|t| (t.to_string(), admit(t).unwrap_or_else(|| panic!("手写的要能过：{t}")))).collect();
+    let mut probes: Vec<(String, Admitted)> = WRITTEN.iter().chain(TRUSTING).chain(gen::BUFFERS).chain(gen::RECURSIVE).map(|t| (t.to_string(), admit(t).unwrap_or_else(|| panic!("手写的要能过：{t}")))).collect();
     // 样例是编译的时候读进来的（这些测试还要拿到别的机器上跑）；目录还在的话，看一眼有没有漏掉新加的。
     if let Ok(dir) = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/probes")) {
         assert_eq!(dir.count(), EXAMPLES.len(), "样例里的探针和这里列的不一样多");
@@ -319,7 +321,7 @@ fn compare() {
     }
 
     // 随机造的：一半不用公理，一半可以用（造出来真用了的才算）。
-    let (mut made, mut trusting, mut refused, mut buffered) = (0, 0, 0, 0);
+    let (mut made, mut trusting, mut refused, mut buffered, mut recursive) = (0, 0, 0, 0, 0);
     for i in 0..2 * count {
         let seed = (first + i / 2).wrapping_mul(0x2545_f491_4f6c_dd1d);
         let (source, max) = if i % 2 == 0 { Gen::pure_probe(seed, &format!("made_{}", i / 2)) } else { Gen::probe(seed ^ 0x5851_f42d_4c95_7f2d, &format!("trusting_{}", i / 2)) };
@@ -337,6 +339,7 @@ fn compare() {
             trusting += 1;
         }
         buffered += u64::from(a.program().uses_buffers());
+        recursive += u64::from(a.program().uses_recursion());
         // 太长的不跑：解释器没开优化时一秒只有几千万步。
         if a.steps() >= 300_000 {
             continue;
@@ -348,13 +351,14 @@ fn compare() {
         asked += loaded.outside_calls();
     }
     println!(
-        "手写的和样例里的探针 {written} 个，配对的 {} 个，随机造的 {made} 个、用了公理的 {trusting} 个、这两样里用了缓冲区的 {buffered} 个（另有 {refused} 个被拒）；比了 {calls} 次，当中调用外面的函数 {asked} 次：{kinds:?}",
+        "手写的和样例里的探针 {written} 个，配对的 {} 个，随机造的 {made} 个、用了公理的 {trusting} 个、这两样里用了缓冲区的 {buffered} 个、有函数调用自己的 {recursive} 个（另有 {refused} 个被拒）；比了 {calls} 次，当中调用外面的函数 {asked} 次：{kinds:?}",
         PAIRS.len() + WIDE.len()
     );
     assert!(kinds["TooLong"] > 0 && kinds["None"] > 0 && kinds["Some"] > 0 && kinds["Ok"] > 0 && kinds["Err"] > 0 && kinds["Lied"] > 0, "{kinds:?}");
     assert!(made > count / 3, "造出来的大多没过：{made}");
     assert!(count < 100 || trusting > count / 20, "用了公理的太少：{trusting}");
     assert!(count < 100 || buffered > count / 10, "用了缓冲区的太少：{buffered}");
+    assert!(count < 100 || recursive > count / 40, "有函数调用自己的太少：{recursive}");
 }
 
 /// 样例里的探针。
@@ -370,7 +374,100 @@ const EXAMPLES: &[&str] = &[
     include_str!("../../../examples/probes/token_or_error.wye"),
     include_str!("../../../examples/probes/doubled_word.wye"),
     include_str!("../../../examples/probes/outline.wye"),
+    include_str!("../../../examples/probes/calc.wye"),
 ];
+
+/// 调用自己的函数（S25）。算式子的那个样例：随机造的式子、一层套一层的括号，两边算出来的一样；
+/// 栈最多用多少是照“最多同时跑几层”算的，每一次调用都量过没有超（量的办法在 `jit` 里）。
+#[test]
+fn a_function_that_calls_itself_runs_the_same_in_machine_code() {
+    chitin::stack::with_stack(chitin_run::MOST_STACK, formulas).unwrap();
+}
+
+/// 随机造一个式子，多半是对的。
+fn formula(rng: &mut Rng, depth: usize, out: &mut String) {
+    if rng.chance(20) {
+        out.push(' ');
+    }
+    match rng.below(if depth == 0 { 2 } else { 7 }) {
+        0 | 1 => *out += &[0usize, 1, 2, 7, 10, 999, 1000, 1_000_000, 1_000_001][rng.below(9)].to_string(),
+        2 | 3 => {
+            out.push('(');
+            formula(rng, depth - 1, out);
+            out.push(')');
+        }
+        _ => {
+            formula(rng, depth - 1, out);
+            out.push(['+', '-', '*', '/'][rng.below(4)]);
+            formula(rng, depth - 1, out);
+        }
+    }
+    if rng.chance(2) {
+        *out += [" ", ")", "(", "x", "+", " 1"][rng.below(6)];
+    }
+}
+
+fn formulas() {
+    let source = *EXAMPLES.iter().find(|text| text.contains("probe calc(")).expect("算式子的样例");
+    let a = chitin::check(wye_bounds::check_source(source, None).unwrap().0).unwrap();
+    let loaded = load(source, &a);
+    let count: usize = std::env::var("WYE_RANDOM").ok().and_then(|n| n.parse().ok()).unwrap_or(400);
+    let mut rng = Rng(0x25_5eed);
+    let mut kinds = BTreeMap::<String, u64>::new();
+    let mut most = 0;
+    let mut run = |line: &str| {
+        let (outcome, steps) = call_with_on_this_stack(&a, &[line], &outside);
+        assert!(steps <= a.steps(), "{line}");
+        most = most.max(steps);
+        let got = loaded.call(&[line]);
+        let kind = match outcome {
+            Ok(want) => {
+                assert_eq!(got.as_ref(), Ok(&want), "{line}");
+                match want {
+                    Datum::Ok(_) => "Ok".to_string(),
+                    Datum::Err(e) => match *e {
+                        Datum::Form(k, _) => ["Bad", "TooDeep", "TooLong", "TooBig", "DivByZero"][k as usize].to_string(),
+                        other => panic!("{line}：{other:?}"),
+                    },
+                    other => panic!("{line}：{other:?}"),
+                }
+            }
+            Err(Stop::InputTooLong) => {
+                assert_eq!(got, Err(TOO_LONG), "{line}");
+                "太长".to_string()
+            }
+            Err(stop) => panic!("不该停：{stop:?}\n{line}"),
+        };
+        *kinds.entry(kind).or_default() += 1;
+    };
+    for _ in 0..40 * count {
+        let (mut line, depth) = (String::new(), rng.below(7));
+        formula(&mut rng, depth, &mut line);
+        run(&line);
+    }
+    // 一层套一层：光是括号；括号里还带着加法（每层调用自己两回）。从没有到比写明的深度还深。
+    for n in 0..70 {
+        run(&format!("{}1{}", "(".repeat(n), ")".repeat(n)));
+        run(&format!("{}1{}", "(2*".repeat(n), ")".repeat(n)));
+        run(&format!("{}1{}", "1+(".repeat(n), ")".repeat(n)));
+    }
+    let deepest = loaded.deepest.load(std::sync::atomic::Ordering::Relaxed);
+    println!("算式子：{kinds:?}；最多 {most} 步（最坏 {}）；栈最深用了 {deepest} 字节，说好的上限 {}，帧 {}", a.steps(), loaded.native.stack, loaded.native.frame);
+    for kind in ["Ok", "Bad", "TooDeep", "TooBig", "DivByZero", "太长"] {
+        assert!(kinds.get(kind).is_some_and(|n| *n > 0), "{kind}：{kinds:?}");
+    }
+    // 套到最深的时候，栈用到了帧以外很远的地方：压在栈上的那些东西是真的压了。
+    assert!(deepest > loaded.native.frame + 8 * 64, "{deepest}");
+
+    // 一条道走到底、最里面把一串值收进数组的那一个：说好的上限正好用完，一个字节不多。
+    let source = *gen::RECURSIVE.iter().find(|text| text.contains("probe deep(")).expect("走到底的那一个");
+    let a = admit(source).unwrap();
+    let loaded = load(source, &a);
+    for line in ["", "a", "a,b", "a,b,c,d", "a,b,c,d,e", ",,,"] {
+        assert_eq!(same(source, &a, &loaded, &[line]), "别的", "{line}");
+    }
+    assert_eq!(loaded.deepest.load(std::sync::atomic::Ordering::Relaxed), loaded.native.stack, "栈没有正好用到说好的那么深");
+}
 
 /// 用了模块的探针：函数写在另一个文件里，其中一个又调用了同一个模块里的另一个。
 const WORDS: &str = r#"fn clamp(n: Int, top: Int) -> Int { if n < 0 { return 0; } if n > top { return top; } n }
@@ -468,6 +565,44 @@ fn what_chitin_would_refuse_stops_instead_of_going_on() {
     assert_eq!([cut.call(&["é😀", "0", "2"]), cut.call(&["é😀", "2", "4"]), cut.call(&["é😀", "2", "0"]), cut.call(&["é😀", "6", "0"])], [some("é"), some("😀"), some(""), some("")]);
 }
 
+/// 调用自己的函数（S25），深度没有守住的：几丁会拒，跳过几丁直接编成机器码，减过了头、一进来就不在范围里的都停下。
+/// 次数用完了不是出事，交出写好的那个值。
+#[test]
+fn a_depth_that_got_away_stops_instead_of_going_on() {
+    let load = |text: &str| {
+        let program = wye_types::check_source(text).unwrap_or_else(|d| panic!("{}\n{text}", d.msg));
+        assert!(chitin::check(program.clone()).is_err(), "{text}");
+        Loaded::new(compile_typed(&program).unwrap())
+    };
+    let int = |n: i64| Ok(Datum::Int(n));
+    // 停不停只看 n，不看深度：n 比深度大，就会减到下限以下。
+    let slipping = |lo: i64, calls: u32| load(&format!("fn down(n: Int, depth: Int) -> Int requires depth >= {lo} && depth <= 8 decreases depth calls {calls} else -7 {{ if n <= 0 {{ return depth; }} down(n - 1, depth - 1) }} probe t(p: Str max 40, q: Str max 40) -> Int budget steps 1 total {{ let (Some(n), Some(d)) = (p.parse_int(), q.parse_int()) else {{ return -1; }}; down(n, d) }}"));
+    let t = slipping(0, 100);
+    assert_eq!([t.call(&["0", "8"]), t.call(&["3", "8"]), t.call(&["8", "8"]), t.call(&["0", "0"])], [int(8), int(5), int(0), int(0)]);
+    assert_eq!([t.call(&["9", "8"]), t.call(&["1", "0"]), t.call(&["1000", "8"])], [Err(BROKEN), Err(BROKEN), Err(BROKEN)]);
+    for d in ["9", "-1", "1000000", "9223372036854775807", "-9223372036854775808"] {
+        assert_eq!(t.call(&["0", d]), Err(BROKEN), "{d}");
+    }
+    let t = slipping(3, 100);
+    assert_eq!([t.call(&["5", "8"]), t.call(&["6", "8"]), t.call(&["0", "3"]), t.call(&["0", "2"])], [int(3), Err(BROKEN), int(3), Err(BROKEN)]);
+    // 最多三遍：第四次调用交出 -7。同一个探针再调用一次，次数从头数起。
+    let t = slipping(0, 3);
+    assert_eq!([t.call(&["2", "8"]), t.call(&["3", "8"]), t.call(&["8", "8"]), t.call(&["2", "8"])], [int(6), int(-7), int(-7), int(6)]);
+    // 次数和深度一起到头：先看深度。
+    assert_eq!(t.call(&["3", "2"]), Err(BROKEN));
+    // 深度没有变小（`depth - 0`、`depth - (-1)`）：语法写得出前一种，类型那一层会拒，所以改编好的核心表示。
+    // 一直在范围里，靠上下限看不出来；放过去的话，栈就不止那么多层了。
+    let mut program = wye_types::check_source("fn down(n: Int, depth: Int) -> Int requires depth >= 0 && depth <= 8 decreases depth calls 100 else -7 { if n <= 0 { return depth; } down(n - 1, depth - 1) } probe t(p: Str max 40, q: Str max 40) -> Int budget steps 1 total { let (Some(n), Some(d)) = (p.parse_int(), q.parse_int()) else { return -1; }; down(n, d) }").unwrap();
+    for less in [0, -1] {
+        let Some(ExprKind::Invoke(_, args)) = program.funcs[0].body.tail.as_mut().map(|e| &mut e.kind) else { panic!() };
+        let ExprKind::Binary(_, _, k) = &mut args[1].kind else { panic!() };
+        k.kind = ExprKind::Int(less);
+        assert!(chitin::check(program.clone()).is_err());
+        let t = Loaded::new(compile_typed(&program).unwrap());
+        assert_eq!([t.call(&["0", "2"]), t.call(&["1", "2"]), t.call(&["5", "2"]), t.call(&["1", "8"])], [int(2), Err(BROKEN), Err(BROKEN), Err(BROKEN)], "{less}");
+    }
+}
+
 #[test]
 fn only_probes_it_can_carry_become_machine_code() {
     let refused = |text: &str| compile(&admit(text).unwrap()).unwrap_err();
@@ -526,6 +661,12 @@ fn only_probes_it_can_carry_become_machine_code() {
     assert_eq!(Loaded::new(large).call(&["a,b"]), Ok(Datum::Int(2)));
     assert!(compile(&admit(&buffers(61)).unwrap()).is_ok());
     assert!(refused(&buffers(64)).contains("超过了 64 MB"));
+    // 调用自己的函数每多跑一层，它的缓冲区就要在栈上另存一份：帧才 1 MB 出头，层数一多加起来照样超过 64 MB。
+    let layers = |n: usize| format!("fn f(depth: Int) -> Int requires depth >= 0 && depth <= {n} decreases depth calls 70 else 0 {{ if depth <= 0 {{ return 0; }} let mut xs: [Str; max 65536] = []; xs.push(\"a\"); if f(depth - 1) > 5 {{ return 1; }} xs.len() }} probe t(p: Str max 1) -> Int budget steps 1 total {{ if p.is_empty() {{ f(1) }} else {{ f({n}) }} }}");
+    let deep = compile(&admit(&layers(40)).unwrap()).unwrap();
+    assert!(deep.frame < 2 << 20 && deep.stack > 40 << 20 && deep.stack < 42 << 20, "{} {}", deep.frame, deep.stack);
+    let why = refused(&layers(64));
+    assert!(why.contains("调用自己的函数要的栈太大了") && why.contains("超过了 64 MB"), "{why}");
 }
 
 /// 外面的函数交出来的东西，解释器那一层写不出来的几种：乱指的地址、切在字的中间、不是 0 也不是 1 的标记。

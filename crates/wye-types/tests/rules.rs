@@ -365,6 +365,7 @@ fn the_parser_and_checker_survive_hostile_shapes() {
 #[test]
 fn the_input_limit_is_the_same_in_both_places() {
     assert_eq!(wye_syntax::parser::MAX_INPUT, wye_core::cost::MAX_INPUT);
+    assert_eq!(wye_syntax::parser::MAX_RECUR_CALLS, wye_core::rules::MAX_RECUR_CALLS);
 }
 
 /// 契约里提到两个名字的那些条，写成“系数 × 参数 + … + 常数 ≤ 0”；只提到一个名字的还是范围。
@@ -568,4 +569,50 @@ fn own_types_become_a_table_and_numbers() {
     // 两个类型成员一模一样，也不是同一个类型。
     let twins = "struct Pair { left: Int, right: Int } struct Twin { left: Int, right: Int } fn sum(p: Pair) -> Int { p.left + p.right }";
     assert_eq!(check_source(&with(twins, "if sum(Twin { left: 1, right: 2 }) > 0 { } Finding::pass()")).unwrap_err().msg, "`sum` 的参数 `p` 要的是 Pair，这里是 Twin");
+}
+
+/// 调用自己的函数（S25）：核心表示里多一段——深度是第几个参数、从外面调用一次函数体最多走几遍、走完了交出什么。
+/// 调用自己的那一处还是一个普通的调用，指向它自己的编号。
+#[test]
+fn a_function_that_calls_itself_carries_its_depth_and_its_calls() {
+    use wye_core::expand::{self, Size, MAX_DEEP};
+    let down = |top: i64| format!("fn down(n: Int, depth: Int) -> Int requires n >= 0 && n <= 100 && depth >= 0 && depth <= {top} decreases depth calls 16 else 0 {{ if depth <= 0 {{ return n; }} down(n, depth - 1) }}");
+    let probe = |top: i64| format!("{} probe p(a: Str max 64) -> Int {{ down(a.len(), {top}) }}", down(top));
+    let program = check_source(&probe(8)).unwrap();
+    let text = print::program(&program).compact();
+    assert!(text.contains("(fn #0 down (params $1 $2) Int (contract (needs (within 0 100) (within 0 8))) (recur (decreases p1) (calls 16) (else 0)) (block Int (if Unit (<= $2 0) (block Never (return $1))) (value (invoke #0 $1 (- $2 1)))))"), "{text}");
+    assert!(text.contains("(block Int (value (invoke #0 (call Str.len $0) 8)))"), "{text}");
+    // 同一时刻最多几层在跑：深度的范围里有几个数。
+    assert!(program.uses_recursion());
+    assert_eq!((program.funcs[0].levels(), program.funcs[0].depths()), (Some(9), Some((0, 8))));
+    // 没有这种函数的程序，这几样都没有。
+    let plain = check_source("fn same(n: Int) -> Int { n } probe p(a: Str max 64) -> Int { same(a.len()) }").unwrap();
+    assert!(!plain.uses_recursion() && plain.funcs[0].recur.is_none() && plain.funcs[0].levels().is_none());
+
+    // 套了几层。函数体：块 1 层，里面最深的是 if → 它的块 → return → n，一共 5 层；调用自己的那一处是 调用 → 减 → depth，只有 4 层。
+    // 核对的时候函数只走一遍，所以程序是 块 → 调用 → 函数体，7 层；个数是 调用、.len()、a、8 四个（带契约的函数不接进来）。
+    // 执行的时候最多 9 层同时在跑，函数体的 5 层就有 9 份：9 × 5，再加外面那两层。
+    assert_eq!(expand::check(&program).map_err(|e| e.1.msg), Ok(Size { nodes: 4, depth: 7, deep: 9 * 5 + 2 }));
+    let deepest = check_source(&probe(64)).unwrap();
+    assert_eq!(expand::check(&deepest).map_err(|e| e.1.msg), Ok(Size { nodes: 4, depth: 7, deep: 65 * 5 + 2 }));
+    // 执行时的层数有自己的上限。函数体里一层套一层的 if：每个 if 连它的块是 2 层，k 个就是 2k + 4 层（最里面是 return → 调用 → 减 → depth），外面的块再 1 层。
+    let nested = |k: usize| format!("fn down(n: Int, depth: Int) -> Int requires n >= 0 && n <= 100 && depth >= 0 && depth <= 64 decreases depth calls 16 else 0 {{ if depth <= 0 {{ return n; }} {}return down(n, depth - 1);{} n }} probe p(a: Str max 64) -> Int {{ down(a.len(), 64) }}", "if n > 0 { ".repeat(k), " }".repeat(k));
+    // 65 × (2k + 5) + 2 不超过 2,048：k 最多 13。
+    const { assert!(65 * (2 * 13 + 5) + 2 <= MAX_DEEP && 65 * (2 * 14 + 5) + 2 > MAX_DEEP) };
+    assert_eq!(expand::check(&check_source(&nested(13)).unwrap()).map(|s| (s.depth, s.deep)).map_err(|e| e.1.msg), Ok((2 * 13 + 5 + 2, 65 * (2 * 13 + 5) + 2)));
+    let d = check_source(&nested(14)).unwrap_err();
+    assert!(d.msg.contains("函数 `down` 执行起来套得太深") && d.msg.contains(&format!("这里是 {}", 65 * (2 * 14 + 5))), "{}", d.msg);
+
+    // 它调用的别的函数照旧排在它前面；它调用自己不算绕圈。别的函数调用它，和调用哪个函数都一样。
+    let program = check_source(&format!("fn twice(n: Int) -> Int {{ down(n, 8) + down(n, 3) }} {} probe p(a: Str max 64) -> Int {{ twice(a.len()) + one() }} fn one() -> Int {{ 1 }}", down(8).replace("return n;", "return one();"))).unwrap();
+    let names: Vec<_> = program.funcs.iter().map(|f| (f.name.as_str(), f.recur.is_some())).collect();
+    assert_eq!(names, [("one", false), ("down", true), ("twice", false)]);
+    // 只有它自己调用自己、没有别人调用的函数，等于没有用到。
+    let d = check_source(&format!("{} probe p(a: Str max 64) -> Int {{ a.len() }}", down(8))).unwrap_err();
+    assert_eq!(d.msg, "函数 `down` 没有被调用过");
+    // 次数用完以后交出的值：类型就是函数的返回类型，`None` 这样的不用标注。
+    let opt = check_source("fn find(n: Int, depth: Int) -> Option<(Int, Str)> requires depth >= 0 && depth <= 8 decreases depth calls 4 else None { if depth <= 0 { return Some((n, \"x\")); } find(n, depth - 1) } probe p(a: Str max 64) -> Bool { find(a.len(), 8) == None }");
+    assert!(opt.is_err_and(|d| d.msg.contains("==")), "Option 不能用 == 比");
+    let opt = check_source("fn find(n: Int, depth: Int) -> Option<(Int, Str)> requires depth >= 0 && depth <= 8 decreases depth calls 4 else None { if depth <= 0 { return Some((n, \"x\")); } find(n, depth - 1) } probe p(a: Str max 64) -> Bool { match find(a.len(), 8) { Some(_) => true, None => false } }").unwrap();
+    assert!(print::program(&opt).compact().contains("(recur (decreases p1) (calls 4) (else (make None "));
 }

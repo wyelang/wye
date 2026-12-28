@@ -1,0 +1,172 @@
+// 算一个式子：整数、加减乘除、括号，乘除比加减先算，同一级的从左往右。
+// `1 + 2 * (3 - 4)` 是 -1。括号可以一层套一层——一个套着自己的东西，要靠调用自己的函数才读得出来。
+//
+// 调用自己的函数要写明两件事：最深几层（`decreases depth`：每调用自己一次，深度至少减 1，减到下限就不许再调用），
+// 最多跑几遍（`calls 256`：从外面调用一次，函数体最多跑这么多遍；用完了不再跑，交出 `else` 后面的那个值）。
+// 有了这两个数，它最坏多少步、最多用多少栈，才算得出来。
+//
+// 256 够用：每调用自己一次，前面都先读掉了一个括号或者一个运算符，256 字节的式子里它们到不了 256 个。
+// 核对的一方不知道这件事，它只认写着的这个数。
+
+// 算不出来的几种情况。
+enum CalcError {
+    Bad,          // 不成式子：该有数的地方没有数，括号没有合上，后面多出东西
+    TooDeep,      // 套得太深（64 层以上）
+    TooLong,      // 次数用完了（照上面说的，走不到这里）
+    TooBig,       // 中间有哪个数的绝对值超过一百万
+    DivByZero,    // 除以 0
+}
+
+fn digit(c: Int) -> Bool {
+    c >= b'0' && c <= b'9'
+}
+
+// 运算符是哪一级：加减 1，乘除 2。不是运算符是 0。
+fn level(c: Int) -> Int
+    ensures result >= 0 && result <= 2
+{
+    if c == b'+' || c == b'-' {
+        1
+    } else if c == b'*' || c == b'/' {
+        2
+    } else {
+        0
+    }
+}
+
+// 从第 at 个字节起读一个式子，只收不低于 min 这一级的运算符。交出（算出来的数，读到了第几个字节前面）。
+fn expr(text: Str max 256, at: Int, min: Int, depth: Int) -> Result<(Int, Int), CalcError>
+    requires at >= 0 && at <= 256 && min >= 1 && min <= 3 && depth >= 0 && depth <= 64
+    decreases depth
+    calls 256 else Err(CalcError::TooLong)
+{
+    if depth <= 0 {
+        return Err(CalcError::TooDeep);
+    }
+    // 先是一项：一个数，或者括号里的一个式子。它前面的空格跳过。
+    let mut start = text.len();
+    for i in at..text.len() {
+        if text[i] != b' ' {
+            start = i;
+            break;
+        }
+    }
+    if start >= text.len() {
+        return Err(CalcError::Bad);
+    }
+    let first = text[start];
+    let mut value = 0;
+    let mut pos = 0;
+    if first == b'(' {
+        match expr(text, start + 1, 1, depth - 1) {
+            Err(e) => {
+                return Err(e);
+            }
+            Ok((inner, next)) => {
+                // 调用自己交回来的数，核对的时候只知道是个整数：用之前自己再比一遍。
+                if inner > 1_000_000 || inner < -1_000_000 {
+                    return Err(CalcError::TooBig);
+                }
+                if next < 0 || next >= text.len() {
+                    return Err(CalcError::Bad);
+                }
+                if text[next] != b')' {
+                    return Err(CalcError::Bad);
+                }
+                value = inner;
+                pos = next + 1;
+            }
+        }
+    } else if digit(first) {
+        let mut end = text.len();
+        for i in start..text.len() {
+            if !digit(text[i]) {
+                end = i;
+                break;
+            }
+        }
+        let Some(digits) = text.substr(start, end - start) else {
+            return Err(CalcError::Bad);
+        };
+        let Some(n) = digits.parse_int() else {
+            return Err(CalcError::TooBig);
+        };
+        if n > 1_000_000 || n < 0 {
+            return Err(CalcError::TooBig);
+        }
+        value = n;
+        pos = end;
+    } else {
+        return Err(CalcError::Bad);
+    }
+    // 后面跟着的运算符，一个一个收：右边是一个只收更高一级的式子。
+    for _ in 0..256 {
+        let here = pos;
+        if here >= text.len() {
+            break;
+        }
+        let c = text[here];
+        if c == b' ' {
+            pos += 1;
+            continue;
+        }
+        let lv = level(c);
+        if lv < min {
+            break;
+        }
+        match expr(text, here + 1, lv + 1, depth - 1) {
+            Err(e) => {
+                return Err(e);
+            }
+            Ok((right, next)) => {
+                if right > 1_000_000 || right < -1_000_000 {
+                    return Err(CalcError::TooBig);
+                }
+                if next < 0 || next > 256 {
+                    return Err(CalcError::Bad);
+                }
+                let left = value;
+                let out = if c == b'+' {
+                    left + right
+                } else if c == b'-' {
+                    left - right
+                } else if c == b'*' {
+                    left * right
+                } else if right > 0 {
+                    left / right
+                } else if right < 0 {
+                    left / right
+                } else {
+                    return Err(CalcError::DivByZero);
+                };
+                if out > 1_000_000 || out < -1_000_000 {
+                    return Err(CalcError::TooBig);
+                }
+                value = out;
+                pos = next;
+            }
+        }
+    }
+    Ok((value, pos))
+}
+
+probe calc(line: Str max 256) -> Result<Int, CalcError>
+    budget steps 12_000_000
+    total
+{
+    match expr(line, 0, 1, 64) {
+        Err(e) => Err(e),
+        Ok((value, next)) => {
+            if next < 0 {
+                return Err(CalcError::Bad);
+            }
+            // 式子后面只能是空格。
+            for i in next..line.len() {
+                if line[i] != b' ' {
+                    return Err(CalcError::Bad);
+                }
+            }
+            Ok(value)
+        }
+    }
+}

@@ -43,6 +43,11 @@ pub const MAX_ONCE: usize = 64;
 pub const MAX_AXIOMS: usize = 8;
 /// 公理调用一次最多记这么多步。
 pub const MAX_AXIOM_STEPS: u64 = 1_000_000;
+/// 调用自己的函数，深度那个参数最大这么大（最小是 0）：同一时刻最多有这么多加一层在跑。
+/// 执行的一方照它留栈，所以不能大。只有探针能用，不下发到节点。
+pub const MAX_RECUR_DEPTH: i64 = 64;
+/// 调用自己的函数，从外面调用一次，函数体最多走这么多遍（`calls N` 里的 N 最大这么大）。
+pub const MAX_RECUR_CALLS: u64 = 1 << 20;
 
 /// 哪里不合规矩，怎么改。
 #[derive(Clone, Debug, PartialEq, Eq)]
