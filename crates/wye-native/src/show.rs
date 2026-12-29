@@ -3,7 +3,10 @@
 //! 这一段也是直接写成机器码的，跟在探针的机器码后面。它只用两个系统调用：`write` 和 `exit`。
 //! 它是给人试、给测试用的；探针正式的用法是编进别的程序里（[`crate::object`]）。
 //!
-//! 往外面给的缓冲区里写的探针换一种样子（[`filter`]）：从标准输入读文字，把写进缓冲区的字节写到标准输出，多用一个系统调用 `read`。
+//! 收一段文字、往一个字节的缓冲区里写的探针换一种样子（[`filter`]）：从标准输入读文字，把写进缓冲区的字节写到标准输出，多用一个系统调用 `read`。
+//! 往外写的探针别的样子还是从命令行拿文字，结果后面接着印出各个缓冲区里写了什么。
+//!
+//! 探针要的栈比系统给的那一块的一半还多的时候，程序自己带一块（一段全是零、能读能写的内存），这里一进来就把栈指针换过去。
 
 use wye_core::ty::Ty;
 
@@ -29,13 +32,34 @@ struct Show {
     lits: Vec<(Vec<u8>, Label)>,
 }
 
-/// 探针的机器码后面接上入口。交出整段机器码，和入口在第几个字节。
-pub fn program(native: &Native) -> R<(Vec<u8>, usize)> {
+/// 探针的机器码后面接上入口。交出整段机器码、入口在第几个字节、从 `room` 开始的那一块内存要多大、这一段自己在栈上留了多少字节。
+///
+/// 往外面给的缓冲区里写的探针，缓冲区放在从 `room` 开始的那一块里（能读能写，系统给的时候全是零）：
+/// 先是各个缓冲区的地址，一个挨一个，后面是缓冲区自己。没有缓冲区的探针用不到那一块。
+/// `stack` 是自己带的栈的顶：给了，就先换过去再做别的。
+pub fn program(native: &Native, room: u64, stack: Option<u64>) -> R<(Vec<u8>, usize, u64, u64)> {
     let (mut s, probe) = Show::after(native);
     let n = native.params.len() as i32;
+    let small = |n: u64| i32::try_from(n).map_err(|_| "放不下".to_string());
+    let place = |n: u64| i64::try_from(n).map_err(|_| "放不下".to_string());
+    let (mut places, mut end) = (Vec::new(), room + 8 * native.outs.len() as u64);
+    for out in &native.outs {
+        places.push(place(end)?);
+        end = out.words.checked_mul(8).and_then(|bytes| end.checked_add(bytes)).ok_or("放不下")?;
+    }
     // 栈上留出来的：各段文字（每段两个字），后面是放结果的地方。
+    // 有缓冲区要印的，再留一个字（印到第几个成员了）和最宽的那种成员的地方：成员是一个个抄到这里来印的。
     let result = 16 * n;
-    let room = (result + 8 * words(&native.ret)?.max(1) as i32 + 15) & !15;
+    let count = result + small(8 * words(&native.ret)?.max(1))?;
+    let mut held = count;
+    if !native.outs.is_empty() {
+        let mut widest = 1;
+        for out in &native.outs {
+            widest = widest.max(if out.item == Ty::Byte { 1 } else { words(&out.item)? });
+        }
+        held += 8 + small(8 * widest)?;
+    }
+    let (member, held) = (count + 8, (held + 15) & !15);
 
     let start = s.a.pos();
     let (usage, too_long, broken, bye) = (s.a.label(), s.a.label(), s.a.label(), s.a.label());
@@ -43,7 +67,10 @@ pub fn program(native: &Native) -> R<(Vec<u8>, usize)> {
     s.a.mov(Rbx, Rsp);
     s.a.alui_m(Alu::Cmp, at(Rbx, 0), n + 1);
     s.a.jcc(Cc::Ne, usage);
-    s.a.alui(Alu::Sub, Rsp, room);
+    if let Some(top) = stack {
+        s.a.movi(Rsp, place(top)?);
+    }
+    s.a.alui(Alu::Sub, Rsp, held);
     for i in 0..n {
         // 参数以一个零字节结尾：数到它为止。
         let (again, end) = (s.a.label(), s.a.label());
@@ -58,6 +85,14 @@ pub fn program(native: &Native) -> R<(Vec<u8>, usize)> {
         s.a.bind(end);
         s.a.store(at(Rsp, 16 * i + 8), Rdx);
     }
+    // 各个缓冲区的地址写在那一块的开头；探针的第三个参数指着它们。
+    if !places.is_empty() {
+        s.a.movi(Rdx, place(room)?);
+        for (i, at_) in places.iter().enumerate() {
+            s.a.movi(Rax, *at_);
+            s.a.store(at(Rdx, small(8 * i as u64)?), Rax);
+        }
+    }
     s.a.lea(Rdi, at(Rsp, 0));
     s.a.lea(Rsi, at(Rsp, result));
     s.a.call(probe);
@@ -65,6 +100,43 @@ pub fn program(native: &Native) -> R<(Vec<u8>, usize)> {
     s.a.jcc(Cc::Ne, too_long);
     s.value(&native.ret, result)?;
     s.say("\n");
+    // 各个缓冲区里写了什么，一行一个：`名字 = [成员, 成员]`。字节印成数。
+    for (out, from) in native.outs.iter().zip(&places) {
+        let (again, first, done) = (s.a.label(), s.a.label(), s.a.label());
+        s.say(&format!("{} = [", out.name));
+        s.a.storei(at(Rsp, count), 0);
+        s.a.bind(again);
+        s.a.load(Rax, at(Rsp, count));
+        s.a.movi(Rcx, *from);
+        s.a.alu_m(Alu::Cmp, Rax, at(Rcx, 0));
+        s.a.jcc(Cc::Ae, done);
+        // 个数那个字是探针写的。照类型上写的最多几个再比一遍：不管它是多少，读的都是这个缓冲区自己的那一块。
+        s.a.alui(Alu::Cmp, Rax, small(u64::from(out.max))?);
+        s.a.jcc(Cc::Ae, done);
+        s.a.test(Rax, Rax);
+        s.a.jcc(Cc::E, first);
+        s.say(", ");
+        s.a.bind(first);
+        s.a.load(Rax, at(Rsp, count));
+        s.a.movi(Rcx, *from);
+        if out.item == Ty::Byte {
+            s.a.loadb(Rax, at2(Rcx, Rax, 8));
+            s.a.store(at(Rsp, member), Rax);
+            s.value(&Ty::Int, member)?;
+        } else {
+            let width = words(&out.item)?;
+            s.a.imuli(Rax, Rax, small(8 * width)?);
+            s.a.lea(Rsi, at2(Rcx, Rax, 8));
+            s.a.lea(Rdi, at(Rsp, member));
+            s.a.movi(Rcx, place(width)?);
+            s.a.rep_movsq();
+            s.value(&out.item, member)?;
+        }
+        s.a.alui_m(Alu::Add, at(Rsp, count), 1);
+        s.a.jmp(again);
+        s.a.bind(done);
+        s.say("]\n");
+    }
     s.a.movi(Rdi, 0);
     s.a.bind(bye);
     s.a.movi(Rax, 60);
@@ -94,17 +166,17 @@ pub fn program(native: &Native) -> R<(Vec<u8>, usize)> {
 
     s.writer(s.out, 1, bye);
     s.integer();
-    Ok((s.finish()?, start))
+    Ok((s.finish()?, start, if native.outs.is_empty() { 0 } else { end - room }, held as u64))
 }
 
 /// 从标准输入读、往标准输出写的那一种：探针正好收一段文字、往一个字节的缓冲区里写。
 ///
 /// 读进来的、写出去的都放在从 `room` 开始的那一块内存里（能读能写，系统给的时候全是零）。
-/// 交出整段机器码、入口在第几个字节、那一块要多大。
+/// 交出整段机器码、入口在第几个字节、那一块要多大、这一段自己在栈上留了多少字节。`stack` 同 [`program`]。
 ///
 /// 探针给出的结果印到标准错误输出，不混进写出去的字节里。给出 `Err`、`None` 的时候标准输出上一个字节也不写：
 /// 接着用它的程序拿到的要么是完整的，要么什么都没有。
-pub fn filter(native: &Native, room: u64) -> R<(Vec<u8>, usize, u64)> {
+pub fn filter(native: &Native, room: u64, stack: Option<u64>) -> R<(Vec<u8>, usize, u64, u64)> {
     let ([max], [out]) = (&native.params[..], &native.outs[..]) else { return Err("这个探针不是收一段文字、往一个缓冲区里写".into()) };
     // 多留一个字节：读得满它，就是太长了。后面依次是：文字在哪里、多长，缓冲区在哪里，缓冲区自己。
     let texts = room + (max + 1).next_multiple_of(8);
@@ -120,7 +192,11 @@ pub fn filter(native: &Native, room: u64) -> R<(Vec<u8>, usize, u64)> {
     // 命令行上什么也不收。
     s.a.alui_m(Alu::Cmp, at(Rsp, 0), 1);
     s.a.jcc(Cc::Ne, usage);
-    s.a.alui(Alu::Sub, Rsp, (8 * words(&native.ret)?.max(1) as i32 + 15) & !15);
+    if let Some(top) = stack {
+        s.a.movi(Rsp, place(top)?);
+    }
+    let held = (8 * words(&native.ret)?.max(1) as i32 + 15) & !15;
+    s.a.alui(Alu::Sub, Rsp, held);
 
     // 读到完，或者读到比最长的还多一个字节。Rbx 是已经读了多少。
     let (again, read_all) = (s.a.label(), s.a.label());
@@ -201,7 +277,7 @@ pub fn filter(native: &Native, room: u64) -> R<(Vec<u8>, usize, u64)> {
     s.writer(s.out, 2, bye);
     s.writer(bytes_out, 1, bye);
     s.integer();
-    Ok((s.finish()?, start, end - room))
+    Ok((s.finish()?, start, end - room, held as u64))
 }
 
 impl Show {

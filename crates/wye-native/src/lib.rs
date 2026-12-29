@@ -31,7 +31,7 @@ use chitin::Admitted;
 use wye_core::ir::Program;
 use wye_core::ty::Ty;
 
-pub use elf::{executable, object, MAX_OWN_STACK};
+pub use elf::{executable, object, reads_input, MAX_OWN_STACK};
 pub use lower::{laid, words, BROKEN, MAX_FRAME, OK, TOO_LONG};
 
 /// 探针用到的一个外面的函数：一条公理。照 System V 的调用约定，它是

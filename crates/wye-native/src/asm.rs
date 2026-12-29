@@ -505,6 +505,14 @@ mod tests {
             c(|a| a.mov(R9, R8), &[0x4D, 0x89, 0xC1], "mov r9,r8"),
             c(|a| a.alui_m(Alu::Cmp, at(Rsp, 0), 1), &[0x48, 0x81, 0xBC, 0x24, 0, 0, 0, 0, 1, 0, 0, 0], "cmp QWORD PTR [rsp+0x0],0x1"),
             c(|a| a.lea(Rdx, at(Rdi, 16)), &[0x48, 0x8D, 0x97, 16, 0, 0, 0], "lea rdx,[rdi+0x10]"),
+            // 自己带栈的程序换栈、把缓冲区一个成员一个成员印出来用到的那几种。
+            c(|a| a.movi(Rsp, 0x4800_0000), &[0x48, 0xC7, 0xC4, 0, 0, 0, 0x48], "mov rsp,0x48000000"),
+            c(|a| a.store(at(Rdx, 8), Rax), &[0x48, 0x89, 0x82, 8, 0, 0, 0], "mov QWORD PTR [rdx+0x8],rax"),
+            c(|a| a.alu_m(Alu::Cmp, Rax, at(Rcx, 0)), &[0x48, 0x3B, 0x81, 0, 0, 0, 0], "cmp rax,QWORD PTR [rcx+0x0]"),
+            c(|a| a.loadb(Rax, at2(Rcx, Rax, 8)), &[0x48, 0x0F, 0xB6, 0x84, 0x01, 8, 0, 0, 0], "movzx rax,BYTE PTR [rcx+rax*1+0x8]"),
+            c(|a| a.lea(Rsi, at2(Rcx, Rax, 8)), &[0x48, 0x8D, 0xB4, 0x01, 8, 0, 0, 0], "lea rsi,[rcx+rax*1+0x8]"),
+            c(|a| a.storei(at(Rsp, 16), 0), &[0x48, 0xC7, 0x84, 0x24, 16, 0, 0, 0, 0, 0, 0, 0], "mov QWORD PTR [rsp+0x10],0x0"),
+            c(|a| a.alui_m(Alu::Add, at(Rsp, 16), 1), &[0x48, 0x81, 0x84, 0x24, 16, 0, 0, 0, 1, 0, 0, 0], "add QWORD PTR [rsp+0x10],0x1"),
         ]
     }
 

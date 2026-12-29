@@ -347,7 +347,14 @@ fn native(args: &[String]) -> ExitCode {
                     wye_core::ty::Ty::Option(..) => "；给出 None 的时候什么也不写，以 3 结束",
                     _ => "",
                 };
-                lines.extend(native.outs.iter().map(|out| format!("    从标准输入读，把写进 {} 的字节写到标准输出{failed}", out.name)));
+                if wye_native::reads_input(&native) {
+                    lines.extend(native.outs.iter().map(|out| format!("    从标准输入读，把写进 {} 的字节写到标准输出{failed}", out.name)));
+                } else {
+                    lines.extend(native.outs.iter().map(|out| format!("    结果后面接着印出写进 {} 的东西", out.name)));
+                }
+                if native.stack > wye_native::MAX_OWN_STACK {
+                    lines.push("    要的栈比系统给的那一块的一半还多：程序自己带着一块栈，一进来就换过去".into());
+                }
             }
             for (i, out) in native.outs.iter().enumerate().filter(|_| !exe) {
                 lines.push(format!("    要外面给的缓冲区 {}（第三个参数指着的第 {i} 个地址）：{} 字节", out.name, size(out.words * 8)));

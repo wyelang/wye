@@ -321,15 +321,28 @@ fn a_probe_becomes_machine_code_without_going_through_rust() {
     assert!(out.contains("made.o（Linux 程序，x86-64，") && out.contains("\n    入口：机器码 "), "{out}");
     let file = std::fs::read(&made).unwrap();
     assert!(file.starts_with(b"\x7fELF\x02\x01\x01") && file[16..20] == [2, 0, 62, 0] && file.len() < 8192, "{}", file.len());
-    // 往外写字节的探针：出来的程序从标准输入读、往标准输出写；只有一段文字、一个字节缓冲区的那一种放得进去。
+    // 一段文字进、一个字节的缓冲区出的探针：出来的程序从标准输入读、往标准输出写。
     let (code, out, err) = wye(&["native", "examples/probes/tokens.wye", "--exe", "-o", &made]);
     assert_eq!((code, err.as_str()), (0, ""), "{out}");
     assert!(out.ends_with("    从标准输入读，把写进 out 的字节写到标准输出；给出 Err 的时候什么也不写，以 3 结束\n"), "{out}");
     std::fs::remove_file(&made).unwrap();
     let ints = scratch("ints.wye", b"probe ints(p: Str max 9, out: &mut [Int; max 3]) -> Int budget steps 100, bytes 1K total { if p.is_empty() { out.push(1); } out.len() }");
-    let (code, _, err) = wye(&["native", &ints, "--exe", "-o", &made]);
-    assert!(code == 1 && err.contains("只收一种样子") && !Path::new(&made).exists(), "{err}");
+    // 往外写的探针别的样子：文字还是从命令行拿，结果后面接着印出缓冲区里写了什么。
+    let (code, out, err) = wye(&["native", &ints, "--exe", "-o", &made]);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    assert!(out.ends_with("    结果后面接着印出写进 out 的东西
+") && !out.contains("标准输入") && !out.contains("自己带着一块栈"), "{out}");
+    std::fs::remove_file(&made).unwrap();
     std::fs::remove_file(&ints).unwrap();
+    // 要的栈比系统给的那一块的一半还多的：程序自己带着一块，命令行说出来。
+    let wide = scratch("wide.wye", b"probe wide(p: Str max 9) -> Int budget steps 100, bytes 8M total { let mut xs: [Int; max 1M] = []; if p.is_empty() { xs.push(1); } xs.len() }");
+    let (code, out, err) = wye(&["native", &wide, "--exe", "-o", &made]);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    assert!(out.ends_with("    要的栈比系统给的那一块的一半还多：程序自己带着一块栈，一进来就换过去
+"), "{out}");
+    assert!(std::fs::read(&made).unwrap().len() < 8192);
+    std::fs::remove_file(&made).unwrap();
+    std::fs::remove_file(&wide).unwrap();
     for args in [&["native"][..], &["native", passwd], &["native", "-o", &made], &["native", passwd, "--fast", "-o", &made], &["native", passwd, fstab, "--exe", "-o", &made]] {
         assert_eq!(wye(args).0, 2, "{args:?}");
     }

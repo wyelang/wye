@@ -37,6 +37,21 @@ mod os {
         // 0x8000：整块还回去。
         VirtualFree(at.cast(), 0, 0x8000);
     }
+
+    /// 要一块能读写的内存。
+    pub unsafe fn room(size: usize) -> *mut u8 {
+        let at = VirtualAlloc(std::ptr::null_mut(), size, 0x3000, 4).cast::<u8>();
+        assert!(!at.is_null(), "要不到内存");
+        at
+    }
+
+    /// 整块改成只能读，头尾各 `edge` 个字节改成碰不得。
+    pub unsafe fn fence(at: *mut u8, size: usize, edge: usize) {
+        let mut old = 0;
+        // 2：只能读；1：碰不得。
+        let done = VirtualProtect(at.cast(), size, 2, &mut old) != 0 && VirtualProtect(at.cast(), edge, 1, &mut old) != 0 && VirtualProtect(at.add(size - edge).cast(), edge, 1, &mut old) != 0;
+        assert!(done, "改不了内存的权限");
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -60,6 +75,20 @@ mod os {
 
     pub unsafe fn free(at: *mut u8, size: usize) {
         munmap(at.cast(), size.max(1));
+    }
+
+    /// 要一块能读写的内存。
+    pub unsafe fn room(size: usize) -> *mut u8 {
+        let at = mmap(std::ptr::null_mut(), size, 3, 0x22, -1, 0);
+        assert!(at as isize != -1, "要不到内存");
+        at.cast()
+    }
+
+    /// 整块改成只能读，头尾各 `edge` 个字节改成碰不得。
+    pub unsafe fn fence(at: *mut u8, size: usize, edge: usize) {
+        // 1：只能读；0：碰不得。
+        let done = mprotect(at.cast(), size, 1) == 0 && mprotect(at.cast(), edge, 0) == 0 && mprotect(at.add(size - edge).cast(), edge, 0) == 0;
+        assert!(done, "改不了内存的权限");
     }
 }
 
@@ -114,6 +143,10 @@ extern "sysv64" fn bridge(args: *const u64, out: *mut u64, info: *const Info, rs
         fault(format!("调用的那一刻栈没有对齐：{rsp:#x}"));
     }
     let given = unsafe { std::slice::from_raw_parts(args, info.called.arg_words as usize) };
+    // 给外面的只能是探针自己算出来的：它进来之前栈上有什么（测试里是记号），不该到外面的函数手里。
+    if given.contains(&UNTOUCHED) {
+        fault("给它的参数里有探针进来之前栈上的东西".into());
+    }
     let room = unsafe { std::slice::from_raw_parts_mut(out, info.called.out_words as usize) };
     if room.iter().any(|w| *w != 0) {
         fault("放结果的地方进来的时候不是零".into());
@@ -269,6 +302,24 @@ pub mod raw {
         }
     }
 
+    /// 收一段文字，交 `Option<Str>`：三个字。
+    pub extern "sysv64" fn maybe(args: *const u64, out: *mut u64) {
+        let (at, len) = unsafe { (*args, *args.add(1)) };
+        let words: [u64; 3] = match MODE.load(Relaxed) {
+            // 有：开头的两个字节。
+            0 => [1, at, len.min(2)],
+            // 有，可是指着别处、比说好的长、比给它的长。
+            1 => [1, ELSEWHERE.as_ptr() as u64, 3],
+            2 => [1, at, 9],
+            3 => [1, at, len + 1],
+            // 没有：后面两个字里是什么都行。
+            4 => [0, 0xdead_0000, 5],
+            5 => [0, ELSEWHERE.as_ptr() as u64, 3],
+            _ => [0, at, len + 1],
+        };
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), out, 3) }
+    }
+
     /// 交出 `(Bool, Option<Int>, Result<Int, Bool>)`：五个字。
     pub extern "sysv64" fn flags(_: *const u64, out: *mut u64) {
         let words: [u64; 5] = match MODE.load(Relaxed) {
@@ -291,6 +342,43 @@ pub mod raw {
 const UNTOUCHED: u64 = 0x5A5A_5A5A_A5A5_A5A5;
 /// 说好的栈用量下面再多留这么多个字：真用超了也只是写在这里面，测试能看出来，而不是写坏别的东西。
 const SPARE: usize = 8192;
+
+/// 一页内存多大。
+const PAGE: usize = 4096;
+
+/// 给探针的一段文字，单独放在一块内存里：前后各挨着一页碰不得的，中间只能读。
+/// 探针多读一个字节、往文字里写一个字节，进程当场就死——它碰的只能是给它的那几个字节。
+struct Fenced {
+    base: *mut u8,
+    size: usize,
+    at: *const u8,
+    len: usize,
+}
+
+impl Fenced {
+    /// `front`：文字贴着前面那一页放（往前多读一个字节就碰到）；不然贴着后面那一页（往后多读一个就碰到）。
+    fn new(bytes: &[u8], front: bool) -> Fenced {
+        let room = bytes.len().div_ceil(PAGE).max(1) * PAGE;
+        let size = room + 2 * PAGE;
+        unsafe {
+            let base = os::room(size);
+            let at = if front { base.add(PAGE) } else { base.add(PAGE + room - bytes.len()) };
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len());
+            os::fence(base, size, PAGE);
+            Fenced { base, size, at, len: bytes.len() }
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.at, self.len) }
+    }
+}
+
+impl Drop for Fenced {
+    fn drop(&mut self) {
+        unsafe { os::free(self.base, self.size) }
+    }
+}
 
 /// 装进内存、可以调用的探针。
 pub struct Loaded {
@@ -351,8 +439,37 @@ impl Loaded {
 
     /// 同上，另外交出它往外面给的缓冲区里写的东西。
     pub fn fill(&self, texts: &[&str]) -> Result<Made, u64> {
-        assert_eq!(texts.len(), self.native.params.len());
-        let given: Vec<[usize; 2]> = texts.iter().map(|t| [t.as_ptr() as usize, t.len()]).collect();
+        self.fill_at(texts, false)
+    }
+
+    /// 同上。每段文字都单独放在两页碰不得的内存中间（[`Fenced`]），`front` 说贴着哪一头。
+    pub fn fill_at(&self, texts: &[&str], front: bool) -> Result<Made, u64> {
+        let fenced: Vec<Fenced> = texts.iter().map(|t| Fenced::new(t.as_bytes(), front)).collect();
+        // 抄过去的还是原来那些字节，所以还是文字。
+        let texts: Vec<&str> = fenced.iter().map(|f| unsafe { std::str::from_utf8_unchecked(f.bytes()) }).collect();
+        let texts = &texts[..];
+        let (status, out, outs) = self.run(&texts.iter().map(|t| [t.as_ptr() as usize, t.len()]).collect::<Vec<_>>());
+        let width = self.native.out_words as usize;
+        // 没有结果的那一次也读一遍：里面的东西不作数，可是照样得是好好的、没有写到外面去。
+        let filled = self.native.outs.iter().zip(&outs).map(|(o, w)| self.filled(o, w, texts)).collect();
+        if status != wye_native::OK {
+            return Err(status);
+        }
+        // 帧是清成零以后才用的：交出来的字里，连标记说“没有”、谁也不该看的那几个，也不会是探针进来之前栈上的东西。
+        assert!(!out[1..=width].contains(&UNTOUCHED), "交出来的结果里有探针进来之前栈上的东西");
+        Ok((self.datum(&self.native.ret, &out[1..=width], texts), filled))
+    }
+
+    /// 给它的不一定是文字（调用的一方不守约定）：只看它交回来的那个数，结果不读。
+    /// 量的是另一件事——不管给它什么字节，它读的都只是给它的那一段。
+    pub fn poke(&self, texts: &[&[u8]], front: bool) -> u64 {
+        let fenced: Vec<Fenced> = texts.iter().map(|t| Fenced::new(t, front)).collect();
+        self.run(&fenced.iter().map(|f| [f.at as usize, f.len]).collect::<Vec<_>>()).0
+    }
+
+    /// 真的调用一次。交出它交回来的那个数、放结果的地方、各个缓冲区（两头各多一个字的记号）。
+    fn run(&self, given: &[[usize; 2]]) -> (u64, Vec<u64>, Vec<Vec<u64>>) {
+        assert_eq!(given.len(), self.native.params.len());
         // 放结果的地方两头各多留一个字，里面是记号：写到外面去了看得出来。
         let width = self.native.out_words as usize;
         let mut out = vec![UNTOUCHED; width + 2];
@@ -374,13 +491,13 @@ impl Loaded {
         assert!(used <= promised, "栈用了 {} 字节，说好的是最多 {}", used * 8, self.native.stack);
         // 帧是进去就开好、清成零的，所以不管走哪条路，至少用到帧那么深。
         assert!(used as u64 * 8 > self.native.frame, "栈只用了 {} 字节，帧就有 {}", used * 8, self.native.frame);
+        // 帧里的每一个字都清过：从栈顶往下，返回地址、存下的寄存器、整个帧，没有一个字还是进来之前的记号。
+        // 从栈顶往下：返回地址、存下的 Rbp、帧的各个字。
+        let frame = self.native.frame as usize / 8 + 2;
+        assert!(!stack[stack.len() - frame..].contains(&UNTOUCHED), "帧里有没清过的字");
+
         self.deepest.fetch_max((used as u64 - 1) * 8, std::sync::atomic::Ordering::Relaxed);
-        // 没有结果的那一次也读一遍：里面的东西不作数，可是照样得是好好的、没有写到外面去。
-        let filled = self.native.outs.iter().zip(&outs).map(|(o, w)| self.filled(o, w, texts)).collect();
-        if status != wye_native::OK {
-            return Err(status);
-        }
-        Ok((self.datum(&self.native.ret, &out[1..=width], texts), filled))
+        (status, out, outs)
     }
 
     /// 读一个往里写过的缓冲区。没有放东西的地方一个字节都不该动过。
@@ -396,6 +513,7 @@ impl Loaded {
         }
         let width = words(&o.item).unwrap() as usize;
         assert!(members[count * width..].iter().all(|w| *w == UNTOUCHED), "缓冲区 {} 没有放东西的地方被写过", o.name);
+        assert!(!members[..count * width].contains(&UNTOUCHED), "写进缓冲区 {} 的成员里有探针进来之前栈上的东西", o.name);
         Filled::Items((0..count).map(|i| self.datum(&o.item, &members[i * width..(i + 1) * width], texts)).collect())
     }
 

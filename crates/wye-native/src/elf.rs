@@ -59,11 +59,22 @@ impl Bytes {
     }
 }
 
-/// 自己就能跑的程序，探针最多用这么多栈：4 MB。系统给主线程的通常是 8 MB，留一半。
+/// 自己就能跑的程序，探针用的栈不超过这么多（4 MB）就用系统给主线程的那一块：通常是 8 MB，留一半。
+/// 超过的，程序自己带一块（见 [`STACK_TOP`]）。
 pub const MAX_OWN_STACK: u64 = 4 << 20;
 
-/// 往外写字节的那一种，读进来的和写出去的放在这里：离机器码远远的一块，能读能写、不能执行。
+/// 外面给的缓冲区（和从标准输入读进来的文字）放在这里：离机器码远远的一块，能读能写、不能执行。
 const ROOM: u64 = 0x1000_0000;
+/// 那一块最多到这里：512 MB。
+const ROOM_END: u64 = 0x3000_0000;
+/// 程序自己带的栈，顶在这里，往下要多少开多少（探针要的，加上入口那一段自己用的，再多留一页）。
+/// 它下面紧挨着的地方什么都没有：真用超了是当场出错，不是写坏别的东西。
+const STACK_TOP: u64 = 0x4800_0000;
+
+/// 这个探针出成自己就能跑的程序，是不是从标准输入读、往标准输出写的那一种：正好收一段文字、往一个字节的缓冲区里写。
+pub fn reads_input(native: &Native) -> bool {
+    native.params.len() == 1 && native.outs.len() == 1 && native.outs[0].item == wye_core::ty::Ty::Byte
+}
 
 /// 一个自己就能跑的 Linux 程序（x86-64，静态的，不依赖任何库）：
 /// 命令行上给它探针的各段文字，它把结果印出来。
@@ -71,8 +82,12 @@ const ROOM: u64 = 0x1000_0000;
 /// 结束时的状态：0 是有结果；1 是有一段文字太长（印 `TooLong`）；2 是没有结果（印 `Broken`）；
 /// 64 是参数的个数不对；74 是印不出去。
 ///
-/// 探针收一段文字、往一个字节的缓冲区里写的话，出来的是另一种：从标准输入读，把缓冲区里的字节写到标准输出，
+/// 探针收一段文字、往一个字节的缓冲区里写的话（[`reads_input`]），出来的是另一种：从标准输入读，把缓冲区里的字节写到标准输出，
 /// 结果印到标准错误输出。状态多两个：3 是探针给出了 `Err`（标准输出上什么也没有）；65 是读进来的不是 UTF-8（印 `NotUtf8`）。
+///
+/// 往外写的探针别的样子：照旧从命令行收文字、印出结果，后面接着一行一个印出各个缓冲区里写了什么（`名字 = [成员, …]`）。
+///
+/// 探针要的栈超过 [`MAX_OWN_STACK`] 的，程序自己带一块那么大的栈，一进来就换过去；不超过的，出来的文件和以前一个字节不差。
 pub fn executable(native: &Native) -> R<Vec<u8>> {
     if let Some(called) = native.outside.first() {
         return Err(format!(
@@ -80,27 +95,18 @@ pub fn executable(native: &Native) -> R<Vec<u8>> {
             native.name, called.name, called.name
         ));
     }
-    let filter = !native.outs.is_empty();
-    if filter && !(native.params.len() == 1 && native.outs.len() == 1 && native.outs[0].item == wye_core::ty::Ty::Byte) {
+    // 系统给主线程的那一块栈通常是 8 MB：探针要的比它的一半还多，就换到自己带的一块上去跑。
+    let own = (native.stack > MAX_OWN_STACK).then_some(STACK_TOP);
+    let (code, start, room, held) = if reads_input(native) { show::filter(native, ROOM, own)? } else { show::program(native, ROOM, own)? };
+    if room > ROOM_END - ROOM {
         return Err(format!(
-            "{} 往外面给的缓冲区里写：自己就能跑的程序是从标准输入读、往标准输出写的，所以只收一种样子——收一段文字，写一个成员是 Byte 的缓冲区。别的出给链接器的文件（不带 --exe）",
-            native.name
+            "{} 要外面给的缓冲区一共 {} 字节：自己就能跑的程序里最多放 512 MB。出给链接器的文件（不带 --exe），或者把缓冲区的 max 写小一些",
+            native.name, room
         ));
     }
-    // 这个程序用的是系统给主线程的那一块栈（Linux 上通常 8 MB），自己不另开：帧比它大的探针跑起来就是崩掉，所以不出。
-    if native.stack > MAX_OWN_STACK {
-        return Err(format!(
-            "{} 最多要用 {} 字节的栈：自己就能跑的程序用的是系统给的那一块（通常 8 MB），放不下。出给链接器的文件（不带 --exe），接进一个自己备好了这么大的栈的程序里；或者把缓冲区的 max 写小一些",
-            native.name, native.stack
-        ));
-    }
-    let (code, start, room) = if filter {
-        show::filter(native, ROOM)?
-    } else {
-        let (code, start) = show::program(native)?;
-        (code, start, 0)
-    };
-    let segments = if filter { 3 } else { 2 };
+    // 自己带的栈有多大：探针最多用的、调用它时压的返回地址、入口那一段自己留的和印东西时用的，再多留一页，凑成整页。
+    let stack = (native.stack + 8 + held + 256 + 0x1000).next_multiple_of(0x1000);
+    let segments = 2 + usize::from(room > 0) + usize::from(own.is_some());
     let at = HEADER + segments * SEGMENT;
     let total = (at + code.len()) as u64;
     let mut f = Bytes::default();
@@ -115,18 +121,21 @@ pub fn executable(native: &Native) -> R<Vec<u8>> {
     f.u64(total);
     f.u64(total);
     f.u64(0x1000);
-    if filter {
-        if BASE + total > ROOM {
-            return Err(format!("{} 的机器码太长了", native.name));
+    if BASE + total > ROOM {
+        return Err(format!("{} 的机器码太长了", native.name));
+    }
+    // 读写用的那一块、自己带的栈：文件里一个字节也不占，系统给的时候全是零。能读、能写，不能执行。
+    for (at, size) in [(ROOM, room), (STACK_TOP - stack, if own.is_some() { stack } else { 0 })] {
+        if size == 0 {
+            continue;
         }
-        // 读写用的那一块：文件里一个字节也不占，系统给的时候全是零。能读、能写，不能执行。
         f.u32(1);
         f.u32(6);
         f.u64(0);
-        f.u64(ROOM);
-        f.u64(ROOM);
+        f.u64(at);
+        f.u64(at);
         f.u64(0);
-        f.u64(room);
+        f.u64(size);
         f.u64(0x1000);
     }
     // 栈不能执行。

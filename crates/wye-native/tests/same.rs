@@ -101,6 +101,12 @@ const WRITTEN: &[&str] = &[
     r#"struct Pair { left: Str, right: Str } struct Line { key: Pair, n: Int, flag: Bool } enum Shape { Dot, Wide(Str, Int, Str), Thin(Bool) } enum Wrap { Only(Int, Str) }
        fn pick<T>(first: Bool, a: T, b: T) -> T { if first { a } else { b } }
        probe records(p: Str max 60) -> (Shape, Wrap, Line, Option<Pair>) budget steps 1 total { let pair = match p.split_once("=") { Some((l, r)) => Pair { left: l, right: r }, None => Pair { left: p, right: "" } }; let line = Line { key: pair, n: pair.left.len(), flag: pair.right.is_empty() }; let mut shape = Shape::Dot; if line.flag { shape = Shape::Thin(line.n > 3); } else if line.n > 0 { shape = Shape::Wide(line.key.left, line.n, line.key.right); } let Wrap::Only(n, t) = Wrap::Only(line.n, line.key.right); let all = [pair, Pair { left: t, right: pair.left }]; let chosen = pick(line.flag, all[0], all[1]); (shape, Wrap::Only(n + 1, chosen.left), Line { key: chosen, n: -n, flag: !line.flag }, if n > 2 { Some(all[1]) } else { None }) }"#,
+    // 赋值的右边念到的正是被赋值的那个变量：先算完，再搬过去。
+    r#"struct Pair { left: Str, right: Str } probe swapped(p: Str max 40) -> (Pair, Int) budget steps 1 total { let mut pair = match p.split_once("=") { Some((l, r)) => Pair { left: l, right: r }, None => Pair { left: p, right: "" } }; pair = Pair { left: pair.right, right: pair.left }; let mut n = p.len(); n = n - n / 2; (pair, n) }"#,
+    // 调用的参数里又调用同一个函数：各个参数都算完了才放进去，先算的不会被后算的那一次调用冲掉。
+    r#"fn less(a: Int, b: Int) -> Int { a - b } probe nested_calls(p: Str max 40) -> (Int, Int) budget steps 1 total { let n = p.len(); (less(less(n, 3), less(2, n)), less(less(less(n, 1), less(n, 2)), less(1, less(n, n)))) }"#,
+    // 按 `\r` 切开以后再按行走：换行正好在一段的头一个字节上，它前面（已经不是这一段的）是 `\r`。
+    r#"probe inner_lines(p: Str max 80) -> (Int, Int, Str) budget steps 1 total { let mut n = 0; let mut bytes = 0; let mut last = ""; for part in p.split("\r") { for line in part.lines() { n += 1; bytes += line.len(); last = line; } } (n, bytes, last) }"#,
 ];
 
 /// 用了公理的探针。外面的那几个函数见 [`outside`]。
@@ -145,6 +151,9 @@ const TRUSTING: &[&str] = &[
     // 参数里套着的文字：在 Option 里、在元组里、在 Result 里。交出来的是其中一段，哪一段在要到跑的时候才知道。
     r#"axiom fn n_first(which: Option<Str> max 40, pair: (Int, Str) max 40, r: Result<Str, Int> max 40) -> Str max 40 budget steps 9;
        probe nested_texts(p: Str max 40, q: Str max 40) -> (Str, Str) budget steps 1 total { let which = if p.starts_with("a") { Some(p) } else { None }; let r: Result<Str, Int> = if q.is_empty() { Err(7) } else { Ok(q.trim()) }; (n_first(which, (1, "写在程序里的"), r), n_first(None, (2, p), Err(0))) }"#,
+    // 保证的两头正好踩到：交出来的数等于上限、等于下限都算守住了，多一个才不算。
+    r#"axiom fn n_top(a: Int) -> Int ensures result >= -3 && result <= 3 budget steps 3;
+       probe edges(p: Str max 40) -> (Int, Int) budget steps 1 total { let n = match p.parse_int() { Some(n) if n >= -9 && n <= 9 => n, _ => 3 }; (n_top(n), n_top(0 - n)) }"#,
 ];
 
 /// 保证里的关系要用两个字宽的数来算的：一个字宽算，最小的整数减最小的整数会绕回来，看上去像是守住了。
@@ -173,6 +182,8 @@ fn outside(name: &str, args: &[Datum]) -> Option<Datum> {
         ("n_near", [Datum::Int(a)]) => Datum::Int(a.wrapping_add(a.wrapping_add(6).rem_euclid(13) - 6)),
         // `a` 的一半的相反数；`a` 是 0 的时候交出最小的整数——乘上 -2 正好是高的那个字里的 1。
         ("n_twice", [Datum::Int(a)]) => Datum::Int(if *a == 0 { i64::MIN } else { -(a / 2) }),
+        // 保证的是 -3 到 3；交出来的最远到 ±4：正好踩在两头上的算守住了，多一个才不算。
+        ("n_top", [Datum::Int(a)]) => Datum::Int((*a).clamp(-4, 4)),
         _ => return gen::outside(name, args),
     })
 }
@@ -190,6 +201,8 @@ const HARD: &[&str] = &[
     "a\r\n\r\nb\r\nc", "0", "7", "-0", "+0", "+", "-", "+-1", "--1", "1-", "00012", "-00012", "+5", " 5", "5 ", "1", "2", "3", "-1", "9223372036854775807", "9223372036854775808", "-9223372036854775808", "-9223372036854775809", "+9223372036854775807", "92233720368547758070", "١", "一", "二", "一二", "一,二", "é", "É",
     "\u{85}", "\u{a0}", "\u{1680}", "\u{1681}", "\u{2000}", "\u{2003}", "\u{200a}", "\u{200b}", "\u{2028}", "\u{2029}", "\u{202a}", "\u{202f}", "\u{205f}", "\u{2060}", "\u{3000}", "\u{3001}", "\u{1e80}", "\u{2080}", "\u{b}", "\u{c}", "\u{1c}", "\u{feff}", "\0", "\u{7f}", "\u{80}",
     "\u{a0}a\u{a0}", "\u{3000}一\u{3000}", " \t\u{2003}x\u{2028}\n", "\u{85}\u{85}", "a\u{1680}", "\u{205f}b", "x\u{2000}\u{200a} ", "Â", "â\u{80}", "PermitRootLogin no", "permitrootlogin NO", "=", "a=1", "k=v", "x=007", "=0", "1:", "0:y", "1:x", "7:", "@", "[", "`", "{", "Z", "z",
+    // 和某一种空白只差一个字节的字：头一个字节、最后一个字节一样，中间不一样；四个字节的字，后三个字节看着像一个空白。
+    "\u{211f}", "\u{211f}a\u{211f}", "\u{3040}", "a\u{3040}", "\u{3040}a", "\u{10000}", "a\u{10000}", "\u{10000}a", "\u{1040}", "a\u{1a80}", "\u{20a8}", "a\u{205e}", "a\u{3080}", "\u{2e80}", "a\u{a080}", "a\u{1f680}",
 ];
 
 /// 样例里的探针读的那几种行：光靠上面那些凑不出来，外面的函数就一次也调用不到。
@@ -223,7 +236,9 @@ fn text(rng: &mut Rng, max: usize) -> String {
 fn same(source: &str, a: &Admitted, loaded: &Loaded, texts: &[&str]) -> &'static str {
     let (outcome, steps) = fill_on_this_stack(a, texts, Some(&outside));
     assert!(steps <= a.steps(), "{source}");
+    // 每段文字贴着后面那页碰不得的内存放一遍，贴着前面的再放一遍：结果得一样，而且哪一头多读一个字节都过不去。
     let got = loaded.fill(texts);
+    assert_eq!(loaded.fill_at(texts, true), got, "文字换个地方放，结果就不一样了：{texts:?}\n{source}");
     match outcome {
         Ok(want) => {
             assert_eq!(got.as_ref(), Ok(&want), "{texts:?}\n{source}");
@@ -322,6 +337,9 @@ fn compare() {
 
     // 随机造的：一半不用公理，一半可以用（造出来真用了的才算）。
     let (mut made, mut trusting, mut refused, mut buffered, mut recursive, mut lending, mut handing) = (0, 0, 0, 0, 0, 0, 0);
+    // 阶段三加的五样（按字节看文字、自己定义的类型、缓冲区、调用自己的函数、借缓冲区或者往外写）：各有多少个探针用了，
+    // 一个探针里同时用了几样的各有多少个。
+    let (mut five_each, mut together) = ([0u64; 5], [0u64; 6]);
     for i in 0..2 * count {
         let seed = (first + i / 2).wrapping_mul(0x2545_f491_4f6c_dd1d);
         let (source, max) = if i % 2 == 0 { Gen::pure_probe(seed, &format!("made_{}", i / 2)) } else { Gen::probe(seed ^ 0x5851_f42d_4c95_7f2d, &format!("trusting_{}", i / 2)) };
@@ -346,6 +364,12 @@ fn compare() {
         if a.steps() >= 300_000 {
             continue;
         }
+        // 下面数的只是真的跑了、比了的。
+        let five = [a.program().uses_bytes(), a.program().uses_types(), a.program().uses_buffers(), a.program().uses_recursion(), gen::lends(a.program()) || a.program().outs > 0];
+        for (n, used) in five_each.iter_mut().zip(five) {
+            *n += u64::from(used);
+        }
+        together[five.iter().filter(|used| **used).count()] += 1;
         for _ in 0..40 {
             let texts = max.map(|max| text(&mut rng, max));
             run(&source, &a, &loaded, &[&texts[0], &texts[1]]);
@@ -356,6 +380,8 @@ fn compare() {
         "手写的和样例里的探针 {written} 个，配对的 {} 个，随机造的 {made} 个、用了公理的 {trusting} 个、这两样里用了缓冲区的 {buffered} 个、有函数调用自己的 {recursive} 个、有函数收缓冲区的 {lending} 个、往外面给的缓冲区里写的 {handing} 个（另有 {refused} 个被拒）；比了 {calls} 次，当中调用外面的函数 {asked} 次：{kinds:?}",
         PAIRS.len() + WIDE.len()
     );
+    let [by_byte, typed, holding, calling, passing] = five_each;
+    println!("随机造的里面真的跑了的 {} 个。阶段三的五样：按字节看文字的 {by_byte} 个、自己定义了类型的 {typed} 个、用了缓冲区的 {holding} 个、有函数调用自己的 {calling} 个、借缓冲区或者往外写的 {passing} 个；一个探针里用了 0 到 5 样的各有 {together:?} 个", together.iter().sum::<u64>());
     assert!(kinds["TooLong"] > 0 && kinds["None"] > 0 && kinds["Some"] > 0 && kinds["Ok"] > 0 && kinds["Err"] > 0 && kinds["Lied"] > 0, "{kinds:?}");
     assert!(made > count / 3, "造出来的大多没过：{made}");
     assert!(count < 100 || trusting > count / 20, "用了公理的太少：{trusting}");
@@ -363,6 +389,10 @@ fn compare() {
     assert!(count < 100 || recursive > count / 40, "有函数调用自己的太少：{recursive}");
     assert!(count < 100 || lending > count / 40, "有函数收缓冲区的太少：{lending}");
     assert!(count < 100 || handing > count / 40, "往外面给的缓冲区里写的太少：{handing}");
+    // 五样里每一样都有不少探针真的跑了；几样一起用的也有，五样都用的也有。
+    assert!(count < 100 || five_each.iter().all(|n| *n > count / 50), "五样里有一样跑得太少：{five_each:?}");
+    assert!(count < 100 || together[3] + together[4] + together[5] > count / 20, "几样一起用的太少：{together:?}");
+    assert!(count < 1000 || together[5] > 0, "没有一个探针五样都用：{together:?}");
 }
 
 /// 样例里的探针。
@@ -529,6 +559,17 @@ const IMPORTS: &str = r#"use words::{word, clamp};
 probe imports(p: Str max 60) -> (Option<Str>, Option<Str>, Int) budget steps 1 total { (word(p, 0), word(p.trim(), 7), own(clamp(match p.parse_int() { Some(n) => n, None => -1 }, 9))) }
 fn own(n: Int) -> Int { n + 1 }"#;
 
+/// 要的栈比系统给主线程的那一块还多的三个探针（S27）。头一个帧就有 48 MB：六个最多一百万个整数的缓冲区。
+const WIDE_FRAME: &str = "probe wide(p: Str max 40) -> (Int, Int, Int) budget steps 1 total { let mut a: [Int; max 1M] = []; let mut b: [Int; max 1M] = []; let mut c: [Int; max 1M] = []; let mut d: [Int; max 1M] = []; let mut e: [Int; max 1M] = []; let mut f: [Int; max 1M] = []; a.push(p.len()); for i in 0..p.len() { if f.len() < 1000000 { f.push(p[i]); } } (a.len() + b.len() + c.len() + d.len() + e.len(), f.len(), if f.len() > 0 { f[0] } else { -1 }) }";
+/// 第二个帧不大，调用自己的函数每一层有一个 128 KB 的缓冲区：四十一层压下去是 5 MB 多。
+const DEEP_STACK: &str = "fn down(n: Int, depth: Int) -> Int requires n >= 0 && n <= 100 && depth >= 0 && depth <= 40 decreases depth calls 41 else -1 { let mut xs: [Int; max 16384] = []; xs.push(n); if depth <= 0 || n >= 100 { return xs.len(); } let below = down(n + 1, depth - 1); if below < 0 || below > 1000 { return -1; } below + xs.len() }
+probe deep_down(p: Str max 40) -> Int budget steps 1 total { down(p.len(), 40) }";
+/// 第三个是从标准输入读、往标准输出写的那一种。
+const WIDE_FILTER: &str = "probe wide_filter(p: Str max 64K, out: &mut [Byte; max 64K]) -> Int budget steps 1 total { let mut keep: [Int; max 1M] = []; for i in 0..p.len() { if keep.len() < 1000000 { if out.len() < 65536 { keep.push(p[i]); out.push(p[i]); } } } keep.len() }";
+
+/// 第四个往外写、缓冲区印在结果后面：栈上放结果、放成员的地方正好是 16 的整数倍，栈顶差一个字、少留一个成员的地方都会写到那一段外面去。
+const WIDE_ROWS: &str = "probe wide_rows(p: Str max 40, rows: &mut [(Str, Int, Str); max 4]) -> (Int, Int) budget steps 1 total { let mut keep: [Int; max 1M] = []; for part in p.split(\",\") { if keep.len() < 1000000 { if rows.len() < 4 { keep.push(part.len()); rows.push((part, keep.len(), part.trim())); } } } (keep.len(), rows.len()) }";
+
 /// 几丁会拒的程序（算术可能出范围、下标可能越界），跳过几丁直接编成机器码：
 /// 走到出事的那一步是停下来、没有结果，不是拿着错的数接着算，更不是读到数组外面去。
 #[test]
@@ -586,6 +627,10 @@ fn what_chitin_would_refuse_stops_instead_of_going_on() {
         assert_eq!(changed.call(&["a,bb", i]), Err(BROKEN), "{i}");
     }
     // 成员五个字宽的（整块搬的那条路）：满了以后的那一个没有写到缓冲区后面的变量上去。
+    // 改一个成员：下标先算，值后算（解释器也是这个先后）。两边改的是同一个变量，先后一调换，改的就是另一格。
+    // 几丁要的是“先判断下标、再改”，下标里带着赋值的它不放行，所以只能在这里试；数是照着程序手算的。
+    let order = load("probe t(p: Str max 40) -> (Int, Int, Int) budget steps 1 total { let mut xs: [Int; max 4] = []; xs.push(0); xs.push(0); xs.push(0); let mut n = 0; xs[{ let i = n; n = 1; i }] = { n = 2; n + p.len() }; xs[{ let i = n; n = 0; i }] = { let v = n; n = 1; v + 7 }; (xs[0] + n, xs[1], xs[2]) }");
+    assert_eq!([order.call(&["ab"]), order.call(&[""])], [Ok(Datum::Tuple(vec![Datum::Int(5), Datum::Int(0), Datum::Int(7)])), Ok(Datum::Tuple(vec![Datum::Int(3), Datum::Int(0), Datum::Int(7)]))]);
     let wide = load("probe t(p: Str max 40) -> (Int, Str, Int) budget steps 1 total { let mut rows: [(Str, Str, Int); max 2] = []; let guard = 77; for part in p.split(\",\") { rows.push((part, p, part.len())); } let (a, _, n) = rows[rows.len() - 1]; (n, a, guard) }");
     assert_eq!(wide.call(&["x,yy"]), Ok(Datum::Tuple(vec![Datum::Int(2), Datum::Str("yy".into()), Datum::Int(77)])));
     assert_eq!([wide.call(&["x,yy,zzz"]), wide.call(&["a,b,c,d,e,f,g"])], [Err(BROKEN), Err(BROKEN)]);
@@ -719,12 +764,20 @@ fn only_probes_it_can_carry_become_machine_code() {
     program.name = "a b".into();
     assert!(compile_typed(&program).unwrap_err().contains("探针不能叫"));
 
-    // 往外写的：自己就能跑的程序是从标准输入读、往标准输出写的，只有一段文字、一个字节的缓冲区那一种放得进去。
-    let writes = |params: &str| wye_native::executable(&compile(&admit(&format!("probe t({params}) -> Int budget steps 1 total {{ if p.is_empty() {{ out.push(1); }} out.len() }}")).unwrap()).unwrap());
-    assert!(writes("p: Str max 9, out: &mut [Byte; max 3]").is_ok());
-    assert!(writes("p: Str max 9, out: &mut [Int; max 3]").unwrap_err().contains("只收一种样子"));
+    // 往外写的：一段文字、一个字节的缓冲区那一种是从标准输入读、往标准输出写的；别的样子照旧从命令行收文字，缓冲区印在结果后面。
+    // 两种都出得了（跑起来对不对，在 Linux 上另外试）。缓冲区放在程序自己的一块内存里，加起来超过 512 MB 的不出。
+    let writes = |params: &str| compile(&admit(&format!("probe t({params}) -> Int budget steps 1 total {{ if p.is_empty() {{ out.push(1); }} out.len() }}")).unwrap()).unwrap();
+    let reads = writes("p: Str max 9, out: &mut [Byte; max 3]");
+    assert!(wye_native::reads_input(&reads) && wye_native::executable(&reads).is_ok());
+    let listed = writes("p: Str max 9, out: &mut [Int; max 3]");
+    assert!(!wye_native::reads_input(&listed) && wye_native::executable(&listed).is_ok());
     let two = compile(&admit("probe t(p: Str max 9, q: Str max 9, out: &mut [Byte; max 3]) -> Int budget steps 1 total { if p == q { out.push(1); } out.len() }").unwrap()).unwrap();
-    assert!(wye_native::executable(&two).unwrap_err().contains("不带 --exe"));
+    assert!(!wye_native::reads_input(&two) && wye_native::executable(&two).is_ok());
+    let wide = "(Str, Str, Str, Str, Str, Str, Str, Str)";
+    let huge = compile(&admit(&format!("probe t(p: Str max 9, a: &mut [{wide}; max 1M], b: &mut [{wide}; max 1M], c: &mut [{wide}; max 1M], d: &mut [{wide}; max 1M]) -> Int budget steps 1 total {{ p.len() + a.len() + b.len() + c.len() + d.len() }}")).unwrap()).unwrap();
+    let why = wye_native::executable(&huge).unwrap_err();
+    assert!(why.contains("自己就能跑的程序里最多放 512 MB") && why.contains("不带 --exe"), "{why}");
+    assert!(wye_native::object(&[huge]).is_ok());
 
     // 帧是开在调用的一方的栈上的，有多大是说得出来的数：三个最多 256 段文字的数组，每个 513 个字。
     let arrays = |n: usize| {
@@ -747,10 +800,30 @@ fn only_probes_it_can_carry_become_machine_code() {
     };
     let large = compile(&admit(&buffers(2)).unwrap()).unwrap();
     assert!(large.frame > 2 << 20 && large.frame < (2 << 20) + 4096 && large.stack > large.frame, "{}", large.frame);
-    // 自己就能跑的程序用的是系统给的栈：要的栈不到 4 MB 的才出。
-    assert!(wye_native::executable(&large).is_ok());
-    let why = wye_native::executable(&compile(&admit(&buffers(4)).unwrap()).unwrap()).unwrap_err();
-    assert!(why.contains("自己就能跑的程序用的是系统给的那一块") && why.contains("不带 --exe"), "{why}");
+    // 自己就能跑的程序：要的栈不到 4 MB 的用系统给的那一块，文件里只有机器码那一段和“栈不能执行”的记号；
+    // 超过的自己带一块，文件里多一段（不占地方，全是零），大小是探针要的栈往上凑成整页、多不出两页。
+    let segments = |file: &[u8]| -> Vec<(u32, u64, u64, u64)> {
+        let word = |at: usize, n: usize| file[at..at + n].iter().rev().fold(0u64, |sum, b| sum << 8 | u64::from(*b));
+        (0..word(56, 2) as usize).map(|i| 64 + 56 * i).map(|at| (word(at, 4) as u32, word(at + 16, 8), word(at + 32, 8), word(at + 40, 8))).collect()
+    };
+    let fits = wye_native::executable(&large).unwrap();
+    assert!(matches!(segments(&fits)[..], [(1, 0x40_0000, ..), (0x6474_E551, ..)]), "{:x?}", segments(&fits));
+    let big = compile(&admit(&buffers(4)).unwrap()).unwrap();
+    assert!(big.stack > wye_native::MAX_OWN_STACK);
+    let carried = wye_native::executable(&big).unwrap();
+    let [(1, 0x40_0000, ..), (1, at, 0, size), (0x6474_E551, ..)] = segments(&carried)[..] else { panic!("{:x?}", segments(&carried)) };
+    assert!(at + size == 0x4800_0000 && size % 4096 == 0 && size > big.stack && size < big.stack + 3 * 4096, "{at:x} {size} {}", big.stack);
+    // 帧有 48 MB 的、调用自己一层层压下去有 5 MB 多的、从标准输入读的、缓冲区印在结果后面的：四个都自己带栈；后两个另有读写用的那一块，排在栈的前面。
+    for (source, given, loads) in [(WIDE_FRAME, "abc", 2), (DEEP_STACK, "abcd", 2), (WIDE_FILTER, "abcde", 3), (WIDE_ROWS, "a, b ,c", 3)] {
+        let a = admit(source).unwrap_or_else(|| panic!("手写的要能过：{source}"));
+        let native = compile(&a).unwrap();
+        assert!(native.stack > wye_native::MAX_OWN_STACK, "{source}");
+        let all = segments(&wye_native::executable(&native).unwrap());
+        assert_eq!(all.iter().filter(|s| s.0 == 1).count(), loads, "{all:x?}");
+        let (_, at, _, size) = all[loads - 1];
+        assert!(at + size == 0x4800_0000 && size > native.stack && all[..loads].windows(2).all(|w| w[0].1 + w[0].3 <= w[1].1), "{all:x?}");
+        assert_ne!(self::same(source, &a, &load(source, &a), &[given]), "TooLong");
+    }
     // 真的在这么大的帧上跑一遍。
     assert_eq!(Loaded::new(large).call(&["a,b"]), Ok(Datum::Int(2)));
     assert!(compile(&admit(&buffers(61)).unwrap()).is_ok());
@@ -767,7 +840,7 @@ fn only_probes_it_can_carry_become_machine_code() {
 /// 这里的函数是照机器码那一层的约定直接写的。探针要么照常用它交出来的值，要么没有结果——不会去读它乱指的地方。
 #[test]
 fn what_comes_back_from_outside_is_looked_at() {
-    use jit::raw::{cut, flags, stale, MODE};
+    use jit::raw::{cut, flags, maybe, stale, MODE};
     use std::sync::atomic::Ordering::Relaxed;
     let a = admit("axiom fn cut(t: Str max 100) -> Str max 8 budget steps 5; probe t(p: Str max 40) -> Str budget steps 1 total { cut(p) }").unwrap();
     let loaded = Loaded::with(compile(&a).unwrap(), |_| Outsider::Raw(cut));
@@ -806,6 +879,17 @@ fn what_comes_back_from_outside_is_looked_at() {
         assert_eq!(ask(mode), Err(BROKEN), "{mode}");
     }
 
+    // 装在 Option 里的文字：说“有”的，里面那一段照样查来历、查长短；说“没有”的，后面两个字里是什么都不看。
+    let a = admit("axiom fn maybe(t: Str max 100) -> Option<Str> max 8 budget steps 5; probe t(p: Str max 40) -> Option<Str> budget steps 1 total { maybe(p) }").unwrap();
+    let loaded = Loaded::with(compile(&a).unwrap(), |_| Outsider::Raw(maybe));
+    let ask = |mode: u64, given: &str| {
+        MODE.store(mode, Relaxed);
+        loaded.call(&[given])
+    };
+    let some = |s: &str| Ok(Datum::Some(Box::new(Datum::Str(s.into()))));
+    assert_eq!([ask(0, "abc"), ask(0, ""), ask(1, "abc"), ask(2, "abcdefghijkl"), ask(3, "abc")], [some("ab"), some(""), Err(BROKEN), Err(BROKEN), Err(BROKEN)]);
+    assert_eq!([ask(4, "abc"), ask(5, "abc"), ask(6, "abc")], [Ok(Datum::None), Ok(Datum::None), Ok(Datum::None)]);
+
     // 文字得是**这一次**给它的：上一次给过的那一段，这一次没给，就不算——哪怕那段文字还好好的在那里
     // （参数在帧里的那一格上一次用过，地址还留在里面；标记说“没有”，就不能拿它当来历）。
     let a = admit("axiom fn stale(t: Option<Str> max 40) -> Str max 40 budget steps 5; probe t(p: Str max 40, q: Str max 40) -> (Str, Str) budget steps 1 total { let first = stale(Some(p)); let second = if q.is_empty() { stale(None) } else { stale(Some(q)) }; (first, second) }").unwrap();
@@ -813,6 +897,44 @@ fn what_comes_back_from_outside_is_looked_at() {
     let loaded = Loaded::with(compile(&a).unwrap(), |_| Outsider::Raw(stale));
     let both = |a: &str, b: &str| Ok(Datum::Tuple(vec![Datum::Str(a.into()), Datum::Str(b.into())]));
     assert_eq!([loaded.call(&["abc", "xy"]), loaded.call(&["abc", ""]), loaded.call(&["", ""])], [both("abc", "xy"), Err(BROKEN), both("", "")]);
+}
+
+/// 给它的不是文字（调用的一方不守约定）：结果不作数，可是它读的还是只有给它的那几个字节。
+/// 每一段都单独放在两页碰不得的内存中间，贴着前面放一遍、贴着后面放一遍：多读一个字节，这条测试的进程当场就死。
+#[test]
+fn whatever_the_bytes_only_what_was_given_is_read() {
+    let source = r#"probe mixed(p: Str max 64, q: Str max 64) -> (Int, Int, Option<Int>, Bool, Bool, Option<Str>, Int) budget steps 1 total { let t = p.trim(); let mut n = 0; for line in p.lines() { n += line.trim().len(); } for part in p.split(q) { n += part.len(); } let first = if t.len() > 0 { t[0] } else { 0 }; (t.len() + first, n, t.parse_int(), p.contains(q) || p.starts_with(q) || p.ends_with(q), p.eq_ignore_case(q) || p == q, p.substr(1, 2), match p.split_once(q) { Some((a, b)) => a.len() + b.trim().len(), None => -1 }) }"#;
+    let a = admit(source).unwrap();
+    let loaded = load(source, &a);
+    // 认空白、认数字、认行的那几段机器码里要紧的字节。
+    let alphabet: &[u8] = &[b' ', b'\t', b'\n', b'\r', b'+', b'-', b'0', b'9', b'a', 0x80, 0x81, 0x85, 0x8A, 0x9A, 0x9F, 0xA0, 0xA8, 0xAF, 0xC2, 0xE1, 0xE2, 0xE3, 0xF0, 0xFF];
+    // 三个字节以内的每一种，再加三千段长一点的。
+    let mut cases: Vec<Vec<u8>> = vec![Vec::new()];
+    for a in alphabet {
+        cases.push(vec![*a]);
+        for b in alphabet {
+            cases.push(vec![*a, *b]);
+            cases.extend(alphabet.iter().map(|c| vec![*a, *b, *c]));
+        }
+    }
+    let mut rng = Rng(0x27_fe2ce);
+    for _ in 0..3000 {
+        let n = rng.below(9) + 4;
+        cases.push((0..n).map(|_| alphabet[rng.below(alphabet.len())]).collect());
+    }
+    let mut calls = 0;
+    for (i, bytes) in cases.iter().enumerate() {
+        let other = &cases[(i * 7 + 3) % cases.len()];
+        for front in [true, false] {
+            for q in [&other[..], &b","[..], &[][..]] {
+                // 长度都在 `max` 以内，几丁核对过的那些事（下标、算术）不靠它是不是文字：每一次都有结果。
+                assert_eq!(loaded.poke(&[bytes, q], front), wye_native::OK, "{bytes:02x?} {q:02x?}");
+                calls += 1;
+            }
+        }
+    }
+    println!("不管是不是文字：{} 段字节，{calls} 次调用，读的都只是给它的那几个字节", cases.len());
+    assert!(calls > 100_000);
 }
 
 /// 往外面给的缓冲区怎么摆，也是写给用的人看的。
@@ -972,17 +1094,48 @@ mod on_linux {
         }
     }
 
+    /// 从命令行收文字的那一种程序该印出什么：结果一行；往外写的，后面一行一个缓冲区，`名字 = [成员, 成员]`，字节印成数。
+    fn printed(native: &wye_native::Native, made: &chitin_run::Made) -> Vec<u8> {
+        let mut out = Vec::new();
+        shown(&made.0, &native.ret, &mut out);
+        out.push(b'\n');
+        assert_eq!(native.outs.len(), made.1.len());
+        for (o, filled) in native.outs.iter().zip(&made.1) {
+            out.extend_from_slice(format!("{} = [", o.name).as_bytes());
+            let items: Vec<Datum> = match filled {
+                Filled::Bytes(bytes) => bytes.iter().map(|b| Datum::Int(i64::from(*b))).collect(),
+                Filled::Items(items) => items.clone(),
+            };
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.extend_from_slice(b", ");
+                }
+                shown(item, if o.item == Ty::Byte { &Ty::Int } else { &o.item }, &mut out);
+            }
+            out.extend_from_slice(b"]\n");
+        }
+        out
+    }
+
+    fn written(dir: &std::path::Path, native: &wye_native::Native) -> PathBuf {
+        let exe = dir.join(&native.name);
+        std::fs::write(&exe, executable(native).unwrap()).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        exe
+    }
+
     #[test]
     #[ignore]
     fn the_program_prints_what_the_interpreter_says() {
-        chitin::stack::on_own_stack(programs).unwrap();
+        chitin::stack::with_stack(chitin_run::MOST_STACK, programs).unwrap();
     }
 
     fn programs() {
         let dir = scratch("exe");
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         let (mut runs, mut kinds) = (0, BTreeMap::<i32, u32>::new());
-        for source in WRITTEN.iter().chain(PAIRS).chain(EXAMPLES) {
+        let mut listed = 0;
+        for source in WRITTEN.iter().chain(PAIRS).chain(EXAMPLES).chain(gen::BUFFERS).chain(gen::RECURSIVE).chain(gen::LENT).chain(gen::OUTS) {
             let a = admit(source).unwrap();
             let native = compile(&a).unwrap();
             // 用了公理的出不了自己能跑的程序：外面的函数没有地方放。
@@ -990,13 +1143,13 @@ mod on_linux {
                 assert!(executable(&native).unwrap_err().contains("不带 --exe"));
                 continue;
             }
-            // 往外写的不从命令行上收文字：另外试（`a_probe_that_writes_bytes_becomes_a_filter`）。
-            if a.program().outs != 0 {
+            // 收一段文字、往一个字节的缓冲区里写的不从命令行上收文字：另外试（`a_probe_that_writes_bytes_becomes_a_filter`）。
+            // 往外写的别的样子在这里：缓冲区印在结果后面。
+            if wye_native::reads_input(&native) {
                 continue;
             }
-            let exe = dir.join(&native.name);
-            std::fs::write(&exe, executable(&native).unwrap()).unwrap();
-            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            listed += u32::from(!native.outs.is_empty());
+            let exe = written(&dir, &native);
             if runs == 0 {
                 // 装进内存的那一段能读、能执行、不能写；栈不能执行。
                 let seen = String::from_utf8(run(Command::new("readelf").arg("-lW").arg(&exe)).stdout).unwrap();
@@ -1013,13 +1166,8 @@ mod on_linux {
                 if texts.iter().any(|t| t.contains('\0')) {
                     continue;
                 }
-                let (want, status) = match call_with_on_this_stack(&a, &texts.iter().map(String::as_str).collect::<Vec<_>>(), &outside).0 {
-                    Ok(d) => {
-                        let mut out = Vec::new();
-                        shown(&d, &a.program().ret, &mut out);
-                        out.push(b'\n');
-                        (out, 0)
-                    }
+                let (want, status) = match fill_on_this_stack(&a, &texts.iter().map(String::as_str).collect::<Vec<_>>(), None).0 {
+                    Ok(made) => (printed(&native, &made), 0),
                     Err(Stop::InputTooLong) => (b"TooLong\n".to_vec(), 1),
                     Err(stop) => panic!("不该停：{stop:?}\n{source}"),
                 };
@@ -1043,8 +1191,130 @@ mod on_linux {
             let got = run(Command::new(&exe).arg(given));
             assert_eq!((String::from_utf8_lossy(&got.stdout).as_ref(), got.status.code()), (said, Some(status)));
         }
-        println!("跑了 {runs} 次：{kinds:?}");
-        assert!(kinds[&0] > 1000 && kinds[&1] > 0, "{kinds:?}");
+        println!("跑了 {runs} 次：{kinds:?}；当中往外写、缓冲区印在结果后面的探针 {listed} 个");
+        assert!(kinds[&0] > 1000 && kinds[&1] > 0 && listed > 1, "{kinds:?} {listed}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 随机造的探针一个个出成程序（S27）：真的让 Linux 装进去跑，印出来的和解释器说的一字不差。
+    /// 阶段三加的五样都在里面；往外写的，缓冲区印在结果后面。
+    #[test]
+    #[ignore]
+    fn random_probes_become_programs_that_say_the_same() {
+        chitin::stack::with_stack(chitin_run::MOST_STACK, random_programs).unwrap();
+    }
+
+    fn random_programs() {
+        let count: u64 = std::env::var("WYE_RANDOM").ok().and_then(|n| n.parse().ok()).unwrap_or(400);
+        let dir = scratch("random");
+        let mut rng = Rng(0x27_5eed);
+        let (mut built, mut runs, mut kinds) = (0u64, 0u64, BTreeMap::<i32, u64>::new());
+        let (mut five_each, mut together, mut listed) = ([0u64; 5], [0u64; 6], 0u64);
+        for i in 0..count {
+            let (source, max) = Gen::pure_probe((i + 1).wrapping_mul(0x2545_f491_4f6c_dd1d), &format!("made_{i}"));
+            let Some(a) = admit(&source) else { continue };
+            if a.steps() >= 300_000 {
+                continue;
+            }
+            let native = compile(&a).unwrap_or_else(|e| panic!("{e}\n{source}"));
+            let exe = written(&dir, &native);
+            built += 1;
+            listed += u64::from(!native.outs.is_empty());
+            let five = [a.program().uses_bytes(), a.program().uses_types(), a.program().uses_buffers(), a.program().uses_recursion(), gen::lends(a.program()) || a.program().outs > 0];
+            for (n, used) in five_each.iter_mut().zip(five) {
+                *n += u64::from(used);
+            }
+            together[five.iter().filter(|used| **used).count()] += 1;
+            for _ in 0..6 {
+                let texts = max.map(|max| text(&mut rng, max));
+                // 命令行上的参数里放不了零字节。
+                if texts.iter().any(|t| t.contains('\0')) {
+                    continue;
+                }
+                let (want, status) = match fill_on_this_stack(&a, &[&texts[0], &texts[1]], None).0 {
+                    Ok(made) => (printed(&native, &made), 0),
+                    Err(Stop::InputTooLong) => (b"TooLong\n".to_vec(), 1),
+                    Err(stop) => panic!("不该停：{stop:?}\n{source}"),
+                };
+                let got = run(Command::new(&exe).args(&texts));
+                assert_eq!((String::from_utf8_lossy(&got.stdout), got.status.code()), (String::from_utf8_lossy(&want), Some(status)), "{texts:?}\n{source}");
+                assert!(got.stdout == want && got.stderr.is_empty(), "{texts:?}\n{source}");
+                *kinds.entry(status).or_default() += 1;
+                runs += 1;
+            }
+            std::fs::remove_file(&exe).unwrap();
+        }
+        let [by_byte, typed, holding, calling, passing] = five_each;
+        println!("随机造的探针出成程序 {built} 个，跑了 {runs} 次：{kinds:?}。按字节看文字的 {by_byte} 个、自己定义了类型的 {typed} 个、用了缓冲区的 {holding} 个、有函数调用自己的 {calling} 个、借缓冲区或者往外写的 {passing} 个（缓冲区印在结果后面的 {listed} 个）；一个探针里用了 0 到 5 样的各有 {together:?} 个");
+        assert!(built > count / 4 && kinds[&0] > count && kinds[&1] > 0, "{built} {kinds:?}");
+        assert!(count < 100 || (five_each.iter().all(|n| *n > count / 100) && listed > count / 100), "{five_each:?} {listed}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 要的栈比系统给的那一块还多的探针（S27）：程序自己带一块栈，一进来就换过去。
+    /// 帧有 48 MB 的、调用自己一层层压下去有 5 MB 多的、从标准输入读的，都真的跑，和解释器说的一样。
+    #[test]
+    #[ignore]
+    fn a_program_that_needs_more_stack_brings_its_own() {
+        chitin::stack::with_stack(chitin_run::MOST_STACK, own_stacks).unwrap();
+    }
+
+    fn own_stacks() {
+        use std::io::Write;
+        use std::process::Stdio;
+        let dir = scratch("stack");
+        for source in [WIDE_FRAME, DEEP_STACK, WIDE_ROWS] {
+            let a = admit(source).unwrap();
+            let native = compile(&a).unwrap();
+            let exe = written(&dir, &native);
+            // 多出来的那一段：能读能写、不能执行，文件里不占地方，顶在说好的地方；比探针要的栈大、大不出三页。
+            let seen = String::from_utf8(run(Command::new("readelf").arg("-lW").arg(&exe)).stdout).unwrap();
+            let loads: Vec<Vec<&str>> = seen.lines().filter(|l| l.trim_start().starts_with("LOAD")).map(|l| l.split_whitespace().collect()).collect();
+            let number = |text: &str| u64::from_str_radix(text.trim_start_matches("0x"), 16).unwrap();
+            // 往外写的另有放缓冲区的那一段，排在栈的前面。
+            assert_eq!(loads.len(), 2 + usize::from(!native.outs.is_empty()), "{seen}");
+            let stack = loads.last().unwrap();
+            let (at, in_file, size) = (number(stack[2]), number(stack[4]), number(stack[5]));
+            assert!(stack[6] == "RW" && in_file == 0 && at + size == 0x4800_0000 && size > native.stack && size < native.stack + 3 * 4096, "{seen}");
+            for given in ["", "a", "abc", "一二三", "a, b ,c", " 一 ,,二,x,y,z", &"x".repeat(40), &"x".repeat(41)] {
+                let (want, status) = match fill_on_this_stack(&a, &[given], None).0 {
+                    Ok(made) => (printed(&native, &made), 0),
+                    Err(Stop::InputTooLong) => (b"TooLong\n".to_vec(), 1),
+                    Err(stop) => panic!("不该停：{stop:?}\n{source}"),
+                };
+                let got = run(Command::new(&exe).arg(given));
+                assert_eq!((String::from_utf8_lossy(&got.stdout), got.status.code()), (String::from_utf8_lossy(&want), Some(status)), "{given}\n{source}");
+                assert!(got.stderr.is_empty());
+            }
+            // 用法是在换栈之前说的。
+            assert_eq!(run(&mut Command::new(&exe)).status.code(), Some(64));
+        }
+        // 从标准输入读的那一种：读写用的那一块和栈各是一段。
+        let a = admit(WIDE_FILTER).unwrap();
+        let native = compile(&a).unwrap();
+        let exe = written(&dir, &native);
+        let seen = String::from_utf8(run(Command::new("readelf").arg("-lW").arg(&exe)).stdout).unwrap();
+        assert!(seen.lines().filter(|l| l.trim_start().starts_with("LOAD")).count() == 3 && seen.contains("There are 4 program headers"), "{seen}");
+        for given in [String::new(), "a".into(), "一二三\n".repeat(100), "x".repeat(1 << 16), "x".repeat((1 << 16) + 1)] {
+            let mut child = Command::new(&exe).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+            let (mut stdin, bytes) = (child.stdin.take().unwrap(), given.clone().into_bytes());
+            let feeder = std::thread::spawn(move || _ = stdin.write_all(&bytes));
+            let out = child.wait_with_output().unwrap();
+            feeder.join().unwrap();
+            let want = match fill_on_this_stack(&a, &[&given], None).0 {
+                Ok((d, outs)) => {
+                    let [Filled::Bytes(bytes)] = &outs[..] else { panic!() };
+                    let mut line = Vec::new();
+                    shown(&d, &native.ret, &mut line);
+                    line.push(b'\n');
+                    (Some(0), bytes.clone(), line)
+                }
+                Err(Stop::InputTooLong) => (Some(1), Vec::new(), b"TooLong\n".to_vec()),
+                Err(stop) => panic!("{stop:?}"),
+            };
+            assert!((out.status.code(), &out.stdout, &out.stderr) == (want.0, &want.1, &want.2), "{} 个字节：{:?} {}", given.len(), out.status.code(), String::from_utf8_lossy(&out.stderr));
+        }
+        assert_eq!(run(Command::new(&exe).arg("x").stdin(Stdio::null())).status.code(), Some(64));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1130,6 +1400,14 @@ mod on_linux {
         assert_eq!(feed(&half, b"abcd"), (Some(0), b"abcd".to_vec(), "Some(true)\n".to_string()));
         assert_eq!(feed(&half, b"abc!d"), (Some(3), Vec::new(), "None\n".to_string()));
         assert_eq!(feed(&half, b""), (Some(0), Vec::new(), "Some(false)\n".to_string()));
+
+        // 没有结果的那一种：跳过几丁造一个会往满了的缓冲区里加的。标准输出上什么也没有，以 2 结束。
+        let program = wye_types::check_source("probe spills(p: Str max 40, out: &mut [Byte; max 4]) -> Int budget steps 1 total { for i in 0..p.len() { out.push(p[i]); } out.len() }").unwrap();
+        let spills = dir.join("spills");
+        std::fs::write(&spills, executable(&compile_typed(&program).unwrap()).unwrap()).unwrap();
+        std::fs::set_permissions(&spills, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(feed(&spills, b"abcd"), (Some(0), b"abcd".to_vec(), "4\n".to_string()));
+        assert_eq!(feed(&spills, b"abcde"), (Some(2), Vec::new(), "Broken\n".to_string()));
 
         // 是不是 UTF-8，和 Rust 说的一样。原样写回去的那个探针，拿各种难对付的字节去喂。
         let (_, echo) = build("probe echo(p: Str max 100, out: &mut [Byte; max 100]) -> Int budget steps 1 total { for i in 0..p.len() { if out.len() < 100 { out.push(p[i]); } } out.len() }");
